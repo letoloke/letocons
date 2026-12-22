@@ -1,0 +1,74 @@
+package com.letobank.letocons
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDate
+
+class LogicTest {
+    private fun d(s: String): LocalDate = LocalDate.parse(s)
+
+    private fun reading(date: String, value: Double) = Reading(
+        id = 1, date = date, value = value, source = "manual", createdAt = "2026-01-01T00:00:00Z", updatedAt = "2026-01-01T00:00:00Z",
+    )
+
+    @Test fun interpolationBetweenReadings() {
+        val reg = Register(1, 1, "Consumo", "consumption", readings = mutableListOf(reading("2026-12-01", 100.0), reading("2026-12-04", 130.0)))
+        val pts = dailySeries(reg.readings, d("2026-12-01"), d("2026-12-06"))
+        assertEquals(10.0, pts[0].consumption!!, 1e-9)
+        assertEquals(10.0, pts[1].consumption!!, 1e-9)
+        assertEquals(10.0, pts[2].consumption!!, 1e-9)
+        assertEquals(null, pts[3].consumption)
+        assertTrue(pts[0].consumptionEstimated)
+        assertEquals(30.0, sumRange(pts, d("2026-12-01"), d("2026-12-03")), 1e-9)
+    }
+
+    @Test fun blockTariffCost() {
+        val tariff = Store.defaultTariff("electricity")
+        val reg = Register(1, 1, "Consumo", "consumption", readings = mutableListOf(reading("2026-01-01", 1000.0), reading("2026-02-01", 2000.0)))
+        val m = Meter(1, "Casa Electricidad", "electricity", serial = "DEMO-LUZ-01", registers = mutableListOf(reg), tariff = tariff)
+        val cost = meterCostForRange(m, d("2026-01-01"), d("2026-01-31"))
+        assertEquals(1000.0, cost.usage, 0.01)
+        assertEquals(1181.45, cost.energy, 0.02)
+        assertEquals(189.032, cost.tax, 0.02)
+        assertEquals(148.22, cost.fixed, 0.001)
+        assertEquals(1518.702, cost.total, 0.03)
+    }
+
+    @Test fun blocksAndFlatPrice() {
+        val b = listOf(TariffBlock(350.0, 1.010), TariffBlock(800.0, 1.171), TariffBlock(1200.0, 1.505), TariffBlock(null, 4.016))
+        assertEquals(1181.45, allocateBlocks(b, 0.0, 1000.0), 0.01)
+        assertEquals(526.95, allocateBlocks(b, 350.0, 450.0), 0.01)
+        assertEquals(401.6, allocateBlocks(b, 1200.0, 100.0), 0.01)
+    }
+
+    @Test fun forecastAndAnomaly() {
+        val start = d("2026-01-01")
+        val pts = (0 until 20).map { DailyPoint(start.plusDays(it.toLong()), if (it == 19) 40.0 else 10.0 + (it % 3) * 0.2, null, false, false) }
+        val f = periodForecast(pts, start, d("2026-01-31"), d("2026-01-20"), 28)
+        assertNotNull(f)
+        assertTrue(f!!.projected > f.toDate)
+        val a = detectAnomalies(pts)
+        assertEquals(1, a.size)
+        assertEquals(40.0, a[0].value, 1e-9)
+    }
+
+    @Test fun brailleCharts() {
+        val series = listOf(listOf(1.0, 2.0, 3.0, 2.0, 1.0))
+        val g = lineChart(series, 30, 6, 0.0, 3.0)
+        assertEquals(6, g.lines().size)
+        assertTrue(g.lines().all { it.isNotEmpty() })
+        val b = barChart(listOf(1.0, null, 2.0), 20, 5, 0.0, 2.0)
+        assertTrue(b.lines().any { it.isNotBlank() })
+        assertEquals(10.0, niceMax(7.0), 1e-9)
+    }
+
+    @Test fun targetStates() {
+        val reg = Register(1, 1, "Consumo", "consumption", readings = mutableListOf(reading("2026-12-01", 100.0), reading("2026-12-15", 130.0)), targets = mutableListOf(Target("usage", "monthly", 20.0)))
+        val m = Meter(1, "M", "electricity", registers = mutableListOf(reg), tariff = Store.defaultTariff("electricity"))
+        val st = evaluateTargets(AppData(meters = mutableListOf(m)), d("2026-12-20"))
+        assertEquals(1, st.size)
+        assertEquals("exceeded", st[0].state)
+    }
+}

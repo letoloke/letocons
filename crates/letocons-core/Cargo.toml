@@ -1,0 +1,24 @@
+[package]
+name = "letocons-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Core domain, storage, tariff, analysis and chart engine for letocons"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+csv.workspace = true
+calamine.workspace = true
+zip.workspace = true
+sha2.workspace = true
+hex.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

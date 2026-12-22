@@ -1,0 +1,253 @@
+# letocons
+
+**Meter consumption monitor with a btop-style TUI on Linux and an offline Android app.**
+
+letocons tracks electricity (kWh) and water (m³) meters from daily readings. It reads values from photos (OCR + mandatory confirmation) or manual entry, keeps an audit copy of each photo for 90 days, charts consumption with Unicode braille, prices usage with editable CFE-style block tariffs or flat water tariffs, warns about missing days / targets / anomalies, and exchanges data with Android through a single `.letocons.zip` file.
+
+The repository ships with **neutral demonstration data** only: four made-up meters, 28 readings, no photos and no personal information.
+
+```
+ ▌letocons  consumo de medidores                         coppernight · 21 dic 2026 · 19:10
+ 1 Resumen  2 Gráficas  3 Historial  4 Medidores  5 Costos  6 Metas  7 Fotos  8 Importar  9 Ajustes
+╭ Medidores · 4 ───────────────────╮╭ Medidor seleccionado ───────────────────────────────────────╮
+│● Casa Electricidad   12080 · 21 dic││Casa Electricidad  ·  Electricidad  ·  digital             │
+│● Solar Bidireccional                ││Registro: Consumo (1/1)  ·  Última lectura: 12,080 kWh ... │
+│● Agua Casa           122.010 · 21 dic││                                                        │
+│● Casa Analógico                     ││                                                        │
+...
+```
+
+## Status
+
+| Piece | Status |
+|---|---|
+| Linux TUI (Arch / Omarchy / Hyprland) | Built and exercised: dashboard, braille charts, calendar heatmap, history, meters/registers, costs, targets, photo OCR confirmation, CSV/Excel import, backups, settings, help |
+| Rust core (`letocons-core`) | Schema, interpolation, aggregation, tariffs, forecasts, anomalies, targets, braille charts, CSV/TSV/XLSX/ODS import, CSV export, `.letocons.zip` bundle, tests |
+| Android app (offline) | Kotlin + Jetpack Compose + bundled ML Kit OCR; release APK attached to GitHub Releases; seeded, navigation, quick-reading intent and bundle round-trip smoke-tested on an emulator |
+| Daily reminder | `letocons remind` + `systemd --user` timer (`contrib/systemd/`) |
+| Hyprland | Live Omarchy theme following, `notify-send` alerts, floating/blur/opacity window rule and `SUPER + ALT + L` binding (`contrib/hypr/`) |
+| Server / Tailscale / live sync | **Out of scope for v1** — local-only. Android and desktop exchange `.letocons.zip` files. |
+| Windows | **Out of scope for v1** |
+| Standalone graphical desktop app | Deferred. The core is separated so a GUI frontend can be added later without rewriting the engine. |
+
+## Install on Linux (Arch / Omarchy)
+
+Dependencies:
+
+```bash
+sudo pacman -S --needed rust tesseract tesseract-data-eng imagemagick libheif libnotify
+```
+
+- `tesseract` is the fallback OCR for non-seven-segment photos.
+- `magick` (ImageMagick) converts HEIC/HEIF phone photos for OCR.
+- `notify-send` (libnotify) is used for desktop notifications.
+- `foot` is used by the Hyprland binding (Omarchy's default terminal).
+
+Install for the current user:
+
+```bash
+git clone https://github.com/letoloke/letocons.git
+cd letocons
+./scripts/install.sh --timer --hyprland
+```
+
+What it does:
+
+- builds `target/release/letocons` and installs it to `~/.local/bin/letocons`;
+- seeds the neutral demo database on first run (4 demo meters, 28 readings, no photos);
+- with `--timer`: installs and enables `letocons-remind.timer` (daily at 09:00 local, catches up if the machine was off);
+- with `--hyprland`: installs `~/.config/hypr/letocons.lua`, adds `require("hypr.letocons")` to `hyprland.lua` (backup first), reloads Hyprland and checks `hyprctl configerrors`.
+
+## Daily use (TUI)
+
+```bash
+letocons              # open the TUI
+letocons doctor       # paths, counts, tools, a quick cost check
+letocons --help       # all commands
+```
+
+Keys (also in `?` inside the app):
+
+| Section | Keys |
+|---|---|
+| Global | `1`–`9` / `Tab` tabs · `[` `]` previous/next meter · `r` next register · `?` help · `q`/`Ctrl+C` quit · mouse: tabs, meters, wheel |
+| 1 Resumen | `↑`/`↓` or click meter · `a` add reading · `f` photos · `i` import · `g`/`Enter` charts · `c` costs · `t` targets |
+| 2 Gráficas | `g` Día → Semana → Mes · `m` braille line ↔ bars · `c` compare consumption registers of the same kind · `←`/`→` move window · `Inicio` today · `a` add reading |
+| 3 Historial | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` · `a` add · `e` edit · `d` delete · `r` register |
+| 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `a` new meter · `n` new register · `e` edit · `d` delete |
+| 5 Costos | `↑`/`↓` meter · `t` edit tariff (blocks, IVA, fixed charge, flat price, export credit, cycle anchor/days) · `p` add/update a billed period |
+| 6 Metas | `↑`/`↓` choose · `a` new target, `e` edit, `d` delete · alerts at 90% and 100% |
+| 7 Fotos | drag a photo into the terminal or paste its path → `Enter` → OCR proposes → review/correct → `Enter` saves |
+| 8 Importar | drag/paste a CSV/TSV/XLSX/XLS/ODS path → `Enter` previews → `Enter`/`y` applies |
+| 9 Ajustes | `b` backup folder · `k` snapshots kept · `t` notifications · `c` backup now · `p` purge old photos · `e` export CSV · `z` export bundle · `i` import bundle |
+
+### Photos and OCR
+
+1. Open **7 Fotos**, drag the photo into the terminal (the terminal pastes its path) or type the path, press `Enter`.
+2. The app proposes OCR candidates. **Nothing is saved without confirmation.** The modal shows the meter, register, date (from a filename such as `20260315_101500.heic`, else today), value and note.
+3. For a meter that already has an earlier reading, only candidates that do not go backwards and are plausible for the elapsed days can be prefilled. On a first reading, or for analog meters, the value starts empty on purpose; candidates are shown for reference.
+4. Confirming copies the original into the audit store and links it to the reading. Photos are purged after 90 days in both the data folder and the backup mirror; readings remain.
+
+OCR engine on the desktop:
+
+- **Seven-segment LCD reader** (Rust): adaptive local thresholding, dilation, connected components, digit grouping and segment decoding, with a small parameter ensemble and voting. It can read clear LCD displays and returns nothing when the display is too noisy/blurred.
+- **Tesseract fallback** (four preprocessing variants, numeric scoring, barcode/noise rejection): helps with clear printed/rolling digits when it can; often finds nothing on difficult LCD photos.
+- **Analog dial meters are manual** in v1.
+- Water rolling-digit photos are best-effort on desktop; the value is always confirmed or typed manually. Android uses on-device ML Kit text recognition with the same confirmation rule.
+
+No real meter photos are distributed in this repository; the demo seed contains no photos.
+
+### Import formats
+
+`Importar` (and `letocons import FILE`) accepts CSV/TSV/XLSX/XLS/ODS.
+
+- **Wide**: `Fecha, Casa, Solar, Agua nueva` — one column per meter/register. Headers are matched by meter name, serial, register name, or `meter register`. Unmatched non-empty columns become new meters (`agua`/`water`/`m³` in the header → water, otherwise electricity).
+- **Long**: `fecha, medidor, registro, valor, nota` — the same layout as letocons' CSV export. `--meter NAME` sets the default meter for single-meter files.
+- Dates: `2026-03-15`, `2026/03/15`, `15/03/2026`, `15-03-2026`, `15.03.2026`, `20260315` or Excel serial dates.
+- Numbers tolerate `$`, thousands separators, `kWh`, `m³` and spaces. Rows with invalid dates/values are skipped and reported.
+- A preview shows counts and warnings before anything is written; applying creates an automatic backup.
+
+### Cost model and defaults
+
+Default electricity tariff (editable per meter):
+
+| Block (cumulative kWh per cycle) | Price |
+|---|---|
+| first 350 kWh | $1.010 / kWh |
+| next 450 kWh (up to 800) | $1.171 / kWh |
+| next 400 kWh (up to 1200) | $1.505 / kWh |
+| remainder | $4.016 / kWh |
+
+- IVA 16% on the energy cost.
+- Fixed charge $148.22 per cycle (the bill's DAP), counted once for each cycle **whose start date falls inside the queried range**.
+- Export registers (e.g. a solar feed-in register) are credited at the editable `Crédito exportación` $/kWh, after IVA on consumption.
+- Water default is a flat $/m³ tariff; it starts at **$0** until you set the price in `Costos → t`.
+- Cycles: fixed length, default 60 days from `2026-01-01` (editable). A billed period entered with `p` (end exclusive, like a utility bill) overrides the fixed cycle for those dates.
+- Unit-test check: 1,000 kWh in a cycle starting inside the range → energy $1,181.45, IVA $189.032, fixed $148.22, total **$1,518.702**.
+
+A meter's cost combines all its enabled `Consumo` registers (tiers apply to the meter); `Exportación` registers give credit; `Otro` registers are only graphed.
+
+### Missing days, reminders and interpolation
+
+- Consumption attributed to date D is the usage between the reading on D and the next known reading. Missing cumulative values between two known readings are linearly interpolated, so the gap is filled with the average daily consumption between those readings. Interpolated days are flagged (`~`) in charts and counts.
+- Days after the latest reading are **never invented**. The dashboard reminds you when the latest reading is 2+ days old (and for a meter created 2+ days ago with no readings at all).
+- `letocons remind` sends one desktop notification per meter per day (deduplicated in the database). The systemd timer runs it daily at 09:00; `letocons remind --dry-run` previews.
+- The TUI also sends notifications for target warnings/exceeded targets and recent upward anomalies, once per target period/state and once per anomaly date.
+
+### Backups and photo retention
+
+- After every confirmed change the SQLite database is snapshotted with `VACUUM INTO` into the backup folder (default `<data>/backups`, change with `Ajustes → b`). The newest `backup_keep` snapshots are kept (default 120, `k`).
+- New audit photos are mirrored once into `<backup>/photos`.
+- Photos older than 90 days are deleted from `<data>/photos` and `<backup>/photos`; the reading stays and loses the photo reference. Purge runs at startup, after photo confirmations and from `Ajustes → p` / `letocons purge-photos`.
+- The backup folder can be any directory the user chooses; it is not a substitute for an off-machine backup.
+
+### Hyprland / Omarchy integration
+
+- **Theme**: the TUI reads `~/.local/state/omarchy/current/theme/colors.toml` and `theme.name`, polls for changes and re-applies colours live when you switch Omarchy themes.
+- **Window rule** (`contrib/hypr/letocons.lua`): matches the `letocons` app-id with `float`, `size 1500 920`, `center`, `rounding`, `border_size`, `no_blur = false`, `opacity = "0.94 0.90"`.
+- **Binding**: `SUPER + ALT + L` runs `foot --app-id=letocons -T letocons -e letocons`.
+- **Notifications**: `notify-send -a letocons ...` goes through the session notification daemon.
+- The TUI itself works in any terminal; the Hyprland pieces are optional.
+
+## Android app
+
+Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
+
+**Easiest install:** download `letocons-android-0.1.0-debug.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (debug-signed APK; Play Protect may ask to install anyway).
+
+Build from source:
+
+```bash
+cd android
+JAVA_HOME=/opt/android-studio/jbr ./gradlew :app:testDebugUnitTest :app:assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+- **Offline only**: `filesDir/letocons.json` + `filesDir/photos/`. No server, no account, no network permission requested.
+- **Demo seed**: on first launch the app imports the bundled `assets/seed.letocons.zip` (4 demo meters, 28 readings, no photos). Import a package from the desktop to replace/extend it with your own data.
+- **Tabs**:
+  - **Inicio**: meter/register chips, last reading/status, cards (last day, last 7 days, current month + forecast + cost, current cycle cost), 30-day braille line chart, alerts/targets. Buttons for manual reading and photo OCR.
+  - **Gráficas**: day/week/month, line/bars braille chart, window paging, compare consumption registers of the same kind, stats, projection, anomalies and a month calendar heatmap.
+  - **Historial**: readings for the selected register, usage per day, edit/delete, add manual reading.
+  - **Foto**: camera (`TakePicture`) or gallery (`PickVisualMedia`), on-device ML Kit OCR, preview + proposed candidates, mandatory confirmation, manual value/date/note/meter/register, audit copy with 90-day purge. First readings/analog have no prefilled value.
+  - **Ajustes**: export/import `.letocons.zip`, export CSV, meters list, new meter, new target, active targets, about. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
+- **Widget**: "letocons · lectura rápida" (3×2): shows the latest reading for the first active meter with readings, and one tap opens the app with the **Nueva lectura** dialog already open (`ACTION_QUICK_READING`).
+- **No network permission** is declared. Camera photos are taken through the system camera via `FileProvider`; no CAMERA permission is required.
+
+### Exchanging data with the desktop
+
+Both directions use `letocons-YYYYMMDD.letocons.zip` containing `bundle.json` and `photos/<sha256>.<ext>`.
+
+1. **Android → desktop**: Ajustes → *Exportar paquete .letocons.zip* → save to Downloads → copy to the PC. On the desktop: `letocons bundle import FILE.zip` or `Ajustes (9) → i`. It previews counts, then applies.
+2. **Desktop → Android**: `letocons bundle export FILE.letocons.zip` or `Ajustes (9) → z`; transfer the file to the phone; Android Ajustes → *Importar paquete desde archivo*.
+3. Merge rules: meters match by serial (preferred) or normalized name; registers by normalized name; readings by (register, date) and only overwrite when the incoming `updated_at` is newer; tariffs when newer; billing periods by start date; targets by (register, metric, period); photos by SHA-256 (file extracted/added once and linked to the reading). Both apps implement the same rules.
+4. CSV export works on both sides; CSV import is desktop-only.
+
+The bundle format is verified round-trip between the Android app and the desktop core in both directions.
+
+## CLI reference
+
+```
+letocons [--data-dir DIR] [--config FILE] [COMMAND]
+
+  tui                         Open the TUI (default)
+  remind [--today DATE] [--dry-run] [--no-notify]
+                              Send daily missing-reading notifications (systemd timer)
+  import FILE [--meter NAME] [--dry-run]
+                              CSV/TSV/Excel/ODS or .letocons.zip
+  export FILE                 CSV, or .letocons.zip if FILE ends in .zip
+  bundle export FILE [--since DATE]
+  bundle import FILE [--dry-run]
+  seed                        Load the neutral demo meters/readings
+  backup                      Snapshot the DB now into the configured backup folder
+  purge-photos                Delete audit photos past 90 days
+  ocr PHOTO                   Print seven-segment/Tesseract OCR candidates for debugging
+  doctor                      Paths, counts, cost check and available tools
+```
+
+Environment: `LETOCONS_DATA_DIR`, `LETOCONS_CONFIG`, `LETOCONS_NO_NOTIFY=1` disables notifications (used in tests), `LETOCONS_THEME_DIR` overrides the Omarchy theme directory.
+
+## Demo seed
+
+| Meter | Registers | Demo readings |
+|---|---|---|
+| Casa Electricidad (`DEMO-LUZ-01`, digital) | Consumo | 15–21 Dec 2026: 12,000 → 12,080 kWh daily |
+| Solar Bidireccional (`DEMO-SOL-02`, bidirectional) | Importación (consumo), Exportación | 15–21 Dec 2026: 5,000 → 5,061 kWh imported; 300 → 333 kWh exported |
+| Agua Casa (`DEMO-AGUA-03`, mechanical) | Consumo | 15–21 Dec 2026: 120.500 → 122.010 m³ daily |
+| Casa Analógico (`DEMO-ANA-04`, analog) | Consumo | none — manual entry |
+
+## Development
+
+```bash
+cargo test -p letocons-core          # core unit + integration tests
+cargo test                            # workspace tests
+cargo build --release -p letocons     # release binary
+cd android && JAVA_HOME=/opt/android-studio/jbr ./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+Layout:
+
+```
+crates/letocons-core/    Rust library: model, SQLite DB, tariff engine, analysis, braille charts,
+                         import/export, bundle, seed, retention
+crates/letocons-tui/     Rust binary: ratatui TUI (app state/forms, ui rendering, OCR, theme, config, CLI)
+android/                 Kotlin/Compose app (Store.kt, Logic.kt, MainActivity.kt, Widget.kt) + demo seed asset
+contrib/systemd/         letocons-remind.service + .timer
+contrib/hypr/            letocons.lua (window rule + binding)
+scripts/install.sh       User installer
+```
+
+## Known limitations / next steps
+
+- **OCR is best-effort**, never authoritative: clear seven-segment LCDs can be read automatically; blurry/glared LCDs, mechanical water registers and analog dials often need manual input. Confirmation is mandatory and first readings are never prefilled.
+- **No live sync**: Android and desktop share data only through `.letocons.zip`. A local `letocons serve` API + Tailscale + systemd service is the planned next phase; the Rust core was kept separate for that.
+- **Android parity**: tariff and billed-period editing, a photo crop UI and in-app registration editing are desktop-first in v1.
+- **Rust core on Android** is currently not linked via UniFFI; the Android app reimplements the same formulas and bundle format in Kotlin (`Logic.kt`, `Store.kt`), checked by JVM tests plus the desktop round-trip. Shared Rust via UniFFI is the planned cleanup when the server phase lands.
+- **Windows** is untested and not packaged (the TUI should compile for it later).
+- **GUI desktop frontend**: deferred; the core and braille renderer are reusable by an `egui`/`iced` frontend.
+- Real camera OCR on a physical Android device was not exercised in the emulator tests (emulator smoke tests cover launch, seeding, navigation, quick-reading intent and bundle round-trip).
+
+## License
+
+MIT (see `LICENSE`).

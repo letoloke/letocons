@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Four braille-like bars, echoing the TUI charts -->
+    <path android:fillColor="#FAB387" android:pathData="M30,62h8v18h-8z" />
+    <path android:fillColor="#FAB387" android:pathData="M42,46h8v34h-8z" />
+    <path android:fillColor="#89B4FA" android:pathData="M54,34h8v46h-8z" />
+    <path android:fillColor="#A6E3A1" android:pathData="M66,52h8v28h-8z" />
+    <path android:fillColor="#CDD6F4" android:pathData="M28,82h48v3h-48z" />
+</vector>

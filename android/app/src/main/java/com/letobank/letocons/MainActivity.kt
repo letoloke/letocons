@@ -1,0 +1,1168 @@
+package com.letobank.letocons
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
+import kotlin.math.max
+
+// ------------------------------------------------------------------ palette & small UI pieces
+
+val Bg = Color(0xFF11111B)
+val SurfaceCol = Color(0xFF1E1E2E)
+val Surface2 = Color(0xFF313244)
+val Fg = Color(0xFFCDD6F4)
+val Muted = Color(0xFF7F849C)
+val Accent = Color(0xFFFAB387)
+val Blue = Color(0xFF89B4FA)
+val Green = Color(0xFFA6E3A1)
+val Yellow = Color(0xFFF9E2AF)
+val Red = Color(0xFFF38BA8)
+val Mauve = Color(0xFFCBA6F7)
+val BorderC = Color(0xFF45475A)
+
+private val LetoColors = darkColorScheme(
+    primary = Accent, onPrimary = Bg, secondary = Blue, onSecondary = Bg,
+    background = Bg, onBackground = Fg, surface = SurfaceCol, onSurface = Fg,
+    surfaceVariant = Surface2, onSurfaceVariant = Fg, outline = BorderC, error = Red, onError = Bg,
+)
+
+@Composable
+fun LetoconsTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = LetoColors, content = content)
+}
+
+@Composable
+fun Mono(text: String, color: Color = Fg, size: Int = 13, bold: Boolean = false, modifier: Modifier = Modifier, align: TextAlign? = null) {
+    Text(
+        text = text, color = color, fontSize = size.sp, fontFamily = FontFamily.Monospace,
+        fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+        lineHeight = (size + 3).sp, modifier = modifier, textAlign = align,
+    )
+}
+
+@Composable
+fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .padding(end = 6.dp, bottom = 6.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) Accent else Surface2)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Mono(text, color = if (selected) Bg else Fg, size = 12, bold = selected)
+    }
+}
+
+@Composable
+fun Panel(title: String? = null, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(SurfaceCol)
+            .border(1.dp, BorderC, RoundedCornerShape(12.dp))
+            .padding(12.dp)
+    ) {
+        if (title != null) {
+            Mono(" $title", color = Accent, size = 12, bold = true, modifier = Modifier.padding(bottom = 6.dp))
+        }
+        content()
+    }
+}
+
+@Composable
+fun MeterChips(meters: List<Meter>, selectedId: Long?, onSelect: (Long) -> Unit) {
+    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        for (m in meters.filter { !it.archived }) {
+            Chip(m.name, m.id == selectedId) { onSelect(m.id) }
+        }
+    }
+}
+
+@Composable
+fun RegisterChips(meter: Meter?, selectedId: Long?, onSelect: (Long) -> Unit) {
+    val regs = meter?.registers?.filter { it.enabled } ?: emptyList()
+    if (regs.size > 1) {
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            for (r in regs) Chip(r.name + " · " + roleLabel(r.role), r.id == selectedId) { onSelect(r.id) }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ OCR helpers
+
+data class OcrCandidate(val digits: String, val value: Double, val score: Double)
+
+fun expectedDigits(m: Meter?): Int = if (m != null && m.kind == "electricity" && (m.meterType == "digital" || m.meterType == "bidirectional")) 6 else 0
+
+private fun digitsFromToken(raw: String): String? {
+    val sb = StringBuilder()
+    for (ch in raw) {
+        val d = when (ch) {
+            in '0'..'9' -> ch
+            'O', 'o', 'Q', 'D' -> '0'
+            'I', 'l', 'i', '|', '!' -> '1'
+            'Z', 'z' -> '2'
+            'S', 's' -> '5'
+            'G', 'b' -> '6'
+            'T', 't', '?' -> '7'
+            'B' -> '8'
+            'g', 'q' -> '9'
+            else -> return null
+        }
+        sb.append(d)
+    }
+    return sb.toString()
+}
+
+/** Best-effort ranking of numeric tokens returned by ML Kit text recognition. */
+fun extractOcrCandidates(text: String, expected: Int): List<OcrCandidate> {
+    val agg = HashMap<String, OcrCandidate>()
+    val tokens = text.split(Regex("\\s+")).map { it.trim().trim('.', ',', ':', ';', '(', ')', '[', ']') }.filter { it.isNotEmpty() }
+    for ((idx, tok) in tokens.withIndex()) {
+        val digits = digitsFromToken(tok) ?: continue
+        if (digits.length < 4 || digits.length > 9) continue
+        val actual = tok.count { it.isDigit() }
+        if (actual < 3 || actual.toDouble() / digits.length < 0.5) continue
+        var score = 20.0 + (tokens.size - idx).coerceAtLeast(0) * 0.2
+        score += if (expected > 0) {
+            if (digits.length == expected) 40.0 else -7.0 * abs(digits.length - expected)
+        } else {
+            when (digits.length) {
+                5, 6, 7 -> 14.0
+                8 -> 8.0
+                4 -> 2.0
+                else -> -4.0
+            }
+        }
+        score -= (digits.length - actual) * 4.0
+        val value = digits.toDoubleOrNull() ?: continue
+        val cand = OcrCandidate(digits, value, score)
+        val prev = agg[digits]
+        if (prev == null || cand.score > prev.score) agg[digits] = cand
+    }
+    return agg.values.sortedByDescending { it.score }.take(12)
+}
+
+fun validCandidate(c: OcrCandidate, prev: Double?, days: Long): Boolean {
+    if (prev == null) return true
+    val delta = c.value - prev
+    val maxDelta = 500.0 * max(1L, days) + 100.0
+    return delta >= 0.0 && delta <= maxDelta
+}
+
+fun adjustedScore(c: OcrCandidate, expected: Int, prev: Double?, days: Long): Double {
+    var s = c.score
+    if (!validCandidate(c, prev, days)) s -= 1000.0
+    if (expected > 0) s -= 8.0 * abs(c.digits.length - expected)
+    return s
+}
+
+fun bestValidCandidate(cands: List<OcrCandidate>, expected: Int, prev: Double?, days: Long): OcrCandidate? =
+    cands.sortedByDescending { adjustedScore(it, expected, prev, days) }.firstOrNull { validCandidate(it, prev, days) }
+
+fun previousBefore(reg: Register?, date: LocalDate): Pair<Double, Long>? {
+    val prev = reg?.readings?.mapNotNull { r -> parseDateLoose(r.date)?.let { it to r.value } }?.filter { it.first.isBefore(date) }?.maxByOrNull { it.first } ?: return null
+    return prev.second to ChronoUnit.DAYS.between(prev.first, date).coerceAtLeast(1L)
+}
+
+private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
+    addOnSuccessListener { cont.resume(it) }
+    addOnFailureListener { cont.resumeWithException(it) }
+}
+
+private fun createCameraUri(ctx: Context): Uri {
+    val dir = File(ctx.cacheDir, "camera").apply { mkdirs() }
+    val file = File.createTempFile("foto_", ".jpg", dir)
+    return FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+}
+
+// ------------------------------------------------------------------ activity
+
+class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_QUICK_READING = "com.letobank.letocons.QUICK_READING"
+    }
+
+    private var dataState by mutableStateOf(AppData())
+    private var openQuick by mutableStateOf(false)
+    private var quickMeterId by mutableStateOf<Long?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        dataState = Store.load(applicationContext)
+        handleIntent(intent)
+        setContent {
+            LetoconsTheme {
+                LetoconsApp(
+                    data = dataState,
+                    openQuick = openQuick,
+                    quickMeterId = quickMeterId,
+                    onQuickConsumed = { openQuick = false; quickMeterId = null },
+                    onReload = { reload() },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action == ACTION_QUICK_READING || intent?.getBooleanExtra("open_add_reading", false) == true) {
+            val id = intent.getLongExtra("meter_id", -1L)
+            quickMeterId = if (id > 0) id else null
+            openQuick = true
+        }
+    }
+
+    private fun reload() {
+        Store.purgeExpired(applicationContext, dataState)
+        Store.save(applicationContext, dataState)
+        dataState = Store.load(applicationContext)
+        LetoconsWidgetProvider.refreshAll(applicationContext)
+    }
+}
+
+// ------------------------------------------------------------------ app shell
+
+@Composable
+fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickConsumed: () -> Unit, onReload: () -> Unit) {
+    val ctx = LocalContext.current
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val activeMeters = data.meters.filter { !it.archived }
+    var selectedMeterId by rememberSaveable { mutableLongStateOf(activeMeters.firstOrNull()?.id ?: -1L) }
+    val meter = activeMeters.firstOrNull { it.id == selectedMeterId } ?: activeMeters.firstOrNull()
+    LaunchedEffect(meter?.id) { if (meter != null && selectedMeterId != meter.id) selectedMeterId = meter.id }
+
+    var showAddDialog by remember { mutableStateOf(false) }
+    var addMeterId by remember { mutableStateOf<Long?>(null) }
+    var editingReading by remember { mutableStateOf<Pair<Meter, Pair<Register, Reading>>?>(null) }
+    LaunchedEffect(openQuick, data.meters.size) {
+        if (openQuick && data.meters.isNotEmpty()) {
+            addMeterId = quickMeterId ?: meter?.id
+            editingReading = null
+            showAddDialog = true
+            onQuickConsumed()
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
+        // Header.
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Mono("▌letocons", color = Accent, size = 18, bold = true, modifier = Modifier.weight(1f))
+            Mono(fmtDateEs(LocalDate.now()), color = Muted, size = 11)
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            when (tab) {
+                0 -> DashboardScreen(data, meter, onSelectMeter = { selectedMeterId = it }, onAdd = { addMeterId = meter?.id; editingReading = null; showAddDialog = true }, onGoPhotos = { tab = 3 })
+                1 -> ChartsScreen(data, meter, onSelectMeter = { selectedMeterId = it })
+                2 -> HistoryScreen(data, meter, onSelectMeter = { selectedMeterId = it }, onReload = onReload, onEdit = { m, r, rd -> addMeterId = m.id; editingReading = m to (r to rd); showAddDialog = true })
+                3 -> PhotoScreen(data, meter, onSelectMeter = { selectedMeterId = it }, onReload = onReload)
+                4 -> SettingsScreen(data, onReload = onReload)
+            }
+        }
+        // Bottom navigation.
+        Row(modifier = Modifier.fillMaxWidth().background(SurfaceCol).border(1.dp, BorderC).padding(vertical = 6.dp).navigationBarsPadding()) {
+            val tabs = listOf("▰" to "Inicio", "⠿" to "Gráficas", "☰" to "Historial", "◉" to "Foto", "⚙" to "Ajustes")
+            for ((i, t) in tabs.withIndex()) {
+                val active = tab == i
+                Column(
+                    modifier = Modifier.weight(1f).clickable { tab = i }.padding(vertical = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Mono(t.first, color = if (active) Accent else Muted, size = 16, bold = active)
+                    Mono(t.second, color = if (active) Accent else Muted, size = 10, bold = active)
+                }
+            }
+        }
+    }
+
+    if (showAddDialog && data.meters.isNotEmpty()) {
+        val editing = editingReading
+        AddReadingDialog(
+            data = data,
+            initialMeterId = editing?.first?.id ?: addMeterId ?: meter?.id,
+            editing = editing?.second,
+            onDismiss = { showAddDialog = false; editingReading = null },
+            onSaved = { msg ->
+                showAddDialog = false; editingReading = null
+                onReload()
+                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ Dashboard (Inicio)
+
+@Composable
+fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onAdd: () -> Unit, onGoPhotos: () -> Unit) {
+    val active = data.meters.filter { !it.archived }
+    if (meter == null) {
+        EmptyState("Aún no hay medidores.\nAbre Ajustes para añadir uno o importa un paquete desde el escritorio.")
+        return
+    }
+    var selectedRegId by remember(meter.id) { mutableStateOf(Store.defaultRegister(meter)?.id ?: -1L) }
+    val reg = meter.registers.firstOrNull { it.id == selectedRegId } ?: Store.defaultRegister(meter)
+    val today = LocalDate.now()
+    val points = remember(reg?.readings?.size, reg?.id, today) { reg?.let { fullPoints(it, today) } ?: emptyList() }
+    val unit = kindUnit(meter.kind)
+    val tariff = meter.tariff
+    val readings = reg?.readings ?: emptyList()
+    val last = readings.maxByOrNull { it.date }
+    val lastDate = last?.let { parseDateLoose(it.date) }
+    val daysMissing = lastDate?.let { ChronoUnit.DAYS.between(it, today).coerceAtLeast(0L).toInt() }
+
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        MeterChips(active, meter.id, onSelectMeter)
+        RegisterChips(meter, reg?.id) { selectedRegId = it }
+        Panel("Medidor") {
+            Mono("${meter.name} · ${if (meter.kind == "water") "Agua" else "Electricidad"} · ${meter.meterType}", color = Accent, size = 14, bold = true)
+            Mono(
+                if (last != null) "Registro ${reg?.name ?: "—"} · última lectura ${fmtQty(last.value, meter.readingDecimals)} $unit el ${lastDate?.let { fmtDateEs(it) } ?: last.date}"
+                else "Registro ${reg?.name ?: "—"} · sin lecturas todavía",
+                color = Fg, size = 12, modifier = Modifier.padding(top = 3.dp),
+            )
+            val status = when {
+                last == null -> "⚠ Sin lecturas: pulsa 'Registrar lectura' o 'Foto' para empezar."
+                daysMissing != null && daysMissing >= 2 -> "⚠ Faltan $daysMissing día(s) de lectura."
+                daysMissing == 0 -> "✓ Lectura de hoy registrada."
+                else -> "✓ Lectura al día."
+            }
+            Mono(status, color = if (last == null || (daysMissing ?: 0) >= 2) Yellow else Green, size = 12, bold = true, modifier = Modifier.padding(top = 3.dp))
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = onAdd, modifier = Modifier.weight(1f).padding(end = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("＋ Lectura", color = Bg, size = 12, bold = true) }
+            Button(onClick = onGoPhotos, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("◉ Foto + OCR", color = Fg, size = 12, bold = true) }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        // Cards 2x2.
+        val month = monthRange(today)
+        val last7 = today.minusDays(6)
+        val weekSum = sumRange(points, last7, today)
+        val monthSum = sumRange(points, month.first, today)
+        val monthFc = periodForecast(points, month.first, month.second, today)
+        val lastDay = points.lastOrNull { it.consumption != null }
+        val cycle = cycleForMeter(meter, today)
+        val hasCycleUsage = cycle != null && (meterCostForRange(meter, cycle.start, today).usage > 0.0 || meterCostForRange(meter, cycle.start, today).credit > 0.0)
+        val monthCost = meterCostForRange(meter, month.first, today)
+        Row(Modifier.fillMaxWidth()) {
+            StatCard("Último día", lastDay?.let { fmtQty(it.consumption ?: 0.0, decimalsFor(meter.kind)) + " $unit" } ?: "—", lastDay?.let { (if (it.consumptionEstimated) "≈ " else "") + fmtDateEs(it.date) } ?: "requiere 2 lecturas", Modifier.weight(1f).padding(end = 5.dp))
+            StatCard("Últimos 7 días", fmtQty(weekSum, decimalsFor(meter.kind)) + " $unit", "prom ${fmtQty(weekSum / 7.0, 2)} /día", Modifier.weight(1f).padding(start = 5.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            StatCard("Mes actual", fmtQty(monthSum, decimalsFor(meter.kind)) + " $unit", "proy. ${monthFc?.let { fmtQty(it.projected, decimalsFor(meter.kind)) } ?: "—"} · costo ${if (dataDays(points, month.first, today) > 0) fmtMoney(monthCost.total) else "—"}", Modifier.weight(1f).padding(end = 5.dp))
+            val cycText = if (cycle != null) fmtDm(cycle.start) + " – " + fmtDm(cycle.lastDay) else "—"
+            if (cycle != null && hasCycleUsage) {
+                val cost = meterCostForRange(meter, cycle.start, today)
+                StatCard("Ciclo actual", "costo " + fmtMoney(cost.total), fmtQty(cost.usage, decimalsFor(meter.kind)) + " $unit · " + cycText, Modifier.weight(1f).padding(start = 5.dp))
+            } else {
+                StatCard("Ciclo actual", cycText, "sin consumo aún", Modifier.weight(1f).padding(start = 5.dp))
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+
+        // Last 30 days chart.
+        val windowStart = today.minusDays(29)
+        var vals: List<Double?> = (0..29).map { i -> points.firstOrNull { it.date == windowStart.plusDays(i.toLong()) }?.consumption }
+        if (vals.all { it == null } && points.any { it.consumption != null }) {
+            vals = points.filter { it.consumption != null }.takeLast(30).map { it.consumption }
+        }
+        Panel("Consumo diario · últimos 30 días") {
+            if (vals.all { it == null }) {
+                Mono("Aún no hay consumo calculable. Necesitas al menos dos lecturas del registro.", color = Muted, size = 12)
+            } else {
+                val maxV = max(0.001, vals.filterNotNull().maxOrNull() ?: 0.0)
+                BrailleChart(
+                    series = listOf(vals), mode = "line", max = niceMax(maxV * 1.05),
+                    labels = listOf(fmtDm(windowStart), fmtDm(windowStart.plusDays(15)), fmtDm(today)),
+                    colors = listOf(Blue),
+                )
+            }
+        }
+
+        // Alerts and targets.
+        Panel("Alertas y metas") {
+            var any = false
+            if (last == null || (daysMissing ?: 0) >= 2) {
+                any = true
+                Mono(if (last == null) "⚠ Sin lecturas para este registro." else "⚠ Faltan $daysMissing día(s) de lectura en ${reg?.name ?: "el registro"}.", color = Yellow, size = 12)
+            }
+            for (a in detectAnomalies(points).takeLast(2).reversed()) {
+                any = true
+                Mono("▲ Salto el ${fmtDateEs(a.date)}: ${fmtQty(a.value, decimalsFor(meter.kind))} $unit (habitual ${fmtQty(a.baselineMedian, decimalsFor(meter.kind))}).", color = Yellow, size = 12)
+            }
+            for (t in evaluateTargets(data, today).filter { it.registerName == reg?.name && it.state != "ok" }.take(2)) {
+                any = true
+                Mono("${if (t.state == "exceeded") "✖" else "⚠"} Meta ${metricLabel(t.target.metric)} ${periodLabel(t.target.period)}: ${fmtQty(t.pct, 0)}% (${fmtQty(t.current, 2)} / ${fmtQty(t.target.amount, 2)} ${if (t.target.metric == "cost") "$" else unit})", color = if (t.state == "exceeded") Red else Yellow, size = 12)
+            }
+            if (!any) Mono("Sin alertas. Lecturas y metas en orden.", color = Green, size = 12)
+            if (tariff == null) Mono("Sin tarifa configurada para este medidor.", color = Yellow, size = 12)
+        }
+    }
+}
+
+@Composable
+fun StatCard(title: String, value: String, sub: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.clip(RoundedCornerShape(12.dp)).background(SurfaceCol).border(1.dp, BorderC, RoundedCornerShape(12.dp)).padding(10.dp)
+    ) {
+        Mono(title.uppercase(), color = Muted, size = 10, bold = true)
+        Mono(value, color = Accent, size = 15, bold = true, modifier = Modifier.padding(top = 4.dp))
+        Mono(sub, color = Muted, size = 10, modifier = Modifier.padding(top = 2.dp))
+    }
+}
+
+@Composable
+fun EmptyState(text: String) {
+    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Mono(text, color = Muted, size = 13, align = TextAlign.Center)
+    }
+}
+
+// ------------------------------------------------------------------ Braille chart composable
+
+@Composable
+fun BrailleChart(series: List<List<Double?>>, mode: String, max: Double, labels: List<String>, colors: List<Color> = listOf(Blue), heightCells: Int = 8) {
+    val n = series.firstOrNull()?.size ?: 0
+    // Choose how many cells fit the screen width. Monospace 11sp ≈ 6.6dp per cell → derive a conservative width.
+    val grid = remember(series, mode, max, heightCells, colors) {
+        val cells = 46
+        if (mode == "bars" && series.size == 1) barChart(series[0], cells, heightCells, 0.0, max) else lineChart(series, cells, heightCells, 0.0, max)
+    }
+    val lines = remember(grid) { grid.lines() }
+    val color = colors.firstOrNull() ?: Blue
+    Row(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.width(44.dp)) {
+            Mono(fmtQty(max, 1), color = Muted, size = 9)
+            Spacer(Modifier.height(((heightCells - 2) * 4.2).dp.coerceAtLeast(4.dp)))
+            Mono(fmtQty(max / 2, 1), color = Muted, size = 9)
+            Spacer(Modifier.height(((heightCells - 2) * 4.2).dp.coerceAtLeast(4.dp)))
+            Mono("0", color = Muted, size = 9)
+        }
+        Column(modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+            for (line in lines) Mono(line, color = color, size = 11, modifier = Modifier.fillMaxWidth())
+            if (labels.isNotEmpty()) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Mono(labels.first(), color = Muted, size = 9)
+                    Mono(labels.last(), color = Muted, size = 9)
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Gráficas
+
+@Composable
+fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
+    val active = data.meters.filter { !it.archived }
+    if (meter == null) { EmptyState("Sin medidores."); return }
+    var selectedRegId by remember(meter.id) { mutableStateOf(Store.defaultRegister(meter)?.id ?: -1L) }
+    val reg = meter.registers.firstOrNull { it.id == selectedRegId } ?: Store.defaultRegister(meter)
+    var gran by rememberSaveable { mutableStateOf("day") }
+    var mode by rememberSaveable { mutableStateOf("line") }
+    var compare by rememberSaveable { mutableStateOf(false) }
+    var offset by rememberSaveable { mutableIntStateOf(0) }
+    val today = LocalDate.now()
+    val anchor = when (gran) { "week" -> today.minusWeeks(offset.toLong()); "month" -> today.minusMonths(offset.toLong()); else -> today.minusDays(offset.toLong()) }
+    val cutoff = bucketStart(anchor, gran)
+    val nBuckets = if (gran == "day") 30 else 12
+    val kind = meter.kind
+    val unit = kindUnit(kind)
+
+    data class Series(val label: String, val values: List<Double?>, val total: Double, val avg: Double, val est: Int)
+    val chartSeries: List<Series>
+    val starts: List<LocalDate>
+    if (compare) {
+        val maps = ArrayList<Pair<String, Map<LocalDate, UsageBucket>>>()
+        val allStarts = sortedSetOf<LocalDate>()
+        for (m in active.filter { it.kind == kind }) for (r in m.registers.filter { it.enabled && it.role == "consumption" }) {
+            val buckets = aggregate(fullPoints(r, today), gran).associateBy { it.start }
+            allStarts.addAll(buckets.keys.filter { !it.isAfter(cutoff) })
+            maps.add((m.name + " · " + r.name) to buckets)
+        }
+        starts = allStarts.toList().takeLast(nBuckets)
+        chartSeries = maps.map { (label, buckets) ->
+            val values = starts.map { buckets[it]?.value }
+            val total = values.filterNotNull().sum()
+            val count = values.count { it != null }
+            Series(label, values, total, if (count > 0) total / count else 0.0, starts.sumOf { buckets[it]?.estimatedDays ?: 0 })
+        }
+    } else {
+        val buckets = aggregate(fullPoints(reg!!, today), gran).filter { !it.start.isAfter(cutoff) }.takeLast(nBuckets)
+        starts = buckets.map { it.start }
+        val values = buckets.map { it.value }
+        val total = values.sum()
+        chartSeries = listOf(Series(meter.name + " · " + (reg?.name ?: ""), values, total, if (values.isEmpty()) 0.0 else total / values.size, buckets.sumOf { it.estimatedDays }))
+    }
+    val labels = starts.map { bucketLabel(it, gran) }
+    val allNone = chartSeries.all { s -> s.values.all { it == null } }
+
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        MeterChips(active, meter.id, onSelectMeter)
+        RegisterChips(meter, reg?.id) { selectedRegId = it }
+        Panel {
+            Mono("Medidor: ${meter.name}" + if (compare) " · comparando ${chartSeries.size} registro(s) de ${if (kind == "water") "agua" else "electricidad"}" else " · ${reg?.name ?: ""}", color = Accent, size = 12, bold = true)
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                Chip("Día", gran == "day") { gran = "day"; offset = 0 }
+                Chip("Semana", gran == "week") { gran = "week"; offset = 0 }
+                Chip("Mes", gran == "month") { gran = "month"; offset = 0 }
+                Spacer(Modifier.width(8.dp))
+                Chip(if (mode == "line") "Vista: Línea" else "Vista: Barras", false) { mode = if (mode == "line") "bars" else "line" }
+                Chip(if (compare) "Comparar ✓" else "Comparar", compare) { compare = !compare }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton(onClick = { offset += 1 }) { Mono("◀ anterior", color = Blue, size = 12) }
+                Mono(if (offset == 0) "hoy" else "−$offset ${if (gran == "day") "día(s)" else if (gran == "week") "semana(s)" else "mes(es)"}", color = Fg, size = 12)
+                TextButton(onClick = { if (offset > 0) offset -= 1 }) { Mono("siguiente ▶", color = if (offset > 0) Blue else Muted, size = 12) }
+                if (offset > 0) TextButton(onClick = { offset = 0 }) { Mono("Hoy", color = Accent, size = 12) }
+            }
+            Mono("Ventana: ${labels.firstOrNull() ?: "—"} → ${labels.lastOrNull() ?: "—"}", color = Muted, size = 11)
+        }
+        Panel(if (compare) "Comparación por ${granLabel(gran)}" else "Consumo por ${granLabel(gran)}") {
+            if (allNone || chartSeries.isEmpty()) {
+                Mono("Sin datos en esta ventana. Añade lecturas o mueve la ventana con ◀ ▶.", color = Muted, size = 12)
+            } else {
+                val maxV = max(0.001, chartSeries.flatMap { it.values }.filterNotNull().maxOrNull() ?: 0.0)
+                BrailleChart(
+                    series = chartSeries.map { it.values }, mode = if (compare) "line" else mode,
+                    max = niceMax(maxV * 1.08), labels = labels,
+                    colors = listOf(Blue, Green, Mauve, Yellow, Accent, Red),
+                    heightCells = 9,
+                )
+            }
+        }
+        Panel(if (compare) "Series comparadas" else "Estadísticas de la ventana") {
+            if (compare) {
+                for ((i, s) in chartSeries.withIndex()) {
+                    Mono("● ${s.label}", color = listOf(Blue, Green, Mauve, Yellow, Accent, Red)[i % 6], size = 11, bold = true)
+                    Mono("  total ${fmtQty(s.total, decimalsFor(kind))} $unit · prom ${fmtQty(s.avg, decimalsFor(kind))} $unit", color = Muted, size = 11)
+                }
+            } else {
+                val s = chartSeries.first()
+                Mono("Total ventana: ${fmtQty(s.total, decimalsFor(kind))} $unit", color = Blue, size = 12, bold = true)
+                Mono("Promedio: ${fmtQty(s.avg, decimalsFor(kind))} $unit · días estimados: ${s.est}", color = Muted, size = 11)
+                val pts = reg?.let { fullPoints(it, today) } ?: emptyList()
+                periodForecast(pts, monthRange(today).first, monthRange(today).second, today)?.let {
+                    Mono("Proyección del mes: ${fmtQty(it.projected, decimalsFor(kind))} $unit", color = Muted, size = 11)
+                }
+                val anom = detectAnomalies(pts).lastOrNull { ChronoUnit.DAYS.between(it.date, today) <= 30 }
+                if (anom != null) Mono("▲ Salto el ${fmtDateEs(anom.date)}: ${fmtQty(anom.value, decimalsFor(kind))} $unit (habitual ${fmtQty(anom.baselineMedian, decimalsFor(kind))})", color = Yellow, size = 11)
+                else Mono("Sin saltos anómalos recientes (28 días, mediana + MAD).", color = Green, size = 11)
+            }
+        }
+        // Calendar heatmap (selected register, anchor month).
+        val ptsCal = reg?.let { fullPoints(it, today) } ?: emptyList()
+        Panel("Calor · ${monthNameEs(anchor.monthValue)} ${anchor.year}") {
+            val (cells, _) = monthCells(anchor)
+            val valsByDate = ptsCal.associateBy { it.date }
+            val maxMonth = cells.mapNotNull { valsByDate[it.second]?.consumption }.maxOrNull() ?: 0.001
+            val firstWd = anchor.withDayOfMonth(1).dayOfWeek.value - 1
+            Row(Modifier.fillMaxWidth()) { for (d in listOf("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")) Mono(d, color = Muted, size = 9, modifier = Modifier.weight(1f), align = TextAlign.Center) }
+            val totalSlots = ((firstWd + cells.size + 6) / 7) * 7
+            for (row in 0 until totalSlots / 7) {
+                Row(Modifier.fillMaxWidth().padding(top = 3.dp)) {
+                    for (col in 0..6) {
+                        val slot = row * 7 + col
+                        val cell = cells.firstOrNull { it.first == slot }
+                        if (cell == null) {
+                            Spacer(Modifier.weight(1f).aspectRatio(1f).padding(1.dp))
+                        } else {
+                            val p = valsByDate[cell.second]
+                            val v = p?.consumption
+                            val bg = if (v != null) mixColor(Bg, Blue, 0.25 + 0.18 * heatLevel(v, maxMonth)) else mixColor(Bg, Fg, 0.08)
+                            val fgC = if (v != null && v / maxMonth > 0.6) Bg else Fg
+                            Box(
+                                modifier = Modifier.weight(1f).aspectRatio(1f).padding(1.dp).clip(RoundedCornerShape(4.dp)).background(bg)
+                                    .then(if (cell.second == anchor) Modifier.border(1.dp, Accent, RoundedCornerShape(4.dp)) else Modifier),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Mono("${cell.second.dayOfMonth}${if (p?.consumptionEstimated == true) "~" else ""}", color = fgC, size = 9, bold = p?.consumption != null)
+                            }
+                        }
+                    }
+                }
+            }
+            Mono("Escala: más azul = más consumo (máx ${fmtQty(maxMonth, decimalsFor(kind))} $unit) · ~ estimado", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+        }
+    }
+}
+
+fun mixColor(a: Color, b: Color, t: Double): Color {
+    val tt = t.coerceIn(0.0, 1.0).toFloat()
+    return Color(
+        red = a.red + (b.red - a.red) * tt,
+        green = a.green + (b.green - a.green) * tt,
+        blue = a.blue + (b.blue - a.blue) * tt,
+        alpha = 1f,
+    )
+}
+
+// ------------------------------------------------------------------ Historial
+
+@Composable
+fun HistoryScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onReload: () -> Unit, onEdit: (Meter, Register, Reading) -> Unit) {
+    val ctx = LocalContext.current
+    val active = data.meters.filter { !it.archived }
+    if (meter == null) { EmptyState("Sin medidores."); return }
+    var selectedRegId by remember(meter.id) { mutableStateOf(Store.defaultRegister(meter)?.id ?: -1L) }
+    val reg = meter.registers.firstOrNull { it.id == selectedRegId } ?: Store.defaultRegister(meter)
+    var showAdd by remember { mutableStateOf(false) }
+    val unit = kindUnit(meter.kind)
+    val today = LocalDate.now()
+    val points = remember(reg?.readings?.size, reg?.id, today) { reg?.let { fullPoints(it, today) } ?: emptyList() }
+    val rows = reg?.readings?.sortedByDescending { it.date } ?: emptyList()
+
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        MeterChips(active, meter.id, onSelectMeter)
+        RegisterChips(meter, reg?.id) { selectedRegId = it }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Mono("Historial · ${rows.size} lectura(s)", color = Accent, size = 13, bold = true, modifier = Modifier.weight(1f))
+            Button(onClick = { showAdd = true }, colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("＋ Añadir", color = Bg, size = 11, bold = true) }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (rows.isEmpty()) Panel { Mono("Sin lecturas para este registro. Añade una manualmente o usa la pestaña Foto.", color = Muted, size = 12) }
+        for (r in rows) {
+            val pt = points.firstOrNull { it.date == (parseDateLoose(r.date) ?: today) }
+            Panel {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Mono("${fmtDateEs(parseDateLoose(r.date) ?: today)} · ${fmtQty(r.value, meter.readingDecimals)} $unit", color = Fg, size = 13, bold = true)
+                        val cons = pt?.consumption
+                        Mono("Uso/día: " + (cons?.let { fmtQty(it, decimalsFor(meter.kind)) + " $unit" + (if (pt.consumptionEstimated) " ~" else "") } ?: "—") + " · fuente ${sourceLabel(r.source)}", color = Muted, size = 11)
+                        if (!r.note.isNullOrBlank()) Mono(r.note ?: "", color = Muted, size = 11)
+                    }
+                    TextButton(onClick = { onEdit(meter, reg!!, r) }) { Mono("✎", color = Blue, size = 15) }
+                    TextButton(onClick = {
+                        reg?.readings?.removeAll { it.id == r.id }
+                        Store.save(ctx, data)
+                        onReload()
+                        Toast.makeText(ctx, "Lectura eliminada", Toast.LENGTH_SHORT).show()
+                    }) { Mono("🗑", color = Red, size = 14) }
+                }
+            }
+        }
+    }
+    if (showAdd) {
+        AddReadingDialog(
+            data = data, initialMeterId = meter.id, initialRegisterId = reg?.id, editing = null,
+            onDismiss = { showAdd = false },
+            onSaved = { msg -> showAdd = false; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ Add / edit reading dialog
+
+@Composable
+fun AddReadingDialog(
+    data: AppData,
+    initialMeterId: Long?,
+    initialRegisterId: Long? = null,
+    editing: Pair<Register, Reading>? = null,
+    onDismiss: () -> Unit,
+    onSaved: (String) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val active = data.meters.filter { !it.archived }
+    var meterId by remember { mutableStateOf(initialMeterId ?: active.firstOrNull()?.id ?: -1L) }
+    val meter = active.firstOrNull { it.id == meterId } ?: active.firstOrNull()
+    val initialReg = initialRegisterId ?: editing?.first?.id ?: meter?.let { Store.defaultRegister(it)?.id } ?: -1L
+    var registerId by remember { mutableStateOf(initialReg) }
+    val register = meter?.registers?.firstOrNull { it.id == registerId } ?: meter?.let { Store.defaultRegister(it) }
+    var date by remember { mutableStateOf(editing?.second?.date ?: LocalDate.now().toString()) }
+    var value by remember { mutableStateOf(editing?.second?.let { fmtQty(it.value, max(meter?.readingDecimals ?: 0, 0)) } ?: "") }
+    var note by remember { mutableStateOf(editing?.second?.note ?: "") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceCol,
+        title = { Mono(if (editing != null) "Editar lectura" else "Nueva lectura", color = Accent, size = 16, bold = true) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                if (editing == null) {
+                    Mono("Medidor", color = Muted, size = 11)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        for (m in active) Chip(m.name, m.id == meter?.id) {
+                            meterId = m.id
+                            registerId = Store.defaultRegister(m)?.id ?: -1L
+                            value = ""; error = null
+                        }
+                    }
+                    if ((meter?.registers?.count { it.enabled } ?: 0) > 1) {
+                        Mono("Registro", color = Muted, size = 11)
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            for (r in meter?.registers?.filter { it.enabled } ?: emptyList()) Chip(r.name, r.id == register?.id) {
+                                registerId = r.id; value = ""; error = null
+                            }
+                        }
+                    }
+                    OutlinedTextField(value = date, onValueChange = { date = it; error = null }, label = { Text("Fecha (AAAA-MM-DD)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(6.dp))
+                } else {
+                    Mono("${meter?.name ?: ""} · ${register?.name ?: ""} · ${fmtDateEs(parseDateLoose(editing.second.date) ?: LocalDate.now())}", color = Muted, size = 11, modifier = Modifier.padding(bottom = 6.dp))
+                }
+                OutlinedTextField(value = value, onValueChange = { value = it; error = null }, label = { Text(if (meter?.kind == "water") "Valor (m³)" else "Valor (kWh)") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Nota (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val d = parseDateLoose(date)
+                val v = value.trim().replace(',', '.').replace(" ", "").toDoubleOrNull()
+                if (meter == null || register == null) { error = "Selecciona medidor y registro"; return@TextButton }
+                if (d == null) { error = "Fecha inválida (usa AAAA-MM-DD)"; return@TextButton }
+                if (d.isAfter(LocalDate.now().plusDays(1))) { error = "La fecha está en el futuro"; return@TextButton }
+                if (v == null || v < 0) { error = "Valor inválido"; return@TextButton }
+                val existed = register.readings.any { it.date == d.toString() }
+                Store.upsertReading(
+                    data, register, d.toString(), v, if (editing != null) "manual" else "manual",
+                    if (editing != null) editing.second.ocrValue else null,
+                    note.trim().ifEmpty { null },
+                )
+                onSaved(if (existed) "Lectura actualizada" else "Lectura guardada")
+            }) { Mono("Guardar", color = Accent, size = 13, bold = true) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Mono("Cancelar", color = Muted, size = 13) } },
+    )
+}
+
+// ------------------------------------------------------------------ Fotos + OCR
+
+@Composable
+fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onReload: () -> Unit) {
+    val ctx = LocalContext.current
+    val active = data.meters.filter { !it.archived }
+    val scope = rememberCoroutineScope()
+    var pendingUri by remember { mutableStateOf<Uri?>(null) }
+    var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    var bitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var ocrLoading by remember { mutableStateOf(false) }
+    var ocrText by remember { mutableStateOf("") }
+    var ocrError by remember { mutableStateOf<String?>(null) }
+    var candidates by remember { mutableStateOf<List<OcrCandidate>>(emptyList()) }
+    var meterId by remember { mutableStateOf(meter?.id ?: -1L) }
+    val formMeter = active.firstOrNull { it.id == meterId } ?: active.firstOrNull()
+    var registerId by remember(formMeter?.id) { mutableStateOf(formMeter?.let { Store.defaultRegister(it)?.id } ?: -1L) }
+    val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
+    var date by remember { mutableStateOf(LocalDate.now().toString()) }
+    var value by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    var valueTouched by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        if (ok) { pendingUri = cameraUri; date = LocalDate.now().toString(); value = ""; note = ""; valueTouched = false; candidates = emptyList(); ocrText = ""; error = null }
+    }
+    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) { pendingUri = uri; date = LocalDate.now().toString(); value = ""; note = ""; valueTouched = false; candidates = emptyList(); ocrText = ""; error = null }
+    }
+
+    // OCR + preview when a photo is picked.
+    LaunchedEffect(pendingUri) {
+        val uri = pendingUri ?: return@LaunchedEffect
+        ocrLoading = true; ocrError = null
+        bitmap = withContext(Dispatchers.IO) {
+            try {
+                ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
+            } catch (_: Exception) { null }
+        }
+        try {
+            val text = withContext(Dispatchers.IO) {
+                val img = InputImage.fromFilePath(ctx, uri)
+                val result = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(img).awaitResult()
+                result.text
+            }
+            ocrText = text
+            candidates = extractOcrCandidates(text, expectedDigits(formMeter))
+        } catch (e: Exception) {
+            ocrError = "OCR no disponible: ${e.message ?: "error"}"
+            ocrText = ""
+            candidates = emptyList()
+        }
+        ocrLoading = false
+    }
+
+    // Re-rank candidates and auto-fill (only against a known previous reading, never for analog/first).
+    val today = LocalDate.now()
+    LaunchedEffect(formMeter?.id, formReg?.id, date, ocrText) {
+        candidates = extractOcrCandidates(ocrText, expectedDigits(formMeter))
+        if (!valueTouched) {
+            val d = parseDateLoose(date)
+            val prev = previousBefore(formReg, d ?: today)
+            val best = if (formMeter?.meterType == "analog" || prev == null) null else bestValidCandidate(candidates, expectedDigits(formMeter), prev.first, prev.second)
+            value = best?.digits ?: ""
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        if (pendingUri == null) {
+            Panel("Foto · OCR con confirmación obligatoria") {
+                Mono("Toma una foto o elige una de la galería. La app propone una lectura y tú la confirmas o corriges antes de guardar.", color = Fg, size = 12)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    Button(onClick = {
+                        val uri = createCameraUri(ctx); cameraUri = uri; cameraLauncher.launch(uri)
+                    }, modifier = Modifier.weight(1f).padding(end = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("◉ Tomar foto", color = Bg, size = 12, bold = true) }
+                    Button(onClick = { galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("🖼 Galería", color = Fg, size = 12, bold = true) }
+                }
+                Mono("Funciona sin conexión (ML Kit en el dispositivo). Medidores analógicos: captura manual.", color = Muted, size = 11, modifier = Modifier.padding(top = 8.dp))
+                Mono("Las fotos se guardan como auditoría 90 días en el almacenamiento privado de la app y viajan en el paquete .letocons.zip.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+            }
+            val recent = data.photos.sortedByDescending { it.importedAt }.take(8)
+            Panel("Fotos recientes · ${data.photos.size}") {
+                if (recent.isEmpty()) Mono("Aún no hay fotos.", color = Muted, size = 12)
+                for (p in recent) {
+                    val m = p.meterId?.let { id -> data.meters.firstOrNull { it.id == id } }
+                    Mono("● ${p.originalName.take(26)} · ${m?.name ?: "sin medidor"} · se purga ${p.purgeAfter.take(10)}" + (p.ocrCandidate?.let { " · OCR ${fmtQty(it, 0)}" } ?: ""), color = Muted, size = 11, modifier = Modifier.padding(vertical = 2.dp))
+                }
+            }
+        } else {
+            Panel("Confirmar foto · revisa la propuesta OCR") {
+                if (bitmap != null) {
+                    Image(bitmap = bitmap!!, contentDescription = "Foto del medidor", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().height(170.dp).clip(RoundedCornerShape(8.dp)).background(Bg))
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (ocrLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.CircularProgressIndicator(color = Accent, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp)); Mono("Leyendo la foto con OCR…", color = Muted, size = 12)
+                    }
+                } else {
+                    val prev = previousBefore(formReg, parseDateLoose(date) ?: today)
+                    val expected = expectedDigits(formMeter)
+                    if (candidates.isEmpty()) {
+                        Mono("OCR sin propuesta válida. Escribe la lectura manualmente.", color = Yellow, size = 12)
+                    } else {
+                        Mono("Propuestas OCR (toca una para usarla; ✓ = válida frente a la lectura anterior):", color = Muted, size = 11)
+                        Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp)) {
+                            for (c in candidates.take(8)) {
+                                val ok = prev == null || validCandidate(c, prev.first, prev.second)
+                                val sel = value.trim() == c.digits
+                                Chip("${c.digits} ${if (prev == null) "·" else if (ok) "✓" else "✗"}", sel) { value = c.digits; valueTouched = true; error = null }
+                            }
+                        }
+                    }
+                    if (ocrError != null) Mono("⚠ $ocrError", color = Yellow, size = 11)
+                }
+                Spacer(Modifier.height(6.dp))
+                Mono("Medidor", color = Muted, size = 11)
+                MeterChips(active, formMeter?.id) { id -> meterId = id; valueTouched = false; value = "" }
+                if ((formMeter?.registers?.count { it.enabled } ?: 0) > 1) {
+                    Mono("Registro", color = Muted, size = 11)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        for (r in formMeter?.registers?.filter { it.enabled } ?: emptyList()) Chip(r.name, r.id == formReg?.id) { registerId = r.id; valueTouched = false; value = "" }
+                    }
+                }
+                OutlinedTextField(value = date, onValueChange = { date = it; valueTouched = false; error = null }, label = { Text("Fecha (AAAA-MM-DD)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = value, onValueChange = { value = it; valueTouched = true; error = null }, label = { Text(if (formMeter?.kind == "water") "Valor (m³)" else "Valor (kWh)") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Nota (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = { pendingUri = null; bitmap = null; candidates = emptyList(); ocrText = ""; error = null }, modifier = Modifier.weight(1f).padding(end = 5.dp)) { Mono("Cancelar", color = Muted, size = 12) }
+                    Button(onClick = {
+                        val m = formMeter; val r = formReg
+                        val d = parseDateLoose(date)
+                        val v = value.trim().replace(',', '.').toDoubleOrNull()
+                        if (m == null || r == null) { error = "Selecciona medidor y registro"; return@Button }
+                        if (d == null) { error = "Fecha inválida (usa AAAA-MM-DD)"; return@Button }
+                        if (d.isAfter(LocalDate.now().plusDays(1))) { error = "La fecha está en el futuro"; return@Button }
+                        if (v == null || v < 0) { error = "Valor inválido: escribe la lectura del medidor"; return@Button }
+                        try {
+                            val uri = pendingUri!!
+                            val top = candidates.firstOrNull()
+                            val photo = Store.savePhoto(ctx, data, uri, top?.value, top?.digits)
+                            val reading = Store.upsertReading(data, r, d.toString(), v, "photo", top?.value, note.trim().ifEmpty { null }, photo.id)
+                            photo.meterId = m.id; photo.registerId = r.id; photo.readingDate = d.toString()
+                            if (photo.ocrText == null) photo.ocrText = ocrText.take(300)
+                            reading.photoId = photo.id
+                            Store.purgeExpired(ctx, data)
+                            pendingUri = null; bitmap = null; candidates = emptyList(); ocrText = ""
+                            onReload()
+                            Toast.makeText(ctx, "Lectura guardada: ${r.name} = ${fmtQty(v, 3)} (${fmtDateEs(d)})", Toast.LENGTH_SHORT).show()
+                        } catch (e: Exception) {
+                            error = "No se pudo guardar la foto: ${e.message ?: "error"}"
+                        }
+                    }, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("Guardar lectura", color = Bg, size = 12, bold = true) }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Ajustes, medidores, metas, intercambio
+
+@Composable
+fun SettingsScreen(data: AppData, onReload: () -> Unit) {
+    val ctx = LocalContext.current
+    var message by remember { mutableStateOf<String?>(null) }
+    var showAddMeter by remember { mutableStateOf(false) }
+    var showAddTarget by remember { mutableStateOf(false) }
+
+    val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { Store.exportBundle(ctx, data, it) }
+                message = "Paquete exportado: ${data.meters.size} medidores, ${data.photos.size} fotos. Compártelo con el escritorio (Ajustes → i)."
+            } catch (e: Exception) { message = "Error al exportar: ${e.message}" }
+        }
+    }
+    val exportCsvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) {
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { it.write(Store.exportCsv(data).toByteArray(Charsets.UTF_8)) }
+                message = "CSV exportado."
+            } catch (e: Exception) { message = "Error al exportar CSV: ${e.message}" }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                val rep = ctx.contentResolver.openInputStream(uri)?.use { Store.importBundle(ctx, data, it, "paquete") } ?: throw IllegalStateException("No se pudo abrir el archivo")
+                Store.purgeExpired(ctx, data)
+                onReload()
+                message = "Paquete importado: ${rep.summary()}"
+            } catch (e: Exception) { message = "Error al importar: ${e.message}" }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        if (message != null) Panel("Aviso") { Mono(message ?: "", color = Green, size = 12) }
+        Panel("Datos") {
+            Mono("${data.meters.count { !it.archived }} medidores activos · ${data.meters.sumOf { it.registers.sumOf { r -> r.readings.size } }} lecturas · ${data.photos.size} fotos", color = Fg, size = 12, bold = true)
+            Mono("Almacenamiento privado de la app (sin servidor). Las fotos de auditoría se purgan a los 90 días; las lecturas se conservan.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+            Mono("Respaldo = exportar el paquete .letocons.zip y guardarlo fuera del teléfono.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+        }
+        Panel("Intercambio con el escritorio") {
+            Mono("El paquete .letocons.zip lleva medidores, registros, lecturas, tarifas, metas, periodos y fotos. Se combina sin duplicar: solo sobrescribe lecturas más nuevas.", color = Muted, size = 11)
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { exportZipLauncher.launch("letocons-${LocalDate.now()}.letocons.zip") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("Exportar paquete .letocons.zip", color = Bg, size = 12, bold = true) }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) }, modifier = Modifier.fillMaxWidth()) { Mono("Importar paquete desde archivo", color = Fg, size = 12) }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = { exportCsvLauncher.launch("letocons-lecturas-${LocalDate.now()}.csv") }, modifier = Modifier.fillMaxWidth()) { Mono("Exportar lecturas a CSV", color = Fg, size = 12) }
+        }
+        Panel("Medidores") {
+            for (m in data.meters.filter { !it.archived }) {
+                Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                    Mono("● ${m.name}", color = Fg, size = 13, bold = true)
+                    val t = m.tariff
+                    Mono("${if (m.kind == "water") "Agua" else "Electricidad"} · ${m.meterType} · serie ${m.serial ?: "—"} · ${m.registers.size} registro(s)", color = Muted, size = 11)
+                    Mono("Tarifa: ${t?.name ?: "sin tarifa"} · ${if (t?.kind == "flat") "plana ${t.flatPrice?.let { fmtMoney(it) } ?: "—"} /${kindUnit(m.kind)}" else "bloques CFE · IVA ${t?.taxPct ?: 0.0}% · fijo ${fmtMoney(t?.fixedCharge ?: 0.0)}"}", color = Muted, size = 11)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = { showAddMeter = true }, modifier = Modifier.fillMaxWidth()) { Mono("＋ Nuevo medidor", color = Fg, size = 12) }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = { showAddTarget = true }, modifier = Modifier.fillMaxWidth()) { Mono("＋ Nueva meta (consumo o costo)", color = Fg, size = 12) }
+            Mono("Para editar tarifas (bloques, IVA, DAP, precio de agua) y periodos facturados usa el escritorio; se sincronizan al importar el paquete.", color = Muted, size = 11, modifier = Modifier.padding(top = 6.dp))
+        }
+        Panel("Metas activas") {
+            val targets = evaluateTargets(data, LocalDate.now())
+            if (targets.isEmpty()) Mono("Sin metas. Añade una con el botón de arriba o desde el escritorio.", color = Muted, size = 12)
+            for (t in targets) {
+                val color = when (t.state) { "exceeded" -> Red; "warning" -> Yellow; else -> Green }
+                Mono("${t.registerName} · ${metricLabel(t.target.metric)} ${periodLabel(t.target.period)}: ${fmtQty(t.current, 2)} / ${fmtQty(t.target.amount, 2)} ${if (t.target.metric == "cost") "$" else t.unit} (${fmtQty(t.pct, 0)}%) ${stateLabel(t.state)}", color = color, size = 11, modifier = Modifier.padding(vertical = 2.dp))
+            }
+        }
+        Panel("Acerca de") {
+            Mono("letocons 0.1.0 · Android offline · Kotlin + Compose + ML Kit · base de datos local y paquetes compatibles con la TUI de escritorio en Rust.", color = Muted, size = 11)
+            Mono("El widget de inicio registra una lectura en un toque. Añádelo desde la pantalla de inicio → Widgets → letocons.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+        }
+    }
+
+    if (showAddMeter) {
+        AddMeterDialog(data, onDismiss = { showAddMeter = false }, onSaved = { msg -> showAddMeter = false; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() })
+    }
+    if (showAddTarget) {
+        AddTargetDialog(data, onDismiss = { showAddTarget = false }, onSaved = { msg -> showAddTarget = false; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() })
+    }
+}
+
+@Composable
+fun AddMeterDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var kind by remember { mutableStateOf("electricity") }
+    var serial by remember { mutableStateOf("") }
+    var meterType by remember { mutableStateOf("digital") }
+    var decimals by remember { mutableStateOf("0") }
+    var notes by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = SurfaceCol,
+        title = { Mono("Nuevo medidor", color = Accent, size = 16, bold = true) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    Chip("Electricidad", kind == "electricity") { kind = "electricity"; if (meterType == "mechanical") meterType = "digital"; if (decimals == "3") decimals = "0" }
+                    Chip("Agua", kind == "water") { kind = "water"; if (meterType == "digital" || meterType == "bidirectional") meterType = "mechanical"; if (decimals == "0") decimals = "3" }
+                }
+                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text("Nombre") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = serial, onValueChange = { serial = it }, label = { Text("Serie (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                Mono("Tipo de medidor", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (t in listOf("digital", "bidirectional", "analog", "mechanical")) Chip(t, meterType == t) { meterType = t }
+                }
+                Mono("Decimales de la lectura", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (d in listOf("0", "1", "2", "3")) Chip(d, decimals == d) { decimals = d }
+                }
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notas (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (name.trim().isEmpty()) { error = "El nombre es obligatorio"; return@TextButton }
+                Store.addMeter(data, name, kind, serial, null, meterType, decimals.toIntOrNull() ?: 0, notes)
+                onSaved("Medidor '${name.trim()}' creado")
+            }) { Mono("Crear", color = Accent, size = 13, bold = true) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Mono("Cancelar", color = Muted, size = 13) } },
+    )
+}
+
+@Composable
+fun AddTargetDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Unit) {
+    val choices = data.meters.filter { !it.archived }.flatMap { m -> m.registers.filter { it.enabled }.map { m to it } }
+    var choice by remember { mutableStateOf(0) }
+    var metric by remember { mutableStateOf("usage") }
+    var period by remember { mutableStateOf("monthly") }
+    var amount by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = SurfaceCol,
+        title = { Mono("Nueva meta", color = Accent, size = 16, bold = true) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (choices.isEmpty()) { Mono("No hay registros disponibles.", color = Muted, size = 12); return@Column }
+                Mono("Registro", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for ((i, c) in choices.withIndex()) {
+                        val label = if (c.first.registers.size > 1) c.first.name + " · " + c.second.name else c.first.name
+                        Chip(label, choice == i) { choice = i; error = null }
+                    }
+                }
+                Mono("Métrica", color = Muted, size = 11)
+                Row { Chip("Consumo (unidades)", metric == "usage") { metric = "usage" }; Chip("Costo ($)", metric == "cost") { metric = "cost" } }
+                Mono("Periodo", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for ((k, lbl) in listOf("daily" to "Diario", "weekly" to "Semanal", "monthly" to "Mensual", "cycle" to "Ciclo")) Chip(lbl, period == k) { period = k }
+                }
+                OutlinedTextField(value = amount, onValueChange = { amount = it; error = null }, label = { Text("Límite") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val v = amount.trim().replace(',', '.').toDoubleOrNull()
+                if (choices.isEmpty()) { error = "No hay registros"; return@TextButton }
+                if (v == null || v <= 0.0) { error = "Límite inválido"; return@TextButton }
+                val reg = choices[choice.coerceIn(0, choices.size - 1)].second
+                val ex = reg.targets.firstOrNull { it.metric == metric && it.period == period }
+                if (ex != null) { ex.amount = v; ex.enabled = true } else reg.targets.add(Target(metric, period, v, true))
+                onSaved("Meta guardada")
+            }) { Mono("Guardar", color = Accent, size = 13, bold = true) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Mono("Cancelar", color = Muted, size = 13) } },
+    )
+}

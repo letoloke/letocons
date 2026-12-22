@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">letocons</string>
+    <string name="widget_label">letocons · lectura rápida</string>
+    <string name="widget_description">Registra una lectura de tu medidor sin abrir la app</string>
+    <string name="widget_title">▌letocons</string>
+    <string name="widget_empty">Toca para registrar una lectura</string>
+    <string name="widget_action">＋ Registrar lectura</string>
+</resources>

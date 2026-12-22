@@ -1,0 +1,2364 @@
+//! Application state, form/modal logic and key/mouse handling for the TUI.
+
+use crate::config::{save_config, Config, Paths};
+use crate::ocr::{self, adjusted_score, best_valid_candidate, candidate_is_valid, OcrCandidate, OcrResult};
+use crate::theme::{Theme, ThemeWatcher};
+use chrono::{Datelike, Duration, Local, NaiveDate, Utc};
+use letocons_core::analysis::*;
+use letocons_core::db::Db;
+use letocons_core::exchange::*;
+use letocons_core::model::*;
+use letocons_core::seed;
+use letocons_core::tariff::*;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration as StdDuration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Dashboard,
+    Charts,
+    History,
+    Meters,
+    Costs,
+    Targets,
+    Photos,
+    Import,
+    Settings,
+}
+
+impl Screen {
+    pub const ALL: [Screen; 9] = [
+        Screen::Dashboard,
+        Screen::Charts,
+        Screen::History,
+        Screen::Meters,
+        Screen::Costs,
+        Screen::Targets,
+        Screen::Photos,
+        Screen::Import,
+        Screen::Settings,
+    ];
+    pub fn title(self) -> &'static str {
+        match self {
+            Screen::Dashboard => "Resumen",
+            Screen::Charts => "Gráficas",
+            Screen::History => "Historial",
+            Screen::Meters => "Medidores",
+            Screen::Costs => "Costos",
+            Screen::Targets => "Metas",
+            Screen::Photos => "Fotos",
+            Screen::Import => "Importar",
+            Screen::Settings => "Ajustes",
+        }
+    }
+    pub fn number(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0) + 1
+    }
+    pub fn from_number(n: usize) -> Option<Screen> {
+        if (1..=Self::ALL.len()).contains(&n) {
+            Some(Self::ALL[n - 1])
+        } else {
+            None
+        }
+    }
+    pub fn next(self) -> Screen {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    pub fn prev(self) -> Screen {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartMode {
+    Line,
+    Bars,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Ok,
+    Warn,
+    Err,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub label: String,
+    pub value: String,
+    pub hint: String,
+    /// When present, the field is a selector over these options (the value is ignored).
+    pub options: Option<Vec<String>>,
+    pub selected: usize,
+    pub readonly: bool,
+    /// Cursor position in chars for text fields.
+    pub cursor: usize,
+}
+
+impl Field {
+    pub fn text(label: &str, value: &str, hint: &str) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            hint: hint.into(),
+            options: None,
+            selected: 0,
+            readonly: false,
+            cursor: value.chars().count(),
+        }
+    }
+    pub fn readonly(label: &str, value: &str) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            hint: String::new(),
+            options: None,
+            selected: 0,
+            readonly: true,
+            cursor: 0,
+        }
+    }
+    pub fn select(label: &str, options: &[&str], selected: usize, hint: &str) -> Self {
+        Self {
+            label: label.into(),
+            value: String::new(),
+            hint: hint.into(),
+            options: Some(options.iter().map(|s| s.to_string()).collect()),
+            selected: selected.min(options.len().saturating_sub(1)),
+            readonly: false,
+            cursor: 0,
+        }
+    }
+    pub fn selected_value(&self) -> String {
+        match &self.options {
+            Some(opts) => opts.get(self.selected).cloned().unwrap_or_default(),
+            None => self.value.clone(),
+        }
+    }
+    pub fn is_select(&self) -> bool {
+        self.options.is_some()
+    }
+    pub fn len_chars(&self) -> usize {
+        self.value.chars().count()
+    }
+    pub fn insert_text(&mut self, text: &str) {
+        let mut chars: Vec<char> = self.value.chars().collect();
+        let pos = self.cursor.min(chars.len());
+        for c in text.chars() {
+            if c == '\n' || c == '\r' || c == '\t' {
+                continue;
+            }
+            chars.insert(pos, c);
+        }
+        self.cursor = pos + text.chars().filter(|c| !matches!(c, '\n' | '\r' | '\t')).count();
+        self.value = chars.into_iter().collect();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FormAction {
+    AddReading,
+    EditReading { id: i64, register_id: i64, date: NaiveDate },
+    AddMeter,
+    EditMeter { id: i64 },
+    AddRegister { meter_id: i64 },
+    EditRegister { id: i64 },
+    Tariff { meter_id: i64 },
+    Target { #[allow(dead_code)] existing_id: Option<i64> },
+    AddBillingPeriod { meter_id: i64 },
+    BackupDir,
+    BackupKeep,
+    ExportCsv,
+    ExportBundle,
+    ImportBundle,
+}
+
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub title: String,
+    pub fields: Vec<Field>,
+    pub focus: usize,
+    pub action: FormAction,
+    pub error: Option<String>,
+}
+
+impl Form {
+    fn normalize_focus(&mut self) {
+        if self.fields.is_empty() {
+            return;
+        }
+        self.focus = self.focus.min(self.fields.len() - 1);
+        if self.fields[self.focus].readonly {
+            self.move_focus(1);
+        }
+    }
+    fn move_focus(&mut self, dir: isize) {
+        let n = self.fields.len();
+        if n == 0 {
+            return;
+        }
+        let mut i = self.focus as isize;
+        for _ in 0..n {
+            i = (i + dir).rem_euclid(n as isize);
+            if !self.fields[i as usize].readonly {
+                self.focus = i as usize;
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum ConfirmAction {
+    DeleteReading { id: i64, label: String },
+    DeleteMeter { id: i64, label: String },
+    DeleteRegister { id: i64, label: String },
+    DeleteTarget { id: i64, label: String },
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum Overlay {
+    Form(Form),
+    Confirm { title: String, message: String, action: ConfirmAction },
+    Photo(PhotoConfirm),
+    ImportConfirm { path: String, report: ImportReport },
+    BundleConfirm { path: String, report: BundleImportReport },
+    Help,
+    Message { title: String, body: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct PhotoConfirm {
+    pub path: String,
+    pub ocr: OcrResult,
+    pub meter_idx: usize,
+    pub registers: Vec<Register>,
+    pub register_idx: usize,
+    pub date: String,
+    pub value: String,
+    pub note: String,
+    pub focus: usize,
+    /// Set when the value field was edited by hand; selector changes then leave it alone.
+    pub value_touched: bool,
+    pub top_candidates: Vec<(OcrCandidate, bool)>,
+    pub error: Option<String>,
+}
+
+pub struct App {
+    pub db: Db,
+    pub paths: Paths,
+    pub config: Config,
+    pub watcher: ThemeWatcher,
+    pub screen: Screen,
+    pub overlay: Option<Overlay>,
+    pub today: NaiveDate,
+    pub selected_meter_id: Option<i64>,
+    pub register_idx: usize,
+    pub chart_gran: Granularity,
+    pub chart_mode: ChartMode,
+    pub chart_offset: i32,
+    pub compare: bool,
+    pub history_sel: usize,
+    /// true = meter list focused on the Meters screen, false = register list.
+    pub meters_focus_meters: bool,
+    pub registers_sel: usize,
+    pub target_sel: usize,
+    pub period_sel: usize,
+    pub photo_input: String,
+    pub import_input: String,
+    pub toast: Option<Toast>,
+    pub should_quit: bool,
+    pub tab_hits: Vec<(u16, u16, u16, Screen)>,
+    pub meter_hits: Vec<(u16, u16, u16, i64)>,
+}
+
+impl App {
+    pub fn new(paths: Paths, config: Config) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&paths.data_dir)?;
+        std::fs::create_dir_all(&paths.photos_dir)?;
+        let db = Db::open(&paths.db_path)?;
+        let mut app = Self {
+            db,
+            paths,
+            config,
+            watcher: ThemeWatcher::new(),
+            screen: Screen::Dashboard,
+            overlay: None,
+            today: Local::now().date_naive(),
+            selected_meter_id: None,
+            register_idx: 0,
+            chart_gran: Granularity::Day,
+            chart_mode: ChartMode::Bars,
+            chart_offset: 0,
+            compare: false,
+            history_sel: 0,
+            meters_focus_meters: true,
+            registers_sel: 0,
+            target_sel: 0,
+            period_sel: 0,
+            photo_input: String::new(),
+            import_input: String::new(),
+            toast: None,
+            should_quit: false,
+            tab_hits: Vec::new(),
+            meter_hits: Vec::new(),
+        };
+        let seeded_now = if app.db.list_meters(true)?.is_empty() && !seed::is_seeded(&app.db) {
+            let n = seed::seed_meters(&app.db)?;
+            n > 0
+        } else {
+            false
+        };
+        if let Some(first) = app.meters().first() {
+            app.set_meter(first.id);
+        }
+        // Housekeeping: remove audit photos older than 90 days.
+        let purged = app.purge_photos_internal(&Utc::now().to_rfc3339());
+        if purged > 0 {
+            let _ = app.backup_db();
+        }
+        if seeded_now {
+            let _ = app.backup_db();
+            app.toast("Datos de demostración cargados: 4 medidores", ToastKind::Ok);
+        }
+        app.notify_pending();
+        Ok(app)
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.watcher.theme
+    }
+
+    // ------------------------------------------------------------ basic helpers
+
+    pub fn meters(&self) -> Vec<Meter> {
+        self.db.list_meters(false).unwrap_or_default()
+    }
+
+    pub fn selected_meter(&self) -> Option<Meter> {
+        let meters = self.meters();
+        if let Some(id) = self.selected_meter_id {
+            if let Some(m) = meters.iter().find(|m| m.id == id) {
+                return Some(m.clone());
+            }
+        }
+        meters.first().cloned()
+    }
+
+    pub fn selected_meter_index(&self) -> usize {
+        let meters = self.meters();
+        let id = self.selected_meter().map(|m| m.id);
+        meters.iter().position(|m| Some(m.id) == id).unwrap_or(0)
+    }
+
+    pub fn meters_and_registers(&self) -> Vec<(Meter, Vec<Register>)> {
+        self.meters()
+            .into_iter()
+            .map(|m| {
+                let regs = self.db.list_registers(m.id).unwrap_or_default();
+                (m, regs)
+            })
+            .collect()
+    }
+
+    pub fn registers_of_selected(&self) -> Vec<Register> {
+        self.selected_meter()
+            .map(|m| self.db.list_registers(m.id).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    pub fn selected_register(&self) -> Option<Register> {
+        let regs = self.registers_of_selected();
+        if regs.is_empty() {
+            return None;
+        }
+        Some(regs[self.register_idx.min(regs.len() - 1)].clone())
+    }
+
+    pub fn set_meter(&mut self, id: i64) {
+        self.selected_meter_id = Some(id);
+        let regs = self.db.list_registers(id).unwrap_or_default();
+        self.register_idx = regs
+            .iter()
+            .position(|r| r.enabled && r.role == RegisterRole::Consumption)
+            .or_else(|| regs.iter().position(|r| r.enabled))
+            .unwrap_or(0);
+        self.history_sel = 0;
+        self.chart_offset = 0;
+        self.registers_sel = 0;
+        self.period_sel = 0;
+    }
+
+    pub fn cycle_meter(&mut self, delta: isize) {
+        let meters = self.meters();
+        if meters.is_empty() {
+            return;
+        }
+        let cur = self.selected_meter_index() as isize;
+        let next = (cur + delta).rem_euclid(meters.len() as isize) as usize;
+        self.set_meter(meters[next].id);
+    }
+
+    pub fn cycle_register(&mut self, delta: isize) {
+        let regs = self.registers_of_selected();
+        if regs.is_empty() {
+            return;
+        }
+        let cur = self.register_idx.min(regs.len() - 1) as isize;
+        let next = (cur + delta).rem_euclid(regs.len() as isize) as usize;
+        self.register_idx = next;
+        self.history_sel = 0;
+    }
+
+    pub fn register_choices(&self) -> Vec<(Meter, Register, String)> {
+        let mut out = Vec::new();
+        for (m, regs) in self.meters_and_registers() {
+            for r in regs {
+                let label = if self
+                    .db
+                    .list_registers(m.id)
+                    .map(|x| x.len() > 1)
+                    .unwrap_or(false)
+                {
+                    format!("{} · {}", m.name, r.name)
+                } else {
+                    m.name.clone()
+                };
+                out.push((m.clone(), r, label));
+            }
+        }
+        out
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        self.toast = Some(Toast {
+            text: msg.into(),
+            kind,
+            at: Instant::now(),
+        });
+    }
+
+    pub fn active_toast(&self) -> Option<&Toast> {
+        self.toast.as_ref().filter(|t| t.at.elapsed() < StdDuration::from_secs(6))
+    }
+
+    pub fn backup_dir(&self) -> PathBuf {
+        self.config.backup_dir(&self.paths.data_dir)
+    }
+
+    // ------------------------------------------------------------ backups, photos
+
+    pub fn backup_db(&self) -> anyhow::Result<Option<PathBuf>> {
+        let dir = self.backup_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("letocons-{}.sqlite3", backup_stamp()));
+        self.db.backup_to(&path)?;
+        // Prune old snapshots.
+        if self.config.backup_keep > 0 {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("letocons-") && n.ends_with(".sqlite3"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            files.sort();
+            if files.len() > self.config.backup_keep {
+                for old in &files[..files.len() - self.config.backup_keep] {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+        Ok(Some(path))
+    }
+
+    /// Mirror any photo missing from the backup folder. Cheap: only copies files that are absent.
+    pub fn mirror_photos_to_backup(&self) -> anyhow::Result<()> {
+        let src = self.paths.photos_dir.clone();
+        let dst = self.backup_dir().join("photos");
+        if !src.exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dst)?;
+        for entry in std::fs::read_dir(&src)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let target = dst.join(entry.file_name());
+            if !target.exists() {
+                let _ = std::fs::copy(&path, &target);
+            }
+        }
+        Ok(())
+    }
+
+    fn backup_after_change(&mut self) {
+        if let Err(e) = self.backup_db() {
+            self.toast(format!("No se pudo respaldar: {e}"), ToastKind::Err);
+        }
+    }
+
+    fn purge_photos_internal(&mut self, now: &str) -> usize {
+        let due = self.db.photos_purge_due(now).unwrap_or_default();
+        let backup_photos = self.backup_dir().join("photos");
+        let mut n = 0;
+        for p in due {
+            let _ = std::fs::remove_file(self.paths.photos_dir.join(&p.stored_path));
+            let _ = std::fs::remove_file(backup_photos.join(&p.stored_path));
+            if self.db.delete_photo_row(p.id).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    // ------------------------------------------------------------ notifications
+
+    fn notifications_enabled(&self) -> bool {
+        self.config.notifications && std::env::var("LETOCONS_NO_NOTIFY").ok().as_deref() != Some("1")
+    }
+
+    fn notify_send(title: &str, body: &str) -> bool {
+        Command::new("notify-send")
+            .arg("-a")
+            .arg("letocons")
+            .arg(title)
+            .arg(body)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Send desktop notifications for missing readings, target warnings/exceeded targets and recent
+    /// anomalies. Each notification is deduplicated in `meta` so it is sent at most once.
+    pub fn notify_pending(&mut self) {
+        if !self.notifications_enabled() {
+            return;
+        }
+        let today = self.today;
+        let today_s = today.format("%Y-%m-%d").to_string();
+        if let Ok(alerts) = missing_alerts(&self.db, today) {
+            for a in alerts {
+                let key = format!("notified:missing:{}:{}", a.meter_id, today_s);
+                if self.db.get_meta(&key).ok().flatten().is_some() {
+                    continue;
+                }
+                if Self::notify_send(&a.title(), &a.body()) {
+                    let _ = self.db.set_meta(&key, "1");
+                }
+            }
+        }
+        if let Ok(targets) = evaluate_targets(&self.db, today) {
+            for t in targets {
+                if t.state == TargetState::Ok {
+                    continue;
+                }
+                let state = match t.state {
+                    TargetState::Ok => "ok",
+                    TargetState::Warning => "warning",
+                    TargetState::Exceeded => "exceeded",
+                };
+                let key = format!(
+                    "notified:target:{}:{}:{}",
+                    t.target.id,
+                    t.period_start.format("%Y-%m-%d"),
+                    state
+                );
+                if self.db.get_meta(&key).ok().flatten().is_some() {
+                    continue;
+                }
+                let title = format!("letocons · meta {}: {}%", t.register_name, fmt_num(t.pct, 0));
+                let body = format!(
+                    "{}: {} de {} {} ({}).",
+                    t.target.period.label(),
+                    fmt_num(t.current, 2),
+                    fmt_num(t.target.amount, 2),
+                    t.metric_unit(),
+                    t.register_name
+                );
+                if Self::notify_send(&title, &body) {
+                    let _ = self.db.set_meta(&key, "1");
+                }
+            }
+        }
+        for (m, regs) in self.meters_and_registers() {
+            for reg in regs {
+                if !reg.enabled {
+                    continue;
+                }
+                let readings = match self.db.list_readings(reg.id) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let Some(first) = readings.first() else { continue };
+                let pts = daily_series(&readings, first.reading_date, today);
+                for a in detect_anomalies(&pts, AnomalyOptions::default()) {
+                    if (today - a.date).num_days() > 14 {
+                        continue;
+                    }
+                    let key = format!("notified:anomaly:{}:{}", reg.id, a.date.format("%Y-%m-%d"));
+                    if self.db.get_meta(&key).ok().flatten().is_some() {
+                        continue;
+                    }
+                    let title = format!("letocons · salto de consumo en {}", m.name);
+                    let body = format!(
+                        "{}: {} {} el {} (habitual {}).",
+                        reg.name,
+                        fmt_num(a.value, 2),
+                        m.kind.default_unit(),
+                        a.date.format("%d %b"),
+                        fmt_num(a.baseline_median, 2)
+                    );
+                    if Self::notify_send(&title, &body) {
+                        let _ = self.db.set_meta(&key, "1");
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ tick and input
+
+    pub fn tick(&mut self) {
+        if self.watcher.refresh() {
+            let name = self.watcher.theme.name.clone();
+            self.toast(format!("Tema actualizado: {name}"), ToastKind::Info);
+        }
+        let now_today = Local::now().date_naive();
+        if now_today != self.today {
+            self.today = now_today;
+            self.notify_pending();
+        }
+        if let Some(t) = &self.toast {
+            if t.at.elapsed() > StdDuration::from_secs(6) {
+                self.toast = None;
+            }
+        }
+    }
+
+    pub fn on_paste(&mut self, text: &str) {
+        match &mut self.overlay {
+            Some(Overlay::Form(form)) => {
+                if let Some(f) = form.fields.get_mut(form.focus) {
+                    if !f.is_select() && !f.readonly {
+                        f.insert_text(text);
+                    }
+                }
+            }
+            Some(Overlay::Photo(p)) => match p.focus {
+                2 => p.date.push_str(text.trim()),
+                3 => {
+                    p.value.push_str(text.trim());
+                    p.value_touched = true;
+                }
+                4 => p.note.push_str(text),
+                _ => {}
+            },
+            Some(_) => {}
+            None => match self.screen {
+                Screen::Photos => self.photo_input.push_str(&normalize_pasted_path(text)),
+                Screen::Import => self.import_input.push_str(&normalize_pasted_path(text)),
+                _ => {}
+            },
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        // Ctrl+C always quits.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+        if self.overlay.is_some() {
+            self.handle_overlay_key(key);
+            return;
+        }
+        match self.screen {
+            Screen::Photos => {
+                self.handle_photos_key(key);
+                return;
+            }
+            Screen::Import => {
+                self.handle_import_key(key);
+                return;
+            }
+            _ => {}
+        }
+        // Global keys.
+        match key.code {
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return;
+            }
+            KeyCode::F(1) => {
+                self.overlay = Some(Overlay::Help);
+                return;
+            }
+            KeyCode::Char('?') => {
+                self.overlay = Some(Overlay::Help);
+                return;
+            }
+            KeyCode::Esc => {
+                if self.screen == Screen::Dashboard {
+                    self.should_quit = true;
+                } else {
+                    self.screen = Screen::Dashboard;
+                    self.history_sel = 0;
+                }
+                return;
+            }
+            KeyCode::Tab => {
+                self.screen = self.screen.next();
+                self.history_sel = 0;
+                return;
+            }
+            KeyCode::BackTab => {
+                self.screen = self.screen.prev();
+                self.history_sel = 0;
+                return;
+            }
+            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                if let Some(s) = Screen::from_number(c.to_digit(10).unwrap_or(0) as usize) {
+                    self.screen = s;
+                    self.history_sel = 0;
+                }
+                return;
+            }
+            KeyCode::Char('[') => {
+                self.cycle_meter(-1);
+                return;
+            }
+            KeyCode::Char(']') => {
+                self.cycle_meter(1);
+                return;
+            }
+            KeyCode::Char('r')
+                if matches!(self.screen, Screen::Dashboard | Screen::Charts | Screen::History) =>
+            {
+                self.cycle_register(1);
+                return;
+            }
+            _ => {}
+        }
+        match self.screen {
+            Screen::Dashboard => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.cycle_meter(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.cycle_meter(1),
+                KeyCode::Enter => self.screen = Screen::Charts,
+                KeyCode::Char('a') => self.open_add_reading_form(),
+                KeyCode::Char('f') => self.screen = Screen::Photos,
+                KeyCode::Char('g') => self.screen = Screen::Charts,
+                KeyCode::Char('i') => self.screen = Screen::Import,
+                KeyCode::Char('t') => self.screen = Screen::Targets,
+                KeyCode::Char('c') => self.screen = Screen::Costs,
+                _ => {}
+            },
+            Screen::Charts => match key.code {
+                KeyCode::Char('g') => {
+                    self.chart_gran = self.chart_gran.next();
+                    self.chart_offset = 0;
+                }
+                KeyCode::Char('m') => {
+                    self.chart_mode = match self.chart_mode {
+                        ChartMode::Bars => ChartMode::Line,
+                        ChartMode::Line => ChartMode::Bars,
+                    };
+                }
+                KeyCode::Char('c') => self.compare = !self.compare,
+                KeyCode::Left | KeyCode::Char('h') => self.chart_offset = self.chart_offset.saturating_add(1).min(1200),
+                KeyCode::Right | KeyCode::Char('l') => self.chart_offset = (self.chart_offset - 1).max(0),
+                KeyCode::Home => self.chart_offset = 0,
+                KeyCode::Char('a') => self.open_add_reading_form(),
+                _ => {}
+            },
+            Screen::History => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.history_sel = self.history_sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.history_sel = self.history_sel.saturating_add(1),
+                KeyCode::PageUp => self.history_sel = self.history_sel.saturating_sub(10),
+                KeyCode::PageDown => self.history_sel = self.history_sel.saturating_add(10),
+                KeyCode::Home => self.history_sel = 0,
+                KeyCode::End => self.history_sel = usize::MAX / 2,
+                KeyCode::Char('a') => self.open_add_reading_form(),
+                KeyCode::Char('e') => self.open_edit_selected_reading(),
+                KeyCode::Char('d') => self.confirm_delete_selected_reading(),
+                _ => {}
+            },
+            Screen::Meters => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => self.meters_focus_meters = true,
+                KeyCode::Right | KeyCode::Char('l') => self.meters_focus_meters = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.meters_focus_meters {
+                        self.cycle_meter(-1);
+                    } else {
+                        self.registers_sel = self.registers_sel.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.meters_focus_meters {
+                        self.cycle_meter(1);
+                    } else {
+                        let n = self.registers_of_selected().len();
+                        if n > 0 {
+                            self.registers_sel = (self.registers_sel + 1).min(n - 1);
+                        }
+                    }
+                }
+                KeyCode::Char('a') => self.open_add_meter_form(),
+                KeyCode::Char('n') => self.open_add_register_form(),
+                KeyCode::Char('e') => self.open_edit_meter_or_register(),
+                KeyCode::Char('d') | KeyCode::Char('x') => self.confirm_delete_meter_or_register(),
+                _ => {}
+            },
+            Screen::Costs => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.cycle_meter(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.cycle_meter(1),
+                KeyCode::Char('t') => self.open_tariff_form(),
+                KeyCode::Char('p') => self.open_billing_period_form(),
+                _ => {}
+            },
+            Screen::Targets => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.target_sel = self.target_sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.target_sel = self.target_sel.saturating_add(1),
+                KeyCode::Char('a') => self.open_target_form(None),
+                KeyCode::Char('e') => self.open_edit_target_form(),
+                KeyCode::Char('d') => self.confirm_delete_target(),
+                _ => {}
+            },
+            Screen::Settings => match key.code {
+                KeyCode::Char('b') => self.open_backup_dir_form(),
+                KeyCode::Char('k') => self.open_backup_keep_form(),
+                KeyCode::Char('t') => {
+                    self.config.notifications = !self.config.notifications;
+                    let _ = save_config(&self.paths.config_path, &self.config);
+                    let msg = if self.config.notifications { "Notificaciones activadas" } else { "Notificaciones desactivadas" };
+                    self.toast(msg, ToastKind::Info);
+                }
+                KeyCode::Char('e') => self.open_export_csv_form(),
+                KeyCode::Char('z') => self.open_export_bundle_form(),
+                KeyCode::Char('i') => self.open_import_bundle_form(),
+                KeyCode::Char('c') => match self.backup_db() {
+                    Ok(Some(p)) => {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("respaldo").to_string();
+                        self.toast(format!("Respaldo creado: {name}"), ToastKind::Ok);
+                    }
+                    Ok(None) => self.toast("Respaldo creado", ToastKind::Ok),
+                    Err(e) => self.toast(format!("Error al respaldar: {e}"), ToastKind::Err),
+                },
+                KeyCode::Char('p') => {
+                    let n = self.purge_photos_internal(&Utc::now().to_rfc3339());
+                    self.toast(format!("Fotos antiguas eliminadas: {n}"), ToastKind::Info);
+                }
+                _ => {}
+            },
+            Screen::Photos | Screen::Import => {}
+        }
+        // Nudge the read-only form module so its helper is used from one place.
+        let _ = Form::normalize_focus;
+    }
+
+    pub fn on_mouse(&mut self, ev: MouseEvent) {
+        if self.overlay.is_some() {
+            return;
+        }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if ev.row == 1 {
+                    if let Some((_, _, _, screen)) = self.tab_hits.iter().find(|(y, x0, x1, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1) {
+                        self.screen = *screen;
+                        self.history_sel = 0;
+                        return;
+                    }
+                }
+                if self.screen == Screen::Dashboard {
+                    if let Some((_, _, _, id)) = self.meter_hits.iter().find(|(y, x0, x1, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1) {
+                        self.set_meter(*id);
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => match self.screen {
+                Screen::Dashboard | Screen::Costs => self.cycle_meter(-1),
+                Screen::Charts => self.chart_offset = (self.chart_offset - 1).max(0),
+                Screen::History => self.history_sel = self.history_sel.saturating_sub(1),
+                Screen::Meters => {
+                    if self.meters_focus_meters {
+                        self.cycle_meter(-1);
+                    } else {
+                        self.registers_sel = self.registers_sel.saturating_sub(1);
+                    }
+                }
+                Screen::Targets => self.target_sel = self.target_sel.saturating_sub(1),
+                _ => {}
+            },
+            MouseEventKind::ScrollDown => match self.screen {
+                Screen::Dashboard | Screen::Costs => self.cycle_meter(1),
+                Screen::Charts => self.chart_offset = self.chart_offset.saturating_add(1).min(1200),
+                Screen::History => self.history_sel = self.history_sel.saturating_add(1),
+                Screen::Meters => {
+                    if self.meters_focus_meters {
+                        self.cycle_meter(1);
+                    } else {
+                        let n = self.registers_of_selected().len();
+                        if n > 0 {
+                            self.registers_sel = (self.registers_sel + 1).min(n - 1);
+                        }
+                    }
+                }
+                Screen::Targets => self.target_sel = self.target_sel.saturating_add(1),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ photo/import input screens
+
+    fn handle_photos_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.screen = Screen::Dashboard;
+                self.photo_input.clear();
+            }
+            KeyCode::Enter => self.start_photo_ocr(),
+            KeyCode::Backspace => {
+                self.photo_input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.photo_input.clear(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.photo_input.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_import_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.screen = Screen::Dashboard;
+                self.import_input.clear();
+            }
+            KeyCode::Enter => self.preview_import(),
+            KeyCode::Backspace => {
+                self.import_input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.import_input.clear(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.import_input.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn preview_import(&mut self) {
+        let path = self.import_input.trim().trim_matches('"').trim_matches('\'').to_string();
+        if path.is_empty() {
+            self.toast("Escribe o arrastra la ruta de un CSV/Excel", ToastKind::Warn);
+            return;
+        }
+        match import_file(&self.db, Path::new(&path), None, true) {
+            Ok(report) => self.overlay = Some(Overlay::ImportConfirm { path, report }),
+            Err(e) => self.toast(format!("No se pudo leer el archivo: {e}"), ToastKind::Err),
+        }
+    }
+
+    fn start_photo_ocr(&mut self) {
+        let path = self.photo_input.trim().trim_matches('"').trim_matches('\'').to_string();
+        if path.is_empty() {
+            self.toast("Arrastra una foto al terminal o escribe su ruta y pulsa Enter", ToastKind::Warn);
+            return;
+        }
+        let p = Path::new(&path);
+        if !p.exists() {
+            self.toast(format!("La foto no existe: {path}"), ToastKind::Err);
+            return;
+        }
+        match ocr::ocr_photo(p) {
+            Ok(result) => self.open_photo_confirm(path, result),
+            Err(e) => {
+                // Even without OCR the photo can be saved with a manual value.
+                self.open_photo_confirm(path, OcrResult::default());
+                self.toast(format!("OCR no disponible ({e}); captura el valor manualmente"), ToastKind::Warn);
+            }
+        }
+    }
+
+    fn open_photo_confirm(&mut self, path: String, ocr: OcrResult) {
+        let meters = self.meters();
+        if meters.is_empty() {
+            self.toast("Primero crea un medidor", ToastKind::Warn);
+            return;
+        }
+        let meter_idx = self.selected_meter_index().min(meters.len() - 1);
+        let meter = &meters[meter_idx];
+        let registers = self.db.list_registers(meter.id).unwrap_or_default();
+        if registers.is_empty() {
+            self.toast("El medidor no tiene registros", ToastKind::Warn);
+            return;
+        }
+        let register_idx = registers
+            .iter()
+            .position(|r| r.enabled && r.role == RegisterRole::Consumption)
+            .unwrap_or(0);
+        let filename = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let date = date_from_filename(filename).unwrap_or(self.today);
+        let mut pc = PhotoConfirm {
+            path,
+            ocr,
+            meter_idx,
+            registers,
+            register_idx,
+            date: date.format("%Y-%m-%d").to_string(),
+            value: String::new(),
+            note: String::new(),
+            focus: 0,
+            value_touched: false,
+            top_candidates: Vec::new(),
+            error: None,
+        };
+        self.recompute_photo_candidates(&mut pc, true);
+        self.overlay = Some(Overlay::Photo(pc));
+    }
+
+    /// Re-rank OCR candidates for the selected meter/register/date. When `auto_fill` is true and
+    /// the user has not typed a value, prefill the best valid candidate (never for analog meters).
+    fn recompute_photo_candidates(&self, pc: &mut PhotoConfirm, auto_fill: bool) {
+        let meters = self.meters();
+        let Some(meter) = meters.get(pc.meter_idx) else { return };
+        let reg = pc.registers.get(pc.register_idx);
+        let date = parse_date(&pc.date).unwrap_or(self.today);
+        let expected = expected_digits(meter);
+        let (prev, days) = match reg {
+            Some(r) => {
+                let rd = self.db.list_readings(r.id).unwrap_or_default();
+                let prev = rd
+                    .iter()
+                    .filter(|x| x.reading_date < date)
+                    .max_by_key(|x| x.reading_date)
+                    .map(|x| (x.value, (date - x.reading_date).num_days()));
+                match prev {
+                    Some((v, d)) => (Some(v), d),
+                    None => (None, 1),
+                }
+            }
+            None => (None, 1),
+        };
+        let mut ranked: Vec<OcrCandidate> = pc.ocr.candidates.clone();
+        ranked.sort_by(|a, b| {
+            adjusted_score(b, expected, prev, days)
+                .partial_cmp(&adjusted_score(a, expected, prev, days))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        pc.top_candidates = ranked
+            .into_iter()
+            .take(4)
+            .map(|c| {
+                let ok = candidate_is_valid(&c, prev, days);
+                (c, ok)
+            })
+            .collect();
+        if auto_fill && !pc.value_touched {
+            if meter.meter_type == "analog" {
+                pc.value.clear();
+            } else if let Some(best) = best_valid_candidate(&pc.ocr, expected, prev, days) {
+                // Only prefill when a previous reading exists to validate against. For a first
+                // reading we show the OCR proposals for reference but never prefill a guess.
+                if prev.is_some() {
+                    pc.value = best.digits.clone();
+                } else {
+                    pc.value.clear();
+                }
+            } else {
+                pc.value.clear();
+            }
+        }
+    }
+
+    fn handle_photo_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Photo(mut pc)) = self.overlay.take() else { return };
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                match self.confirm_photo(&pc) {
+                    Ok(msg) => {
+                        self.toast(msg, ToastKind::Ok);
+                        self.photo_input.clear();
+                        return;
+                    }
+                    Err(e) => {
+                        pc.error = Some(e.to_string());
+                        self.overlay = Some(Overlay::Photo(pc));
+                        return;
+                    }
+                }
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                let was_date = pc.focus == 2;
+                pc.focus = (pc.focus + 1) % 5;
+                if was_date {
+                    self.recompute_photo_candidates(&mut pc, true);
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                let was_date = pc.focus == 2;
+                pc.focus = (pc.focus + 4) % 5;
+                if was_date {
+                    self.recompute_photo_candidates(&mut pc, true);
+                }
+            }
+            KeyCode::Left => match pc.focus {
+                0 => {
+                    let n = self.meters().len();
+                    if n > 0 {
+                        pc.meter_idx = (pc.meter_idx + n - 1) % n;
+                        self.photo_switch_meter(&mut pc);
+                    }
+                }
+                1 => {
+                    let n = pc.registers.len();
+                    if n > 0 {
+                        pc.register_idx = (pc.register_idx + n - 1) % n;
+                        self.recompute_photo_candidates(&mut pc, true);
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Right => match pc.focus {
+                0 => {
+                    let n = self.meters().len();
+                    if n > 0 {
+                        pc.meter_idx = (pc.meter_idx + 1) % n;
+                        self.photo_switch_meter(&mut pc);
+                    }
+                }
+                1 => {
+                    let n = pc.registers.len();
+                    if n > 0 {
+                        pc.register_idx = (pc.register_idx + 1) % n;
+                        self.recompute_photo_candidates(&mut pc, true);
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Backspace => self.photo_backspace_in(&mut pc),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => match pc.focus {
+                2 => pc.date.clear(),
+                3 => {
+                    pc.value.clear();
+                    pc.value_touched = true;
+                }
+                4 => pc.note.clear(),
+                _ => {}
+            },
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
+                match pc.focus {
+                    2 => pc.date.push(c),
+                    3 => {
+                        pc.value.push(c);
+                        pc.value_touched = true;
+                    }
+                    4 => pc.note.push(c),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.overlay = Some(Overlay::Photo(pc));
+    }
+
+    fn photo_switch_meter(&self, pc: &mut PhotoConfirm) {
+        let meters = self.meters();
+        if let Some(m) = meters.get(pc.meter_idx) {
+            pc.registers = self.db.list_registers(m.id).unwrap_or_default();
+            pc.register_idx = pc
+                .registers
+                .iter()
+                .position(|r| r.enabled && r.role == RegisterRole::Consumption)
+                .unwrap_or(0);
+            pc.value_touched = false;
+            self.recompute_photo_candidates(pc, true);
+        }
+    }
+
+    fn photo_backspace_in(&self, pc: &mut PhotoConfirm) {
+        match pc.focus {
+            2 => {
+                pc.date.pop();
+            }
+            3 => {
+                pc.value.pop();
+                pc.value_touched = true;
+            }
+            4 => {
+                pc.note.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_photo(&mut self, pc: &PhotoConfirm) -> anyhow::Result<String> {
+        let meters = self.meters();
+        let meter = meters.get(pc.meter_idx).ok_or_else(|| anyhow::anyhow!("medidor inválido"))?;
+        let reg = pc.registers.get(pc.register_idx).ok_or_else(|| anyhow::anyhow!("registro inválido"))?;
+        let date = parse_date(&pc.date).ok_or_else(|| anyhow::anyhow!("fecha inválida (usa AAAA-MM-DD)"))?;
+        if date > self.today + Duration::days(1) {
+            return Err(anyhow::anyhow!("la fecha está en el futuro"));
+        }
+        let value = parse_user_value(&pc.value).ok_or_else(|| anyhow::anyhow!("valor inválido: escribe la lectura del medidor"))?;
+        if value < 0.0 {
+            return Err(anyhow::anyhow!("el valor no puede ser negativo"));
+        }
+        let src = Path::new(&pc.path);
+        if !src.exists() {
+            return Err(anyhow::anyhow!("la foto ya no existe en esa ruta"));
+        }
+        let sha = seed::sha256_file(src)?;
+        let ext = src.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "jpg".into());
+        let stored = format!("{sha}.{ext}");
+        let dest = self.paths.photos_dir.join(&stored);
+        if !dest.exists() {
+            std::fs::copy(src, &dest)?;
+        }
+        let byte_size = std::fs::metadata(src).map(|m| m.len() as i64).unwrap_or(0);
+        let filename = src.file_name().and_then(|s| s.to_str()).unwrap_or("foto").to_string();
+        let taken = date_from_filename(&filename).map(|d| format!("{d}T00:00:00"));
+        let purge_after = (Utc::now() + Duration::days(90)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let top_value = pc.ocr.top().map(|c| c.value);
+        let ocr_text = pc.ocr.top().map(|c| c.digits.clone());
+        let photo_id = self.db.add_photo(
+            &filename,
+            &stored,
+            &sha,
+            taken.as_deref(),
+            byte_size,
+            ocr_text.as_deref(),
+            top_value,
+            &purge_after,
+        )?;
+        let reading_id = self.db.upsert_reading(
+            reg.id,
+            date,
+            value,
+            ReadingSource::Photo,
+            top_value,
+            Some(photo_id),
+            if pc.note.trim().is_empty() { None } else { Some(pc.note.trim()) },
+        )?;
+        self.db.attach_photo_to_reading(photo_id, meter.id, reading_id)?;
+        let _ = self.mirror_photos_to_backup();
+        self.backup_after_change();
+        let _ = self.purge_photos_internal(&Utc::now().to_rfc3339());
+        self.set_meter(meter.id);
+        Ok(format!(
+            "Lectura guardada: {} = {} el {} (foto conservada 90 días)",
+            reg.name,
+            fmt_num(value, 3),
+            date.format("%d %b %Y")
+        ))
+    }
+
+    // ------------------------------------------------------------ overlay handling
+
+    fn close_overlay(&mut self) {
+        self.overlay = None;
+    }
+
+    fn handle_overlay_key(&mut self, key: KeyEvent) {
+        let Some(overlay) = self.overlay.take() else { return };
+        match overlay {
+            Overlay::Help | Overlay::Message { .. } => {
+                self.close_overlay();
+            }
+            Overlay::Confirm { action, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.execute_confirm(action);
+                }
+                _ => self.close_overlay(),
+            },
+            Overlay::ImportConfirm { path, report } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    match import_file(&self.db, Path::new(&path), None, false) {
+                        Ok(rep) => {
+                            self.backup_after_change();
+                            self.import_input.clear();
+                            if let Some(first) = self.meters().first() {
+                                if self.selected_meter_id.is_none() {
+                                    self.set_meter(first.id);
+                                }
+                            }
+                            self.toast(format!("Importado: {}", rep.summary()), ToastKind::Ok);
+                        }
+                        Err(e) => self.toast(format!("Error al importar: {e}"), ToastKind::Err),
+                    }
+                }
+                _ => {
+                    // Esc/n cancels; any other key leaves the preview open.
+                    if !matches!(key.code, KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N')) {
+                        self.overlay = Some(Overlay::ImportConfirm { path, report });
+                    }
+                }
+            },
+            Overlay::BundleConfirm { path, report } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    match import_bundle(&self.db, &self.paths.data_dir, Path::new(&path), false) {
+                        Ok(rep) => {
+                            let _ = self.mirror_photos_to_backup();
+                            self.backup_after_change();
+                            if let Some(first) = self.meters().first() {
+                                self.set_meter(first.id);
+                            }
+                            self.toast(format!("Paquete importado: {}", rep.summary()), ToastKind::Ok);
+                        }
+                        Err(e) => self.toast(format!("Error al importar el paquete: {e}"), ToastKind::Err),
+                    }
+                    let _ = report;
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {}
+                _ => {
+                    self.overlay = Some(Overlay::BundleConfirm { path, report });
+                }
+            },
+            Overlay::Photo(pc) => {
+                self.overlay = Some(Overlay::Photo(pc));
+                self.handle_photo_key(key);
+            }
+            Overlay::Form(mut form) => match key.code {
+                KeyCode::Esc => {
+                    self.close_overlay();
+                }
+                KeyCode::Enter => {
+                    self.submit_form(form);
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    form.move_focus(1);
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    form.move_focus(-1);
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::Left => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if let Some(opts) = &f.options {
+                            if !opts.is_empty() {
+                                f.selected = (f.selected + opts.len() - 1) % opts.len();
+                            }
+                        } else if !f.readonly {
+                            f.cursor = f.cursor.saturating_sub(1);
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::Right => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if let Some(opts) = &f.options {
+                            if !opts.is_empty() {
+                                f.selected = (f.selected + 1) % opts.len();
+                            }
+                        } else if !f.readonly {
+                            f.cursor = (f.cursor + 1).min(f.len_chars());
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::Home => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if !f.is_select() {
+                            f.cursor = 0;
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::End => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if !f.is_select() {
+                            f.cursor = f.len_chars();
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::Backspace => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if !f.is_select() && !f.readonly && f.cursor > 0 {
+                            let mut chars: Vec<char> = f.value.chars().collect();
+                            let pos = f.cursor.min(chars.len());
+                            if pos > 0 {
+                                chars.remove(pos - 1);
+                                f.cursor = pos - 1;
+                                f.value = chars.into_iter().collect();
+                            }
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::Delete => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if !f.is_select() && !f.readonly {
+                            let mut chars: Vec<char> = f.value.chars().collect();
+                            let pos = f.cursor.min(chars.len());
+                            if pos < chars.len() {
+                                chars.remove(pos);
+                                f.value = chars.into_iter().collect();
+                            }
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if !f.is_select() && !f.readonly {
+                            f.value.clear();
+                            f.cursor = 0;
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    if let Some(f) = form.fields.get_mut(form.focus) {
+                        if !f.is_select() && !f.readonly {
+                            f.insert_text(&c.to_string());
+                        }
+                    }
+                    self.overlay = Some(Overlay::Form(form));
+                }
+                _ => {
+                    self.overlay = Some(Overlay::Form(form));
+                }
+            },
+        }
+    }
+
+    fn execute_confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::DeleteReading { id, .. } => {
+                if let Err(e) = self.db.delete_reading(id) {
+                    self.toast(format!("Error al borrar: {e}"), ToastKind::Err);
+                } else {
+                    self.backup_after_change();
+                    self.history_sel = self.history_sel.saturating_sub(1);
+                    self.toast("Lectura eliminada", ToastKind::Ok);
+                }
+            }
+            ConfirmAction::DeleteMeter { id, .. } => {
+                if let Err(e) = self.db.delete_meter(id) {
+                    self.toast(format!("Error al borrar: {e}"), ToastKind::Err);
+                } else {
+                    self.backup_after_change();
+                    self.selected_meter_id = None;
+                    if let Some(first) = self.meters().first() {
+                        self.set_meter(first.id);
+                    }
+                    self.toast("Medidor eliminado", ToastKind::Ok);
+                }
+            }
+            ConfirmAction::DeleteRegister { id, .. } => {
+                if let Err(e) = self.db.delete_register(id) {
+                    self.toast(format!("Error al borrar: {e}"), ToastKind::Err);
+                } else {
+                    self.backup_after_change();
+                    self.registers_sel = 0;
+                    self.register_idx = 0;
+                    self.toast("Registro eliminado", ToastKind::Ok);
+                }
+            }
+            ConfirmAction::DeleteTarget { id, .. } => {
+                if let Err(e) = self.db.delete_target(id) {
+                    self.toast(format!("Error al borrar: {e}"), ToastKind::Err);
+                } else {
+                    self.backup_after_change();
+                    self.target_sel = self.target_sel.saturating_sub(1);
+                    self.toast("Meta eliminada", ToastKind::Ok);
+                }
+            }
+        }
+        self.close_overlay();
+    }
+
+    // ------------------------------------------------------------ form builders
+
+    fn open_add_reading_form(&mut self) {
+        let Some(meter) = self.selected_meter() else {
+            self.toast("Primero crea un medidor", ToastKind::Warn);
+            return;
+        };
+        let regs = self.db.list_registers(meter.id).unwrap_or_default();
+        if regs.is_empty() {
+            self.toast("El medidor no tiene registros", ToastKind::Warn);
+            return;
+        }
+        let labels: Vec<String> = regs.iter().map(|r| r.name.clone()).collect();
+        let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        let form = Form {
+            title: format!("Nueva lectura · {}", meter.name),
+            fields: vec![
+                Field::select("Registro", &label_refs, self.register_idx.min(regs.len() - 1), "Registro que se va a leer"),
+                Field::text("Fecha", &self.today.format("%Y-%m-%d").to_string(), "AAAA-MM-DD (una lectura por día)"),
+                Field::text("Valor", "", "Lectura acumulativa del medidor (kWh o m³)"),
+                Field::text("Nota", "", "Opcional"),
+            ],
+            focus: 1,
+            action: FormAction::AddReading,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_edit_selected_reading(&mut self) {
+        let Some(reg) = self.selected_register() else { return };
+        let readings = self.readings_desc(reg.id);
+        if readings.is_empty() {
+            return;
+        }
+        let idx = self.history_sel.min(readings.len() - 1);
+        let r = &readings[idx];
+        let form = Form {
+            title: "Editar lectura".into(),
+            fields: vec![
+                Field::readonly("Fecha", &r.reading_date.format("%Y-%m-%d").to_string()),
+                Field::text("Valor", &fmt_num(r.value, 3), "Lectura acumulativa del medidor"),
+                Field::text("Nota", r.note.as_deref().unwrap_or(""), "Opcional"),
+            ],
+            focus: 1,
+            action: FormAction::EditReading {
+                id: r.id,
+                register_id: r.register_id,
+                date: r.reading_date,
+            },
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn confirm_delete_selected_reading(&mut self) {
+        let Some(reg) = self.selected_register() else { return };
+        let readings = self.readings_desc(reg.id);
+        if readings.is_empty() {
+            return;
+        }
+        let r = &readings[self.history_sel.min(readings.len() - 1)];
+        self.overlay = Some(Overlay::Confirm {
+            title: "Borrar lectura".into(),
+            message: format!(
+                "¿Borrar la lectura de {} del {} ({})? La foto asociada se conservará hasta su fecha de purga.",
+                reg.name,
+                r.reading_date.format("%d %b %Y"),
+                fmt_num(r.value, 3)
+            ),
+            action: ConfirmAction::DeleteReading {
+                id: r.id,
+                label: format!("{} {}", reg.name, r.reading_date),
+            },
+        });
+    }
+
+    fn open_add_meter_form(&mut self) {
+        let form = Form {
+            title: "Nuevo medidor".into(),
+            fields: vec![
+                Field::text("Nombre", "", "Ej. CFE Casa, Agua patio"),
+                Field::select("Tipo", &["Electricidad", "Agua"], 0, "Electricidad = kWh, Agua = m³"),
+                Field::text("Serie", "", "Serial del medidor (opcional)"),
+                Field::text("Ubicación", "", "Opcional"),
+                Field::select(
+                    "Medidor",
+                    &["digital", "bidirectional", "analog", "mechanical"],
+                    0,
+                    "digital/bidirectional: OCR de 6 dígitos; analógico: captura manual",
+                ),
+                Field::select("Decimales", &["0", "1", "2", "3"], 0, "Decimales al mostrar la lectura"),
+                Field::text("Notas", "", "Opcional"),
+            ],
+            focus: 0,
+            action: FormAction::AddMeter,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_edit_meter_or_register(&mut self) {
+        if self.meters_focus_meters {
+            let Some(m) = self.selected_meter() else { return };
+            let type_opts = ["digital", "bidirectional", "analog", "mechanical"];
+            let type_idx = type_opts.iter().position(|t| *t == m.meter_type).unwrap_or(0);
+            let kind_idx = if m.kind == MeterKind::Water { 1 } else { 0 };
+            let form = Form {
+                title: format!("Editar medidor · {}", m.name),
+                fields: vec![
+                    Field::text("Nombre", &m.name, "Nombre visible"),
+                    Field::select("Tipo", &["Electricidad", "Agua"], kind_idx, "Electricidad = kWh, Agua = m³"),
+                    Field::text("Serie", m.serial.as_deref().unwrap_or(""), "Serial del medidor"),
+                    Field::text("Ubicación", m.location.as_deref().unwrap_or(""), "Opcional"),
+                    Field::select("Medidor", &type_opts, type_idx, "Tipo de medidor"),
+                    Field::select("Decimales", &["0", "1", "2", "3"], m.reading_decimals.clamp(0, 3) as usize, "Decimales al mostrar"),
+                    Field::text("Notas", m.notes.as_deref().unwrap_or(""), "Opcional"),
+                ],
+                focus: 0,
+                action: FormAction::EditMeter { id: m.id },
+                error: None,
+            };
+            self.overlay = Some(Overlay::Form(form));
+        } else {
+            let regs = self.registers_of_selected();
+            let Some(r) = regs.get(self.registers_sel.min(regs.len().saturating_sub(1))) else { return };
+            let role_idx = match r.role {
+                RegisterRole::Consumption => 0,
+                RegisterRole::Export => 1,
+                RegisterRole::Other => 2,
+            };
+            let form = Form {
+                title: format!("Editar registro · {}", r.name),
+                fields: vec![
+                    Field::text("Nombre", &r.name, "Nombre del registro"),
+                    Field::select("Rol", &["Consumo", "Exportación", "Otro"], role_idx, "Consumo suma al costo; Exportación da crédito"),
+                    Field::select("Habilitado", &["Sí", "No"], if r.enabled { 0 } else { 1 }, "Los registros deshabilitados no se grafican ni cuentan"),
+                ],
+                focus: 0,
+                action: FormAction::EditRegister { id: r.id },
+                error: None,
+            };
+            self.overlay = Some(Overlay::Form(form));
+        }
+    }
+
+    fn open_add_register_form(&mut self) {
+        let Some(m) = self.selected_meter() else { return };
+        let form = Form {
+            title: format!("Nuevo registro · {}", m.name),
+            fields: vec![
+                Field::text("Nombre", "", "Ej. Exportación, Generación"),
+                Field::select("Rol", &["Consumo", "Exportación", "Otro"], 1, "Consumo suma al costo; Exportación da crédito; Otro solo se grafica"),
+            ],
+            focus: 0,
+            action: FormAction::AddRegister { meter_id: m.id },
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn confirm_delete_meter_or_register(&mut self) {
+        if self.meters_focus_meters {
+            let Some(m) = self.selected_meter() else { return };
+            self.overlay = Some(Overlay::Confirm {
+                title: "Borrar medidor".into(),
+                message: format!(
+                    "¿Borrar '{}' con todos sus registros, lecturas, tarifa y metas? Los respaldos anteriores se conservan.",
+                    m.name
+                ),
+                action: ConfirmAction::DeleteMeter { id: m.id, label: m.name },
+            });
+        } else {
+            let regs = self.registers_of_selected();
+            if regs.len() <= 1 {
+                self.toast("Un medidor debe conservar al menos un registro", ToastKind::Warn);
+                return;
+            }
+            let Some(r) = regs.get(self.registers_sel.min(regs.len() - 1)) else { return };
+            self.overlay = Some(Overlay::Confirm {
+                title: "Borrar registro".into(),
+                message: format!("¿Borrar el registro '{}' y todas sus lecturas?", r.name),
+                action: ConfirmAction::DeleteRegister { id: r.id, label: r.name.clone() },
+            });
+        }
+    }
+
+    fn open_tariff_form(&mut self) {
+        let Some(m) = self.selected_meter() else { return };
+        let t = self.db.get_tariff(m.id).ok().flatten().unwrap_or_else(|| seed::default_tariff(m.id, m.kind));
+        let kind_idx = if t.kind == TariffKind::Block { 0 } else { 1 };
+        let mut fields = vec![
+            Field::text("Nombre", &t.name, "Nombre de la tarifa"),
+            Field::select("Esquema", &["Bloques (kWh)", "Plana"], kind_idx, "Bloques escalonados o precio plano por unidad"),
+            Field::text("Moneda", &t.currency, "Ej. MXN"),
+            Field::text("IVA %", &fmt_num(t.tax_pct, 2), "Porcentaje sobre el costo de energía (CFE: 16)"),
+            Field::text("Cargo fijo", &fmt_num(t.fixed_charge, 2), "Por ciclo (CFE DAP: 148.22)"),
+            Field::text("Precio plano", &t.flat_price.map(|v| fmt_num(v, 4)).unwrap_or_default(), "Solo tarifa plana (agua): $ por m³"),
+            Field::text("Crédito exportación", &t.feed_in_price.map(|v| fmt_num(v, 4)).unwrap_or_default(), "$ por kWh exportado (opcional)"),
+            Field::text("Inicio de ciclo", &t.cycle_anchor.format("%Y-%m-%d").to_string(), "AAAA-MM-DD; los ciclos fijos se cuentan desde aquí"),
+            Field::text("Días del ciclo", &t.cycle_days.to_string(), "Predeterminado 60; los periodos facturados lo sustituyen"),
+        ];
+        for i in 0..6 {
+            let b = t.blocks.get(i);
+            fields.push(Field::text(&format!("Bloque {} hasta", i + 1), &b.and_then(|x| x.up_to).map(|v| fmt_num(v, 2)).unwrap_or_default(), "Límite acumulado de kWh (vacío = ilimitado)"));
+            fields.push(Field::text(&format!("Bloque {} precio", i + 1), &b.map(|x| fmt_num(x.price, 4)).unwrap_or_default(), "$ por kWh de este bloque"));
+        }
+        let form = Form {
+            title: format!("Tarifa · {}", m.name),
+            fields,
+            focus: 1,
+            action: FormAction::Tariff { meter_id: m.id },
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_billing_period_form(&mut self) {
+        let Some(m) = self.selected_meter() else { return };
+        let (start, end) = match cycle_for_meter(&self.db, m.id, self.today).ok().flatten() {
+            Some(c) => (c.start, c.end),
+            None => (self.today - Duration::days(60), self.today),
+        };
+        let form = Form {
+            title: format!("Periodo facturado · {}", m.name),
+            fields: vec![
+                Field::text("Inicio", &start.format("%Y-%m-%d").to_string(), "AAAA-MM-DD (inclusive)"),
+                Field::text("Fin", &end.format("%Y-%m-%d").to_string(), "AAAA-MM-DD (exclusivo, como en el recibo)"),
+                Field::text("Nota", "", "Ej. periodo facturado enero–febrero"),
+            ],
+            focus: 0,
+            action: FormAction::AddBillingPeriod { meter_id: m.id },
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_target_form(&mut self, existing: Option<&Target>) {
+        let choices = self.register_choices();
+        if choices.is_empty() {
+            self.toast("No hay registros disponibles", ToastKind::Warn);
+            return;
+        }
+        let labels: Vec<String> = choices.iter().map(|(_, _, l)| l.clone()).collect();
+        let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        let default_reg_idx = if let Some(t) = existing {
+            choices.iter().position(|(_, r, _)| r.id == t.register_id).unwrap_or(0)
+        } else {
+            let sel = self.selected_register().map(|r| r.id);
+            choices.iter().position(|(_, r, _)| Some(r.id) == sel).unwrap_or(0)
+        };
+        let metric_idx = match existing.map(|t| t.metric) {
+            Some(TargetMetric::Cost) => 1,
+            _ => 0,
+        };
+        let period_idx = match existing.map(|t| t.period) {
+            Some(TargetPeriod::Daily) => 0,
+            Some(TargetPeriod::Weekly) => 1,
+            Some(TargetPeriod::Cycle) => 3,
+            _ => 2,
+        };
+        let amount = existing.map(|t| fmt_num(t.amount, 2)).unwrap_or_default();
+        let form = Form {
+            title: if existing.is_some() { "Editar meta".into() } else { "Nueva meta".into() },
+            fields: vec![
+                Field::select("Registro", &label_refs, default_reg_idx, "Medidor / registro al que aplica"),
+                Field::select("Métrica", &["Consumo (unidades)", "Costo ($)"], metric_idx, "Límite en kWh/m³ o en dinero"),
+                Field::select("Periodo", &["Diario", "Semanal", "Mensual", "Ciclo"], period_idx, "El ciclo usa el ancla/días de la tarifa o el recibo"),
+                Field::text("Límite", &amount, "Cantidad máxima del periodo; avisa al 90% y al 100%"),
+            ],
+            focus: 3,
+            action: FormAction::Target { existing_id: existing.map(|t| t.id) },
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_edit_target_form(&mut self) {
+        let targets = evaluate_targets(&self.db, self.today).unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        let t = &targets[self.target_sel.min(targets.len() - 1)].target;
+        self.open_target_form(Some(t));
+    }
+
+    fn confirm_delete_target(&mut self) {
+        let targets = evaluate_targets(&self.db, self.today).unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        let st = &targets[self.target_sel.min(targets.len() - 1)];
+        self.overlay = Some(Overlay::Confirm {
+            title: "Borrar meta".into(),
+            message: format!("¿Borrar la meta {}?", st.target_label()),
+            action: ConfirmAction::DeleteTarget { id: st.target.id, label: st.target_label() },
+        });
+    }
+
+    fn open_backup_dir_form(&mut self) {
+        let form = Form {
+            title: "Carpeta de respaldos".into(),
+            fields: vec![Field::text(
+                "Carpeta",
+                &self.backup_dir().to_string_lossy(),
+                "Ruta absoluta o relativa a los datos; se crea si no existe",
+            )],
+            focus: 0,
+            action: FormAction::BackupDir,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_backup_keep_form(&mut self) {
+        let form = Form {
+            title: "Respaldos a conservar".into(),
+            fields: vec![Field::text(
+                "Cantidad",
+                &self.config.backup_keep.to_string(),
+                "Número de snapshots SQLite a conservar (0 = todos)",
+            )],
+            focus: 0,
+            action: FormAction::BackupKeep,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn home_dir(&self) -> PathBuf {
+        std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    fn open_export_csv_form(&mut self) {
+        let path = self.home_dir().join(format!("letocons-export-{}.csv", self.today.format("%Y%m%d")));
+        let form = Form {
+            title: "Exportar lecturas a CSV".into(),
+            fields: vec![Field::text("Archivo", &path.to_string_lossy(), "Ruta del CSV a escribir")],
+            focus: 0,
+            action: FormAction::ExportCsv,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_export_bundle_form(&mut self) {
+        let path = self.home_dir().join(format!("letocons-{}.letocons.zip", self.today.format("%Y%m%d")));
+        let form = Form {
+            title: "Exportar paquete para Android".into(),
+            fields: vec![Field::text(
+                "Archivo",
+                &path.to_string_lossy(),
+                "Paquete .letocons.zip con medidores, lecturas, tarifas, metas y fotos",
+            )],
+            focus: 0,
+            action: FormAction::ExportBundle,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn open_import_bundle_form(&mut self) {
+        let form = Form {
+            title: "Importar paquete desde Android".into(),
+            fields: vec![Field::text("Archivo", "", "Ruta del archivo .letocons.zip")],
+            focus: 0,
+            action: FormAction::ImportBundle,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    // ------------------------------------------------------------ form submission
+
+    fn form_error(&mut self, mut form: Form, msg: impl Into<String>) {
+        form.error = Some(msg.into());
+        self.overlay = Some(Overlay::Form(form));
+    }
+
+    fn submit_form(&mut self, form: Form) {
+        let result = self.apply_form(&form);
+        match result {
+            Ok(msg) => {
+                self.overlay = None;
+                self.toast(msg, ToastKind::Ok);
+            }
+            Err(e) => self.form_error(form, e.to_string()),
+        }
+    }
+
+    fn apply_form(&mut self, form: &Form) -> anyhow::Result<String> {
+        let val = |i: usize| form.fields.get(i).map(|f| f.selected_value()).unwrap_or_default();
+        let trimmed = |i: usize| val(i).trim().to_string();
+        match &form.action {
+            FormAction::AddReading => {
+                let Some(meter) = self.selected_meter() else { return Err(anyhow::anyhow!("no hay medidor seleccionado")) };
+                let regs = self.db.list_registers(meter.id)?;
+                let reg = regs.get(form.fields[0].selected).ok_or_else(|| anyhow::anyhow!("registro inválido"))?;
+                let date = parse_date(&trimmed(1)).ok_or_else(|| anyhow::anyhow!("fecha inválida (usa AAAA-MM-DD)"))?;
+                if date > self.today + Duration::days(1) {
+                    return Err(anyhow::anyhow!("la fecha está en el futuro"));
+                }
+                let value = parse_user_value(&trimmed(2)).ok_or_else(|| anyhow::anyhow!("valor inválido"))?;
+                if value < 0.0 {
+                    return Err(anyhow::anyhow!("el valor no puede ser negativo"));
+                }
+                let note = trimmed(3);
+                let existed = self.db.get_reading(reg.id, date)?.is_some();
+                self.db.upsert_reading(
+                    reg.id,
+                    date,
+                    value,
+                    ReadingSource::Manual,
+                    None,
+                    None,
+                    if note.is_empty() { None } else { Some(note.as_str()) },
+                )?;
+                self.backup_after_change();
+                self.set_meter(meter.id);
+                Ok(if existed {
+                    format!("Lectura actualizada: {} = {} ({})", reg.name, fmt_num(value, 3), date.format("%d %b %Y"))
+                } else {
+                    format!("Lectura guardada: {} = {} ({})", reg.name, fmt_num(value, 3), date.format("%d %b %Y"))
+                })
+            }
+            FormAction::EditReading { id, register_id, date } => {
+                let value = parse_user_value(&trimmed(1)).ok_or_else(|| anyhow::anyhow!("valor inválido"))?;
+                if value < 0.0 {
+                    return Err(anyhow::anyhow!("el valor no puede ser negativo"));
+                }
+                let old = self.db.list_readings(*register_id)?.into_iter().find(|r| r.id == *id);
+                let ocr_value = old.as_ref().and_then(|r| r.ocr_value);
+                let note = trimmed(2);
+                self.db.upsert_reading(
+                    *register_id,
+                    *date,
+                    value,
+                    ReadingSource::Manual,
+                    ocr_value,
+                    None,
+                    if note.is_empty() { None } else { Some(note.as_str()) },
+                )?;
+                self.backup_after_change();
+                Ok(format!("Lectura del {} actualizada a {}", date.format("%d %b %Y"), fmt_num(value, 3)))
+            }
+            FormAction::AddMeter => {
+                let name = trimmed(0);
+                if name.is_empty() {
+                    return Err(anyhow::anyhow!("el nombre es obligatorio"));
+                }
+                let kind = if form.fields[1].selected == 1 { MeterKind::Water } else { MeterKind::Electricity };
+                let serial = trimmed(2);
+                let location = trimmed(3);
+                let mtype = val(4);
+                let decimals: i64 = val(5).parse().unwrap_or(0);
+                let notes = trimmed(6);
+                let id = self.db.add_meter(
+                    &name,
+                    kind,
+                    if serial.is_empty() { None } else { Some(serial.as_str()) },
+                    if location.is_empty() { None } else { Some(location.as_str()) },
+                    &mtype,
+                    decimals,
+                    if notes.is_empty() { None } else { Some(notes.as_str()) },
+                )?;
+                self.db.add_register(id, "Consumo", RegisterRole::Consumption)?;
+                self.db.save_tariff(&seed::default_tariff(id, kind))?;
+                self.backup_after_change();
+                self.set_meter(id);
+                self.selected_meter_id = Some(id);
+                Ok(format!("Medidor '{name}' creado"))
+            }
+            FormAction::EditMeter { id } => {
+                let Some(mut m) = self.db.get_meter(*id)? else { return Err(anyhow::anyhow!("medidor no encontrado")) };
+                let name = trimmed(0);
+                if name.is_empty() {
+                    return Err(anyhow::anyhow!("el nombre es obligatorio"));
+                }
+                m.name = name;
+                m.kind = if form.fields[1].selected == 1 { MeterKind::Water } else { MeterKind::Electricity };
+                let serial = trimmed(2);
+                let location = trimmed(3);
+                m.serial = if serial.is_empty() { None } else { Some(serial) };
+                m.location = if location.is_empty() { None } else { Some(location) };
+                m.meter_type = val(4);
+                m.reading_decimals = val(5).parse().unwrap_or(0);
+                let notes = trimmed(6);
+                m.notes = if notes.is_empty() { None } else { Some(notes) };
+                self.db.update_meter(&m)?;
+                self.backup_after_change();
+                Ok(format!("Medidor '{}' actualizado", m.name))
+            }
+            FormAction::AddRegister { meter_id } => {
+                let name = trimmed(0);
+                if name.is_empty() {
+                    return Err(anyhow::anyhow!("el nombre es obligatorio"));
+                }
+                let role = match form.fields[1].selected {
+                    0 => RegisterRole::Consumption,
+                    1 => RegisterRole::Export,
+                    _ => RegisterRole::Other,
+                };
+                if self.db.list_registers(*meter_id)?.iter().any(|r| r.name.eq_ignore_ascii_case(&name)) {
+                    return Err(anyhow::anyhow!("ya existe un registro con ese nombre"));
+                }
+                self.db.add_register(*meter_id, &name, role)?;
+                self.backup_after_change();
+                self.meters_focus_meters = false;
+                self.registers_sel = self.db.list_registers(*meter_id)?.len().saturating_sub(1);
+                self.register_idx = 0;
+                Ok(format!("Registro '{name}' añadido"))
+            }
+            FormAction::EditRegister { id } => {
+                let Some(mut r) = self.db.get_register(*id)? else { return Err(anyhow::anyhow!("registro no encontrado")) };
+                let name = trimmed(0);
+                if name.is_empty() {
+                    return Err(anyhow::anyhow!("el nombre es obligatorio"));
+                }
+                r.name = name;
+                r.role = match form.fields[1].selected {
+                    0 => RegisterRole::Consumption,
+                    1 => RegisterRole::Export,
+                    _ => RegisterRole::Other,
+                };
+                r.enabled = form.fields[2].selected == 0;
+                if !r.enabled {
+                    let regs = self.db.list_registers(r.meter_id)?;
+                    let others_enabled = regs.iter().any(|x| x.id != r.id && x.enabled);
+                    if !others_enabled {
+                        r.enabled = true;
+                    }
+                }
+                self.db.update_register(&r)?;
+                self.backup_after_change();
+                Ok(format!("Registro '{}' actualizado", r.name))
+            }
+            FormAction::Tariff { meter_id } => {
+                let existing = self.db.get_tariff(*meter_id)?;
+                let name = trimmed(0);
+                if name.is_empty() {
+                    return Err(anyhow::anyhow!("el nombre es obligatorio"));
+                }
+                let kind = if form.fields[1].selected == 0 { TariffKind::Block } else { TariffKind::Flat };
+                let currency = if trimmed(2).is_empty() { "MXN".into() } else { trimmed(2) };
+                let tax_pct = parse_opt_num(&trimmed(3))?.unwrap_or(0.0);
+                let fixed_charge = parse_opt_num(&trimmed(4))?.unwrap_or(0.0);
+                if tax_pct < 0.0 || fixed_charge < 0.0 {
+                    return Err(anyhow::anyhow!("IVA y cargo fijo no pueden ser negativos"));
+                }
+                let flat_price = parse_opt_num(&trimmed(5))?;
+                let feed_in_price = parse_opt_num(&trimmed(6))?;
+                let anchor = parse_date(&trimmed(7)).ok_or_else(|| anyhow::anyhow!("inicio de ciclo inválido (AAAA-MM-DD)"))?;
+                let cycle_days: i64 = trimmed(8).parse().map_err(|_| anyhow::anyhow!("días del ciclo inválidos"))?;
+                if cycle_days <= 0 {
+                    return Err(anyhow::anyhow!("los días del ciclo deben ser mayores que cero"));
+                }
+                let mut blocks = Vec::new();
+                let mut last_up_to = 0.0f64;
+                for i in 0..6 {
+                    let up_s = trimmed(9 + i * 2);
+                    let pr_s = trimmed(10 + i * 2);
+                    if up_s.is_empty() && pr_s.is_empty() {
+                        continue;
+                    }
+                    let price = parse_opt_num(&pr_s)?.ok_or_else(|| anyhow::anyhow!("bloque {}: falta el precio", i + 1))?;
+                    if price < 0.0 {
+                        return Err(anyhow::anyhow!("bloque {}: precio negativo", i + 1));
+                    }
+                    let up_to = parse_opt_num(&up_s)?;
+                    if let Some(u) = up_to {
+                        if u <= last_up_to {
+                            return Err(anyhow::anyhow!("bloque {}: el límite acumulado debe ser mayor que el anterior", i + 1));
+                        }
+                        last_up_to = u;
+                    }
+                    blocks.push(TariffBlock { up_to, price });
+                }
+                if kind == TariffKind::Block {
+                    if blocks.is_empty() {
+                        return Err(anyhow::anyhow!("una tarifa por bloques necesita al menos un bloque"));
+                    }
+                    if blocks.last().and_then(|b| b.up_to).is_some() {
+                        return Err(anyhow::anyhow!("el último bloque debe tener el límite vacío (ilimitado)"));
+                    }
+                } else if flat_price.is_none() {
+                    return Err(anyhow::anyhow!("una tarifa plana necesita 'Precio plano'"));
+                }
+                let t = Tariff {
+                    id: existing.as_ref().map(|e| e.id).unwrap_or(0),
+                    meter_id: *meter_id,
+                    name,
+                    kind,
+                    currency,
+                    tax_pct,
+                    fixed_charge,
+                    flat_price,
+                    feed_in_price,
+                    cycle_anchor: anchor,
+                    cycle_days,
+                    active: true,
+                    updated_at: String::new(),
+                    blocks: if kind == TariffKind::Block { blocks } else { Vec::new() },
+                };
+                self.db.save_tariff(&t)?;
+                self.backup_after_change();
+                Ok("Tarifa guardada".into())
+            }
+            FormAction::Target { .. } => {
+                let choices = self.register_choices();
+                let (_, reg, _) = choices.get(form.fields[0].selected).ok_or_else(|| anyhow::anyhow!("registro inválido"))?;
+                let metric = if form.fields[1].selected == 1 { TargetMetric::Cost } else { TargetMetric::Usage };
+                let period = match form.fields[2].selected {
+                    0 => TargetPeriod::Daily,
+                    1 => TargetPeriod::Weekly,
+                    2 => TargetPeriod::Monthly,
+                    _ => TargetPeriod::Cycle,
+                };
+                let amount = parse_opt_num(&trimmed(3))?.ok_or_else(|| anyhow::anyhow!("límite inválido"))?;
+                if amount <= 0.0 {
+                    return Err(anyhow::anyhow!("el límite debe ser mayor que cero"));
+                }
+                self.db.upsert_target(reg.id, metric, period, amount)?;
+                self.backup_after_change();
+                Ok("Meta guardada".into())
+            }
+            FormAction::AddBillingPeriod { meter_id } => {
+                let start = parse_date(&trimmed(0)).ok_or_else(|| anyhow::anyhow!("fecha de inicio inválida"))?;
+                let end = parse_date(&trimmed(1)).ok_or_else(|| anyhow::anyhow!("fecha de fin inválida"))?;
+                if end <= start {
+                    return Err(anyhow::anyhow!("el fin debe ser posterior al inicio"));
+                }
+                let note = trimmed(2);
+                self.db.add_billing_period(*meter_id, start, end, if note.is_empty() { None } else { Some(note.as_str()) })?;
+                self.backup_after_change();
+                Ok(format!("Periodo facturado guardado: {} – {}", start.format("%d %b"), end.format("%d %b %Y")))
+            }
+            FormAction::BackupDir => {
+                let raw = trimmed(0);
+                if raw.is_empty() {
+                    return Err(anyhow::anyhow!("escribe una carpeta"));
+                }
+                let path = self.resolve_user_path(&raw);
+                std::fs::create_dir_all(&path)?;
+                if !path.is_dir() {
+                    return Err(anyhow::anyhow!("la ruta no es una carpeta"));
+                }
+                self.config.backup_dir = Some(path.to_string_lossy().to_string());
+                save_config(&self.paths.config_path, &self.config)?;
+                self.backup_after_change();
+                let _ = self.mirror_photos_to_backup();
+                Ok(format!("Carpeta de respaldos: {}", path.display()))
+            }
+            FormAction::BackupKeep => {
+                let k: usize = trimmed(0).parse().map_err(|_| anyhow::anyhow!("cantidad inválida"))?;
+                self.config.backup_keep = k;
+                save_config(&self.paths.config_path, &self.config)?;
+                Ok(format!("Se conservarán {k} respaldos (0 = todos)"))
+            }
+            FormAction::ExportCsv => {
+                let raw = trimmed(0);
+                if raw.is_empty() {
+                    return Err(anyhow::anyhow!("escribe una ruta"));
+                }
+                let path = self.resolve_user_path(&raw);
+                let n = export_csv(&self.db, &path)?;
+                Ok(format!("{n} lecturas exportadas a {}", path.display()))
+            }
+            FormAction::ExportBundle => {
+                let raw = trimmed(0);
+                if raw.is_empty() {
+                    return Err(anyhow::anyhow!("escribe una ruta"));
+                }
+                let path = self.resolve_user_path(&raw);
+                let rep = export_bundle(&self.db, &self.paths.data_dir, &path, None)?;
+                Ok(format!(
+                    "Paquete exportado: {} medidores, {} lecturas, {} fotos → {}",
+                    rep.meters,
+                    rep.readings,
+                    rep.photos,
+                    path.display()
+                ))
+            }
+            FormAction::ImportBundle => {
+                let raw = trimmed(0);
+                if raw.is_empty() {
+                    return Err(anyhow::anyhow!("escribe la ruta del paquete .letocons.zip"));
+                }
+                let path = self.resolve_user_path(&raw);
+                let report = import_bundle(&self.db, &self.paths.data_dir, &path, true)?;
+                self.overlay = Some(Overlay::BundleConfirm { path: path.to_string_lossy().to_string(), report });
+                Ok(String::new())
+            }
+        }
+    }
+
+    fn resolve_user_path(&self, raw: &str) -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else if raw.starts_with('~') {
+            let rest = raw.trim_start_matches('~').trim_start_matches('/');
+            self.home_dir().join(rest)
+        } else {
+            p
+        }
+    }
+
+    pub fn readings_desc(&self, register_id: i64) -> Vec<Reading> {
+        let mut r = self.db.list_readings(register_id).unwrap_or_default();
+        r.reverse();
+        r
+    }
+
+    pub fn fmt_backup_count(&self) -> usize {
+        std::fs::read_dir(self.backup_dir())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .map(|n| n.starts_with("letocons-") && n.ends_with(".sqlite3"))
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+fn parse_opt_num(s: &str) -> anyhow::Result<Option<f64>> {
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_user_value(s)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("número inválido: '{}'", s.trim()))
+}
+
+/// Preferred number of display digits for OCR ranking (6 for CFE LCDs, 0 = any).
+pub fn expected_digits(m: &Meter) -> usize {
+    if m.kind == MeterKind::Electricity && (m.meter_type == "digital" || m.meter_type == "bidirectional") {
+        6
+    } else {
+        0
+    }
+}
+
+/// Extract a date from a phone-style filename such as `20260315_101500.heic`.
+pub fn date_from_filename(name: &str) -> Option<NaiveDate> {
+    let stem = Path::new(name).file_name()?.to_str()?;
+    let d = stem.split('_').next()?;
+    if d.len() < 8 || !d[0..8].chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(d[0..4].parse().ok()?, d[4..6].parse().ok()?, d[6..8].parse().ok()?)
+}
+
+/// Clean a path pasted from a terminal/file manager: trim, drop quotes, `file://`, and escaped spaces.
+pub fn normalize_pasted_path(text: &str) -> String {
+    let first = text.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
+    let mut s = first.trim().trim_matches('"').trim_matches('\'').to_string();
+    if let Some(rest) = s.strip_prefix("file://") {
+        s = rest.to_string();
+    }
+    s = s.replace("\\ ", " ");
+    // A dragged file often arrives wrapped in single quotes by the terminal.
+    s = s.trim_matches('"').trim_matches('\'').to_string();
+    s
+}
+
+/// Format a date as e.g. `21 dic 2026` using Spanish month abbreviations.
+pub fn fmt_date_es(d: NaiveDate) -> String {
+    const MONTHS: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+    format!("{:02} {} {}", d.day(), MONTHS[(d.month().saturating_sub(1)) as usize], d.year())
+}
+
+/// Short Spanish date: `14 dic`.
+pub fn fmt_dm(d: NaiveDate) -> String {
+    const M: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+    format!("{:02} {}", d.day(), M[(d.month().saturating_sub(1)) as usize])
+}
+
+/// Short Spanish month and year: `dic 26`.
+pub fn fmt_my(d: NaiveDate) -> String {
+    const M: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+    format!("{} {:02}", M[(d.month().saturating_sub(1)) as usize], d.year() % 100)
+}
+
+/// Number of days in the month containing `d` and the weekday (Mon=0) of its first day.
+pub fn month_grid(d: NaiveDate) -> (NaiveDate, u32, u32) {
+    let first = NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap_or(d);
+    let next = if d.month() == 12 {
+        NaiveDate::from_ymd_opt(d.year() + 1, 1, 1).unwrap_or(first)
+    } else {
+        NaiveDate::from_ymd_opt(d.year(), d.month() + 1, 1).unwrap_or(first)
+    };
+    let days = (next - first).num_days() as u32;
+    (first, days, first.weekday().num_days_from_monday())
+}
+
+/// Shift a date by whole months, clamping the day to the target month's length.
+pub fn shift_months(d: NaiveDate, delta: i32) -> NaiveDate {
+    let mut year = d.year();
+    let mut month = d.month() as i32 + delta;
+    while month > 12 {
+        month -= 12;
+        year += 1;
+    }
+    while month < 1 {
+        month += 12;
+        year -= 1;
+    }
+    let last = NaiveDate::from_ymd_opt(
+        if month == 12 { year + 1 } else { year },
+        if month == 12 { 1 } else { month as u32 + 1 },
+        1,
+    )
+    .and_then(|n| n.pred_opt())
+    .map(|n| n.day())
+    .unwrap_or(28);
+    NaiveDate::from_ymd_opt(year, month as u32, d.day().min(last)).unwrap_or(d)
+}
+
+/// Anchor date for the chart window given the granularity and how many periods we panned back.
+pub fn chart_anchor(today: NaiveDate, gran: Granularity, offset: i32) -> NaiveDate {
+    match gran {
+        Granularity::Day => today - Duration::days(offset as i64),
+        Granularity::Week => today - Duration::days(offset as i64 * 7),
+        Granularity::Month => shift_months(today, -offset),
+    }
+}
+
+/// Format a money amount as `$1,234.56` (negative as `-$1,234.56`).
+pub fn fmt_money(v: f64) -> String {
+    let neg = v < 0.0;
+    let s = format!("{:.2}", v.abs());
+    let (int_part, frac) = s.split_once('.').unwrap_or((&s, "00"));
+    let mut grouped = String::new();
+    let chars: Vec<char> = int_part.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if i > 0 && (chars.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(*c);
+    }
+    format!("{}${}.{}", if neg { "-" } else { "" }, grouped, frac)
+}
+
+/// Format a quantity with thousands separators and fixed decimals (trimmed when `trim` is true).
+pub fn fmt_qty(v: f64, decimals: usize) -> String {
+    let neg = v < 0.0;
+    let s = format!("{:.*}", decimals, v.abs());
+    let (int_part, frac) = match s.split_once('.') {
+        Some((a, b)) => (a.to_string(), Some(b.to_string())),
+        None => (s.clone(), None),
+    };
+    let chars: Vec<char> = int_part.chars().collect();
+    let mut grouped = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        if i > 0 && (chars.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(*c);
+    }
+    let mut out = format!("{}{}", if neg { "-" } else { "" }, grouped);
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(&f);
+    }
+    out
+}
+

@@ -1,0 +1,501 @@
+package com.letobank.letocons
+
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
+import java.time.temporal.TemporalAdjusters
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+// ------------------------------------------------------------------ formatting
+
+private val MONTHS_SHORT = arrayOf("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
+private val MONTHS_LONG = arrayOf("Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre")
+
+fun monthNameEs(m: Int): String = MONTHS_LONG.getOrElse(m - 1) { "" }
+
+fun decimalsFor(kind: String): Int = if (kind == "water") 3 else 1
+
+fun fmtQty(v: Double, decimals: Int): String {
+    val neg = v < 0
+    val s = String.format(Locale.US, "%.${decimals}f", abs(v))
+    val parts = s.split(".")
+    val sb = StringBuilder()
+    for ((i, c) in parts[0].withIndex()) {
+        if (i > 0 && (parts[0].length - i) % 3 == 0) sb.append(',')
+        sb.append(c)
+    }
+    if (parts.size > 1) sb.append('.').append(parts[1])
+    return (if (neg) "-" else "") + sb
+}
+
+fun fmtMoney(v: Double): String {
+    val neg = v < 0
+    return (if (neg) "-" else "") + "$" + fmtQty(abs(v), 2)
+}
+
+fun fmtPrice(v: Double): String = "$" + fmtQty(v, 4).trimEnd('0').trimEnd('.')
+fun fmtDm(d: LocalDate): String = "%02d %s".format(d.dayOfMonth, MONTHS_SHORT[d.monthValue - 1])
+fun fmtDateEs(d: LocalDate): String = "%02d %s %d".format(d.dayOfMonth, MONTHS_SHORT[d.monthValue - 1], d.year)
+fun fmtMy(d: LocalDate): String = "%s %02d".format(MONTHS_SHORT[d.monthValue - 1], d.year % 100)
+fun kindUnit(kind: String) = if (kind == "water") "m³" else "kWh"
+fun roleLabel(role: String) = when (role) {
+    "consumption" -> "Consumo"
+    "export" -> "Exportación"
+    else -> "Otro"
+}
+fun periodLabel(p: String) = when (p) {
+    "daily" -> "diario"
+    "weekly" -> "semanal"
+    "monthly" -> "mensual"
+    "cycle" -> "ciclo"
+    else -> p
+}
+fun metricLabel(m: String) = if (m == "cost") "costo" else "consumo"
+fun granLabel(g: String) = when (g) { "week" -> "semana"; "month" -> "mes"; else -> "día" }
+fun sourceLabel(s: String) = when (s) { "photo" -> "foto"; "import" -> "importado"; else -> "manual" }
+fun stateLabel(s: String) = when (s) {
+    "exceeded" -> "EXCEDIDA"
+    "warning" -> "ATENCIÓN ≥90%"
+    else -> "en orden"
+}
+
+// ------------------------------------------------------------------ readings and interpolation
+
+data class DailyPoint(
+    val date: LocalDate,
+    val consumption: Double?,
+    val cumulative: Double?,
+    val cumEstimated: Boolean,
+    val consumptionEstimated: Boolean,
+)
+
+/** Consumption for date d is the usage between the reading on d and the next known reading. */
+fun dailySeries(readings: List<Reading>, start: LocalDate, end: LocalDate): List<DailyPoint> {
+    if (end < start) return emptyList()
+    val sorted = readings.mapNotNull { r -> parseDateLoose(r.date)?.let { it to r } }.sortedBy { it.first }.distinctBy { it.first }
+    val known = sorted.toMap()
+    val first = sorted.firstOrNull()?.first
+    val last = sorted.lastOrNull()?.first
+    fun cumAt(d: LocalDate): Triple<Double, Boolean, Long?>? {
+        if (first == null || last == null || d < first || d > last) return null
+        known[d]?.let { return Triple(it.value, false, it.id) }
+        val prev = sorted.lastOrNull { it.first < d } ?: return null
+        val next = sorted.firstOrNull { it.first > d } ?: return null
+        val span = ChronoUnit.DAYS.between(prev.first, next.first).toDouble()
+        if (span <= 0.0) return Triple(prev.second.value, true, null)
+        val frac = ChronoUnit.DAYS.between(prev.first, d) / span
+        return Triple(prev.second.value + (next.second.value - prev.second.value) * frac, true, null)
+    }
+    val out = ArrayList<DailyPoint>()
+    var d = start
+    while (d <= end) {
+        val cur = cumAt(d)
+        val next = cumAt(d.plusDays(1))
+        val consumption = if (cur != null && next != null) max(0.0, next.first - cur.first) else null
+        out.add(
+            DailyPoint(
+                date = d,
+                consumption = consumption,
+                cumulative = cur?.first,
+                cumEstimated = cur?.second ?: false,
+                consumptionEstimated = if (consumption != null) cur!!.second || next!!.second else false,
+            )
+        )
+        d = d.plusDays(1)
+    }
+    return out
+}
+
+fun fullPoints(register: Register, today: LocalDate): List<DailyPoint> {
+    val first = register.readings.mapNotNull { parseDateLoose(it.date) }.minOrNull() ?: return emptyList()
+    return dailySeries(register.readings, first, today)
+}
+
+fun sumRange(points: List<DailyPoint>, start: LocalDate, end: LocalDate): Double =
+    points.filter { it.date >= start && it.date <= end }.sumOf { it.consumption ?: 0.0 }
+
+fun dataDays(points: List<DailyPoint>, start: LocalDate, end: LocalDate): Int =
+    points.count { it.date >= start && it.date <= end && it.consumption != null }
+
+fun estimatedDays(points: List<DailyPoint>, start: LocalDate, end: LocalDate): Int =
+    points.count { it.date >= start && it.date <= end && it.consumption != null && it.consumptionEstimated }
+
+fun weekRange(d: LocalDate): Pair<LocalDate, LocalDate> {
+    val s = d.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    return s to s.plusDays(6)
+}
+
+fun monthRange(d: LocalDate): Pair<LocalDate, LocalDate> {
+    val s = d.withDayOfMonth(1)
+    return s to s.with(TemporalAdjusters.lastDayOfMonth())
+}
+
+// ------------------------------------------------------------------ aggregation
+
+data class UsageBucket(val start: LocalDate, val value: Double, val estimatedDays: Int)
+
+fun bucketStart(d: LocalDate, gran: String): LocalDate = when (gran) {
+    "week" -> d.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    "month" -> d.withDayOfMonth(1)
+    else -> d
+}
+
+fun aggregate(points: List<DailyPoint>, gran: String): List<UsageBucket> {
+    val map = sortedMapOf<LocalDate, UsageBucket>()
+    for (p in points) {
+        val v = p.consumption ?: continue
+        val bs = bucketStart(p.date, gran)
+        val cur = map[bs]
+        map[bs] = if (cur == null) UsageBucket(bs, v, if (p.consumptionEstimated) 1 else 0)
+        else cur.copy(value = cur.value + v, estimatedDays = cur.estimatedDays + if (p.consumptionEstimated) 1 else 0)
+    }
+    return map.values.toList()
+}
+
+fun bucketLabel(start: LocalDate, gran: String): String = if (gran == "month") fmtMy(start) else fmtDm(start)
+
+// ------------------------------------------------------------------ tariff and cycles
+
+data class Cycle(val start: LocalDate, val endExclusive: LocalDate) {
+    val lastDay: LocalDate get() = endExclusive.minusDays(1)
+    fun contains(d: LocalDate): Boolean = !d.isBefore(start) && d.isBefore(endExclusive)
+}
+
+fun fixedCycle(t: Tariff, date: LocalDate): Cycle {
+    val days = max(1, t.cycleDays).toLong()
+    val anchor = parseDateLoose(t.cycleAnchor) ?: LocalDate.of(2026, 1, 1)
+    val diff = ChronoUnit.DAYS.between(anchor, date)
+    val k = Math.floorDiv(diff, days)
+    val start = anchor.plusDays(k * days)
+    return Cycle(start, start.plusDays(days))
+}
+
+fun cycleFor(t: Tariff, periods: List<BillingPeriod>, date: LocalDate): Cycle {
+    for (p in periods) {
+        val s = parseDateLoose(p.startDate) ?: continue
+        val e = parseDateLoose(p.endDate) ?: continue
+        if (!date.isBefore(s) && date.isBefore(e)) return Cycle(s, e)
+    }
+    return fixedCycle(t, date)
+}
+
+fun cycleForMeter(m: Meter, date: LocalDate): Cycle? {
+    val t = m.tariff ?: return null
+    return cycleFor(t, m.billingPeriods, date)
+}
+
+fun allocateBlocks(blocks: List<TariffBlock>, usedBefore: Double, amount: Double): Double {
+    if (amount <= 0.0 || blocks.isEmpty()) return 0.0
+    var remaining = amount
+    var cost = 0.0
+    var prevCap = 0.0
+    val lastPrice = blocks.last().price
+    for (b in blocks) {
+        val upTo = b.upTo
+        if (upTo == null) {
+            cost += remaining * b.price
+            remaining = 0.0
+            break
+        }
+        val widthEnd = max(upTo, prevCap)
+        val capLeft = max(0.0, widthEnd - max(usedBefore, prevCap))
+        val slice = minOf(remaining, capLeft)
+        cost += slice * b.price
+        remaining -= slice
+        prevCap = widthEnd
+        if (remaining <= 0.0) break
+    }
+    if (remaining > 0.0) cost += remaining * lastPrice
+    return cost
+}
+
+data class CostBreakdown(
+    val usage: Double = 0.0,
+    val energy: Double = 0.0,
+    val tax: Double = 0.0,
+    val fixed: Double = 0.0,
+    val credit: Double = 0.0,
+    val total: Double = 0.0,
+    val byDay: Map<LocalDate, Double> = emptyMap(),
+)
+
+fun meterCostForRange(meter: Meter, start: LocalDate, end: LocalDate): CostBreakdown {
+    if (end < start) return CostBreakdown()
+    val tariff = meter.tariff ?: return CostBreakdown()
+    // Distinct cycles overlapping the range.
+    val cycles = ArrayList<Cycle>()
+    var d = start
+    while (d <= end) {
+        val c = cycleFor(tariff, meter.billingPeriods, d)
+        if (cycles.none { it == c }) cycles.add(c)
+        d = if (c.endExclusive > d) c.endExclusive else d.plusDays(1)
+    }
+    cycles.sortBy { it.start }
+    if (cycles.isEmpty()) return CostBreakdown()
+    val earliest = cycles.minOf { it.start }
+    val consumptionByDay = sortedMapOf<LocalDate, Double?>()
+    for (r in meter.registers.filter { it.enabled && it.role == "consumption" }) {
+        for (p in dailySeries(r.readings, earliest, end)) {
+            if (!consumptionByDay.containsKey(p.date)) consumptionByDay[p.date] = p.consumption
+            else {
+                val prev = consumptionByDay[p.date]
+                consumptionByDay[p.date] = if (prev != null && p.consumption != null) prev + p.consumption else null
+            }
+        }
+    }
+    val exportByDay = sortedMapOf<LocalDate, Double?>()
+    for (r in meter.registers.filter { it.enabled && it.role == "export" }) {
+        for (p in dailySeries(r.readings, earliest, end)) {
+            if (!exportByDay.containsKey(p.date)) exportByDay[p.date] = p.consumption
+            else {
+                val prev = exportByDay[p.date]
+                exportByDay[p.date] = if (prev != null && p.consumption != null) prev + p.consumption else null
+            }
+        }
+    }
+    var usage = 0.0
+    var energy = 0.0
+    var tax = 0.0
+    var fixed = 0.0
+    var credit = 0.0
+    val byDay = sortedMapOf<LocalDate, Double>()
+    val taxRate = tariff.taxPct / 100.0
+    val feedIn = tariff.feedInPrice ?: 0.0
+    for (c in cycles) {
+        var usedBefore = 0.0
+        var day = c.start
+        while (day.isBefore(c.endExclusive) && !day.isAfter(end)) {
+            val dayUse = consumptionByDay[day]
+            val dayExport = exportByDay[day] ?: 0.0
+            if (dayUse != null) {
+                val e = if (tariff.kind == "block") allocateBlocks(tariff.blocks, usedBefore, dayUse) else (tariff.flatPrice ?: 0.0) * dayUse
+                if (!day.isBefore(start)) {
+                    val tx = e * taxRate
+                    val cr = dayExport * feedIn
+                    usage += dayUse; energy += e; tax += tx; credit += cr
+                    byDay[day] = (byDay[day] ?: 0.0) + e + tx - cr
+                }
+                usedBefore += dayUse
+            } else if (!day.isBefore(start)) {
+                val cr = dayExport * feedIn
+                if (cr != 0.0) {
+                    credit += cr
+                    byDay[day] = (byDay[day] ?: 0.0) - cr
+                }
+            }
+            day = day.plusDays(1)
+        }
+        if (!c.start.isBefore(start) && !c.start.isAfter(end)) fixed += tariff.fixedCharge
+    }
+    return CostBreakdown(usage, energy, tax, fixed, credit, energy + tax + fixed - credit, byDay)
+}
+
+fun meterUsageForRange(meter: Meter, start: LocalDate, end: LocalDate): Double =
+    meter.registers.filter { it.enabled && it.role == "consumption" }
+        .sumOf { sumRange(dailySeries(it.readings, start, end), start, end) }
+
+// ------------------------------------------------------------------ forecast, anomalies, targets
+
+data class Forecast(val start: LocalDate, val end: LocalDate, val toDate: Double, val projected: Double, val remainingDays: Int, val basisDays: Int, val dailyAverage: Double)
+
+fun periodForecast(points: List<DailyPoint>, start: LocalDate, end: LocalDate, today: LocalDate, lookbackDays: Int = 14): Forecast? {
+    if (today.isBefore(start)) return null
+    val effective = if (today.isAfter(end)) end else today
+    val toDate = sumRange(points, start, effective)
+    val remaining = max(0L, ChronoUnit.DAYS.between(effective, end)).toInt()
+    val candidateStart = effective.minusDays((lookbackDays - 1).toLong())
+    val windowStart = if (start.isAfter(candidateStart)) start else candidateStart
+    val complete = ArrayList<Double>()
+    val all = ArrayList<Double>()
+    for (p in points) {
+        if (p.date.isBefore(windowStart) || p.date.isAfter(effective)) continue
+        val v = p.consumption ?: continue
+        all.add(v)
+        if (!p.consumptionEstimated) complete.add(v)
+    }
+    val basis = if (complete.isNotEmpty()) complete else all
+    if (basis.isEmpty()) return null
+    val avg = basis.sum() / basis.size
+    return Forecast(start, end, toDate, toDate + avg * remaining, remaining, basis.size, avg)
+}
+
+data class Anomaly(val date: LocalDate, val value: Double, val baselineMedian: Double, val score: Double)
+
+private fun median(sorted: List<Double>): Double {
+    if (sorted.isEmpty()) return 0.0
+    val n = sorted.size
+    return if (n % 2 == 1) sorted[n / 2] else (sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0
+}
+
+fun detectAnomalies(points: List<DailyPoint>, windowDays: Int = 28, minBaselineDays: Int = 7, scoreThreshold: Double = 3.5, minRatio: Double = 1.25): List<Anomaly> {
+    val complete = points.filter { it.consumption != null && !it.consumptionEstimated }.map { it.date to it.consumption!! }.sortedBy { it.first }
+    val out = ArrayList<Anomaly>()
+    for (i in complete.indices) {
+        val (date, value) = complete[i]
+        val ws = date.minusDays(windowDays.toLong())
+        val baseline = complete.subList(0, i).filter { it.first.isAfter(ws) }.map { it.second }.sorted()
+        if (baseline.size < minBaselineDays) continue
+        val med = median(baseline)
+        val mad = median(baseline.map { abs(it - med) }.sorted())
+        val scale = max(1.4826 * mad, max(abs(med) * 0.10, 1e-9))
+        val score = (value - med) / scale
+        val threshold = med + scoreThreshold * scale
+        if (value >= threshold && value >= med * minRatio && value > med) out.add(Anomaly(date, value, med, score))
+    }
+    return out
+}
+
+data class TargetStatus(
+    val target: Target,
+    val registerName: String,
+    val unit: String,
+    val current: Double,
+    val start: LocalDate,
+    val end: LocalDate,
+    val pct: Double,
+    val state: String,
+)
+
+fun evaluateTargets(data: AppData, today: LocalDate): List<TargetStatus> {
+    val out = ArrayList<TargetStatus>()
+    for (m in data.meters) {
+        if (m.archived) continue
+        for (r in m.registers) {
+            if (!r.enabled) continue
+            for (t in r.targets) {
+                if (!t.enabled) continue
+                val (start, end) = when (t.period) {
+                    "daily" -> today to today
+                    "weekly" -> weekRange(today)
+                    "cycle" -> cycleForMeter(m, today)?.let { it.start to it.lastDay } ?: (today to today)
+                    else -> monthRange(today)
+                }
+                val current = if (t.metric == "cost") max(0.0, meterCostForRange(m, start, today).total)
+                else sumRange(dailySeries(r.readings, start, today), start, today)
+                val pct = if (t.amount > 0) current / t.amount * 100.0 else 0.0
+                val state = if (pct >= 100.0) "exceeded" else if (pct >= 90.0) "warning" else "ok"
+                out.add(TargetStatus(t, r.name, kindUnit(m.kind), current, start, end, pct, state))
+            }
+        }
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ braille charts
+
+class BrailleGrid(val width: Int, val height: Int) {
+    private val masks = Array(height) { IntArray(width) }
+
+    fun setDot(x: Int, y: Int) {
+        if (x < 0 || y < 0 || x >= width * 2 || y >= height * 4) return
+        val cx = x / 2; val cy = y / 4; val dx = x % 2; val dy = y % 4
+        val bit = when {
+            dx == 0 && dy == 0 -> 0x01
+            dx == 0 && dy == 1 -> 0x02
+            dx == 0 && dy == 2 -> 0x04
+            dx == 1 && dy == 0 -> 0x08
+            dx == 1 && dy == 1 -> 0x10
+            dx == 1 && dy == 2 -> 0x20
+            dx == 0 && dy == 3 -> 0x40
+            else -> 0x80
+        }
+        masks[cy][cx] = masks[cy][cx] or bit
+    }
+
+    fun line(x0In: Int, y0In: Int, x1: Int, y1: Int) {
+        var x0 = x0In; var y0 = y0In
+        val dx = abs(x1 - x0); val sx = if (x0 < x1) 1 else -1
+        val dy = -abs(y1 - y0); val sy = if (y0 < y1) 1 else -1
+        var err = dx + dy
+        while (true) {
+            setDot(x0, y0)
+            if (x0 == x1 && y0 == y1) break
+            val e2 = 2 * err
+            if (e2 >= dy) { err += dy; x0 += sx }
+            if (e2 <= dx) { err += dx; y0 += sy }
+        }
+    }
+
+    fun lines(): List<String> = masks.map { row ->
+        row.joinToString("") { m -> if (m == 0) " " else String(Character.toChars(0x2800 + m)) }
+    }
+}
+
+private fun mapY(v: Double, min: Double, max: Double, dotsH: Int): Int {
+    val span = max(max - min, 1e-9)
+    val t = ((v - min) / span).coerceIn(0.0, 1.0)
+    return ((1.0 - t) * max(1, dotsH - 1)).roundToInt()
+}
+
+private fun mapX(i: Int, n: Int, dotsW: Int): Int = if (n <= 1) 0 else (i.toDouble() * max(1, dotsW - 1) / (n - 1)).roundToInt()
+
+fun lineChart(series: List<List<Double?>>, width: Int, height: Int, min: Double, max: Double): BrailleGrid {
+    val g = BrailleGrid(width, height)
+    if (series.isEmpty() || width <= 0 || height <= 0) return g
+    val n = series[0].size
+    if (n == 0) return g
+    for (s in series) {
+        var prev: Pair<Int, Int>? = null
+        for (i in 0 until minOf(n, s.size)) {
+            val v = s[i]
+            if (v == null) { prev = null; continue }
+            val x = mapX(i, n, width * 2)
+            val y = mapY(v, min, max, height * 4)
+            if (prev != null) g.line(prev.first, prev.second, x, y) else g.setDot(x, y)
+            prev = x to y
+        }
+    }
+    return g
+}
+
+fun barChart(values: List<Double?>, width: Int, height: Int, min: Double, max: Double): BrailleGrid {
+    val g = BrailleGrid(width, height)
+    if (values.isEmpty() || width <= 0 || height <= 0) return g
+    val dw = width * 2; val dh = height * 4
+    val n = values.size
+    val slot = max(1, dw / n)
+    val barW = if (slot >= 3) max(1, slot - 1) else slot
+    for ((i, v) in values.withIndex()) {
+        if (v == null) continue
+        val xStart = i * slot
+        val xEnd = minOf(xStart + barW, dw)
+        val yTop = mapY(v, min, max, dh).coerceIn(0, dh - 1)
+        for (x in xStart until xEnd) for (y in yTop until dh) g.setDot(x, y)
+    }
+    return g
+}
+
+fun niceMax(v: Double): Double {
+    if (!v.isFinite() || v <= 0.0) return 1.0
+    val exp = kotlin.math.floor(kotlin.math.log10(v))
+    val base = Math.pow(10.0, exp)
+    val frac = v / base
+    val nice = when {
+        frac <= 1.0 -> 1.0
+        frac <= 2.0 -> 2.0
+        frac <= 2.5 -> 2.5
+        frac <= 5.0 -> 5.0
+        else -> 10.0
+    }
+    return nice * base
+}
+
+fun heatLevel(value: Double, max: Double): Int {
+    if (value <= 0.0 || max <= 0.0) return 0
+    val t = (value / max).coerceIn(0.0, 1.0)
+    return ceil(t * 4.0).toInt().coerceIn(1, 4)
+}
+
+/** Month calendar cells: list of (position in Mon-first week grid, date). */
+fun monthCells(anchor: LocalDate): Pair<List<Pair<Int, LocalDate>>, Int> {
+    val first = anchor.withDayOfMonth(1)
+    val days = first.lengthOfMonth()
+    val offset = first.dayOfWeek.value - 1 // Monday = 0
+    val cells = (0 until days).map { (offset + it) to first.plusDays(it.toLong()) }
+    val weeks = (offset + days + 6) / 7
+    return cells to weeks
+}

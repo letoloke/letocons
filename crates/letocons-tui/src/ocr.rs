@@ -1,0 +1,701 @@
+//! Best-effort meter OCR for the desktop app.
+//!
+//! The pipeline converts HEIC/HEIF with ImageMagick, builds several grayscale/cropped/thresholded
+//! variants of the photo, runs Tesseract over each and ranks digit tokens. LCD seven-segment
+//! digits are hard for general OCR, so the TUI treats the result as a *proposal*: the user always
+//! confirms or corrects it, and candidates that are lower than the previous reading or implausibly
+//! high are not offered as the default value.
+
+use anyhow::{anyhow, Context, Result};
+use image::imageops::{crop_imm, resize, FilterType};
+use image::{DynamicImage, GrayImage};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrCandidate {
+    pub digits: String,
+    pub value: f64,
+    pub score: f64,
+    pub confidence: f64,
+    pub variants: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OcrResult {
+    pub candidates: Vec<OcrCandidate>,
+    pub excerpts: Vec<String>,
+}
+
+impl OcrResult {
+    pub fn top(&self) -> Option<&OcrCandidate> {
+        self.candidates.first()
+    }
+}
+
+fn load_image(path: &Path) -> Result<DynamicImage> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ["heic", "heif", "avif"].contains(&ext.as_str()) {
+        return heic_with_imagemagick(path);
+    }
+    match image::open(path) {
+        Ok(img) => Ok(img),
+        Err(_) => heic_with_imagemagick(path).with_context(|| format!("no se pudo abrir la imagen {}", path.display())),
+    }
+}
+
+fn heic_with_imagemagick(path: &Path) -> Result<DynamicImage> {
+    let out = Command::new("magick")
+        .arg(path)
+        .args(["-auto-orient", "-resize", "2400x2400>", "png:-"])
+        .output()
+        .context("se requiere ImageMagick (`magick`) para leer fotos HEIC/HEIF")?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(anyhow!("magick no pudo convertir la foto: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("")));
+    }
+    Ok(image::load_from_memory(&out.stdout).context("magick devolvió una imagen inválida")?)
+}
+
+fn fit_max_dim(img: &GrayImage, max_dim: u32) -> GrayImage {
+    let (w, h) = img.dimensions();
+    let m = w.max(h);
+    if m <= max_dim || m == 0 {
+        return img.clone();
+    }
+    let scale = max_dim as f32 / m as f32;
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    resize(img, nw, nh, FilterType::Lanczos3)
+}
+
+fn hist(img: &GrayImage) -> [u64; 256] {
+    let mut h = [0u64; 256];
+    for p in img.pixels() {
+        h[p.0[0] as usize] += 1;
+    }
+    h
+}
+
+fn auto_level(img: &GrayImage) -> GrayImage {
+    let hist = hist(img);
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return img.clone();
+    }
+    let low_cut = (total as f64 * 0.01) as u64;
+    let high_cut = (total as f64 * 0.99) as u64;
+    let mut acc = 0u64;
+    let mut lo = 0u8;
+    for (i, c) in hist.iter().enumerate() {
+        acc += *c;
+        if acc >= low_cut {
+            lo = i as u8;
+            break;
+        }
+    }
+    let mut acc = 0u64;
+    let mut hi = 255u8;
+    for (i, c) in hist.iter().enumerate().rev() {
+        acc += *c;
+        if acc >= total - high_cut {
+            hi = i as u8;
+            break;
+        }
+    }
+    if hi <= lo + 4 {
+        return img.clone();
+    }
+    let mut out = img.clone();
+    let span = (hi - lo) as f32;
+    for p in out.pixels_mut() {
+        let v = ((p.0[0].saturating_sub(lo) as f32 / span) * 255.0).clamp(0.0, 255.0);
+        p.0[0] = v as u8;
+    }
+    out
+}
+
+fn otsu(img: &GrayImage) -> GrayImage {
+    let hist = hist(img);
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return img.clone();
+    }
+    let sum_all: f64 = hist.iter().enumerate().map(|(i, c)| i as f64 * *c as f64).sum();
+    let mut sum_b = 0.0f64;
+    let mut w_b = 0u64;
+    let mut best_var = -1.0f64;
+    let mut threshold = 128u8;
+    for (t, c) in hist.iter().enumerate() {
+        w_b += *c;
+        if w_b == 0 {
+            continue;
+        }
+        let w_f = total - w_b;
+        if w_f == 0 {
+            break;
+        }
+        sum_b += t as f64 * *c as f64;
+        let m_b = sum_b / w_b as f64;
+        let m_f = (sum_all - sum_b) / w_f as f64;
+        let var = w_b as f64 * w_f as f64 * (m_b - m_f) * (m_b - m_f);
+        if var > best_var {
+            best_var = var;
+            threshold = t as u8;
+        }
+    }
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        p.0[0] = if p.0[0] > threshold { 255 } else { 0 };
+    }
+    out
+}
+
+fn save_png(img: &GrayImage, dir: &Path, name: &str) -> Result<std::path::PathBuf> {
+    let path = dir.join(format!("{name}.png"));
+    img.save(&path).with_context(|| format!("no se pudo escribir {}", path.display()))?;
+    Ok(path)
+}
+
+
+// ------------------------------------------------------------------ seven-segment LCD reader
+
+#[derive(Clone, Copy)]
+struct SegBox {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+fn integral(img: &[u32], w: usize, h: usize) -> Vec<u32> {
+    let mut out = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row_sum = 0u32;
+        for x in 0..w {
+            row_sum += img[y * w + x];
+            out[(y + 1) * (w + 1) + x + 1] = out[y * (w + 1) + x + 1] + row_sum;
+        }
+    }
+    out
+}
+
+fn sum_rect(ii: &[u32], iw: usize, x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
+    let w = (iw - 1) as i32;
+    let h = (ii.len() / iw) as i32 - 1;
+    let x0 = x0.clamp(0, w);
+    let y0 = y0.clamp(0, h);
+    let x1 = x1.clamp(0, w);
+    let y1 = y1.clamp(0, h);
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+    let a = ii[y0 as usize * iw + x0 as usize];
+    let b = ii[y0 as usize * iw + x1 as usize];
+    let c = ii[y1 as usize * iw + x0 as usize];
+    let d = ii[y1 as usize * iw + x1 as usize];
+    d + a - b - c
+}
+
+fn decode_segments(on: &[bool; 7]) -> char {
+    let table: [(&str, char); 10] = [
+        ("ABCDEF", '0'),
+        ("BC", '1'),
+        ("ABDEG", '2'),
+        ("ABCDG", '3'),
+        ("BCFG", '4'),
+        ("ACDFG", '5'),
+        ("ACDEFG", '6'),
+        ("ABC", '7'),
+        ("ABCDEFG", '8'),
+        ("ABCDFG", '9'),
+    ];
+    let mut present: Vec<char> = (0..7).filter(|i| on[*i]).map(|i| b"ABCDEFG"[i] as char).collect();
+    present.sort_unstable();
+    for (pat, digit) in table {
+        let mut p: Vec<char> = pat.chars().collect();
+        p.sort_unstable();
+        if p == present {
+            return digit;
+        }
+    }
+    // Allow one misread segment.
+    let mut best = '?';
+    let mut best_d = 99;
+    for (pat, digit) in table {
+        let p: HashSet<char> = pat.chars().collect();
+        let q: HashSet<char> = present.iter().copied().collect();
+        let d = p.symmetric_difference(&q).count();
+        if d < best_d {
+            best_d = d;
+            best = digit;
+        }
+    }
+    if best_d <= 1 { best } else { '?' }
+}
+
+fn decode_group(dark: &[i16], gw: usize, gh: usize, group: &[SegBox]) -> Option<String> {
+    // Segment regions as fractions of the digit bounding box (x0, y0, x1, y1).
+    const SEGS: [(char, f32, f32, f32, f32); 7] = [
+        ('A', 0.24, 0.06, 0.76, 0.20),
+        ('B', 0.70, 0.16, 0.92, 0.42),
+        ('C', 0.70, 0.58, 0.92, 0.84),
+        ('D', 0.24, 0.80, 0.76, 0.94),
+        ('E', 0.08, 0.58, 0.30, 0.84),
+        ('F', 0.08, 0.16, 0.30, 0.42),
+        ('G', 0.24, 0.43, 0.76, 0.57),
+    ];
+    let mut out = String::new();
+    for b in group {
+        let mut scores = [0.0f64; 7];
+        for (i, (_, fx0, fy0, fx1, fy1)) in SEGS.iter().enumerate() {
+            let sx0 = (b.x as f32 + fx0 * b.w as f32).round() as i32;
+            let sx1 = ((b.x as f32 + fx1 * b.w as f32).round() as i32).max(sx0 + 1);
+            let sy0 = (b.y as f32 + fy0 * b.h as f32).round() as i32;
+            let sy1 = ((b.y as f32 + fy1 * b.h as f32).round() as i32).max(sy0 + 1);
+            let mut sum = 0.0f64;
+            let mut n = 0u32;
+            for y in sy0.max(0)..sy1.min(gh as i32) {
+                for x in sx0.max(0)..sx1.min(gw as i32) {
+                    sum += dark[y as usize * gw + x as usize] as f64;
+                    n += 1;
+                }
+            }
+            scores[i] = if n > 0 { sum / n as f64 } else { 0.0 };
+        }
+        let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mn = scores.iter().cloned().fold(f64::INFINITY, f64::min);
+        let thr = if mx - mn > 4.0 { (mx + mn) / 2.0 } else { mx * 0.5 };
+        let mut on = [false; 7];
+        for i in 0..7 {
+            on[i] = scores[i] > thr.max(4.0);
+        }
+        let d = decode_segments(&on);
+        out.push(d);
+    }
+    if out.len() >= 5 && out.len() <= 6 && !out.contains('?') {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Read seven-segment LCD digits. Runs a small ensemble of adaptive-threshold and dilation settings
+/// and votes on 5/6-digit strings. Works well on clear LCD displays; returns nothing otherwise.
+fn seven_segment_candidates(gray: &GrayImage) -> Vec<OcrCandidate> {
+    let (w, h) = gray.dimensions();
+    if w < 200 || h < 200 {
+        return Vec::new();
+    }
+    // Work at phone-preview resolution; parameters below are tuned for a ~900 px wide image.
+    let gw = 900u32;
+    let gh = (h as f32 * gw as f32 / w as f32).round().max(1.0) as u32;
+    let small = resize(gray, gw, gh, FilterType::Triangle);
+    let (w, h) = small.dimensions();
+    let x0 = (w as f32 * 0.03) as u32;
+    let x1 = (w as f32 * 0.97) as u32;
+    let y0 = (h as f32 * 0.40) as u32;
+    let y1 = (h as f32 * 0.90) as u32;
+    let cw = (x1 - x0) as usize;
+    let ch = (y1 - y0) as usize;
+    if cw < 100 || ch < 80 {
+        return Vec::new();
+    }
+    let mut src: Vec<u32> = Vec::with_capacity(cw * ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            src.push(small.get_pixel(x0 + x as u32, y0 + y as u32).0[0] as u32);
+        }
+    }
+    let src_i = integral(&src, cw, ch);
+    let mut votes: HashMap<String, usize> = HashMap::new();
+
+    for radius in [10i32, 15, 20] {
+        // Local mean and dark = local_mean − gray.
+        let mut dark = vec![0i16; cw * ch];
+        for y in 0..ch {
+            for x in 0..cw {
+                let xi = x as i32;
+                let yi = y as i32;
+                let area = ((2 * radius + 1) * (2 * radius + 1)) as f64;
+                let mean = sum_rect(&src_i, cw + 1, xi - radius, yi - radius, xi + radius + 1, yi + radius + 1) as f64 / area;
+                dark[y * cw + x] = (mean - src[y * cw + x] as f64).round() as i16;
+            }
+        }
+        for c in [6i16, 10, 14] {
+            for (rx, ry) in [(2i32, 1i32), (3, 2), (4, 2), (4, 3)] {
+                // Mask of dark pixels.
+                let mask: Vec<u32> = dark.iter().map(|d| if *d > c { 1 } else { 0 }).collect();
+                let mask_i = integral(&mask, cw, ch);
+                // Dilated mask: any set pixel within a (2rx+1)×(2ry+1) window.
+                let mut dmask = vec![0u8; cw * ch];
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let xi = x as i32;
+                        let yi = y as i32;
+                        let cnt = sum_rect(&mask_i, cw + 1, xi - rx, yi - ry, xi + rx + 1, yi + ry + 1);
+                        if cnt > 0 {
+                            dmask[y * cw + x] = 1;
+                        }
+                    }
+                }
+                // Connected components (4-neighbour).
+                let mut labels = vec![0u32; cw * ch];
+                let mut next = 0u32;
+                let mut comps: Vec<SegBox> = Vec::new();
+                let min_h = (h as f32 * 0.032) as u32;
+                for sy in 0..ch {
+                    for sx in 0..cw {
+                        if dmask[sy * cw + sx] == 0 || labels[sy * cw + sx] != 0 {
+                            continue;
+                        }
+                        next += 1;
+                        let mut q = VecDeque::new();
+                        q.push_back((sx, sy));
+                        labels[sy * cw + sx] = next;
+                        let (mut minx, mut maxx, mut miny, mut maxy) = (sx, sx, sy, sy);
+                        while let Some((cx, cy)) = q.pop_front() {
+                            minx = minx.min(cx);
+                            maxx = maxx.max(cx);
+                            miny = miny.min(cy);
+                            maxy = maxy.max(cy);
+                            if cx + 1 < cw && dmask[cy * cw + cx + 1] != 0 && labels[cy * cw + cx + 1] == 0 {
+                                labels[cy * cw + cx + 1] = next;
+                                q.push_back((cx + 1, cy));
+                            }
+                            if cx > 0 && dmask[cy * cw + cx - 1] != 0 && labels[cy * cw + cx - 1] == 0 {
+                                labels[cy * cw + cx - 1] = next;
+                                q.push_back((cx - 1, cy));
+                            }
+                            if cy + 1 < ch && dmask[(cy + 1) * cw + cx] != 0 && labels[(cy + 1) * cw + cx] == 0 {
+                                labels[(cy + 1) * cw + cx] = next;
+                                q.push_back((cx, cy + 1));
+                            }
+                            if cy > 0 && dmask[(cy - 1) * cw + cx] != 0 && labels[(cy - 1) * cw + cx] == 0 {
+                                labels[(cy - 1) * cw + cx] = next;
+                                q.push_back((cx, cy - 1));
+                            }
+                        }
+                        let bw = (maxx - minx + 1) as u32;
+                        let bh = (maxy - miny + 1) as u32;
+                        if bh >= min_h && (0.12..1.3).contains(&(bw as f32 / bh as f32)) && bw < (w as f32 * 0.2) as u32 {
+                            comps.push(SegBox { x: (minx as u32) + x0, y: (miny as u32) + y0, w: bw, h: bh });
+                        }
+                    }
+                }
+                comps.sort_by_key(|b| b.x);
+                // Chain components into groups of similarly sized digits on the same row.
+                let mut groups: Vec<Vec<SegBox>> = Vec::new();
+                for b in comps {
+                    let mut placed = false;
+                    for g in groups.iter_mut() {
+                        let r = *g.last().unwrap();
+                        let rh = r.h.max(b.h) as f32;
+                        let rc = r.y as f32 + r.h as f32 / 2.0;
+                        let bc = b.y as f32 + b.h as f32 / 2.0;
+                        let gap = b.x as f32 - (r.x + r.w) as f32;
+                        if (r.h as f32 - b.h as f32).abs() < 0.3 * rh && (rc - bc).abs() < 0.6 * rh && gap > 0.0 && gap < 1.0 * r.h as f32 {
+                            g.push(b);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed {
+                        groups.push(vec![b]);
+                    }
+                }
+                for g in groups {
+                    if g.len() < 5 || g.len() > 6 {
+                        continue;
+                    }
+                    let cy = g.iter().map(|b| b.y as f32 + b.h as f32 / 2.0).sum::<f32>() / g.len() as f32 / h as f32;
+                    if !(0.45..0.93).contains(&cy) {
+                        continue;
+                    }
+                    let rel: Vec<SegBox> = g
+                        .iter()
+                        .map(|b| SegBox { x: b.x - x0, y: b.y - y0, w: b.w, h: b.h })
+                        .collect();
+                    if let Some(s) = decode_group(&dark, cw, ch, &rel) {
+                        *votes.entry(s).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<OcrCandidate> = votes
+        .into_iter()
+        .map(|(digits, n)| OcrCandidate {
+            value: digits.parse::<f64>().unwrap_or(f64::NAN),
+            digits,
+            score: 180.0 + n as f64 * 8.0,
+            confidence: 99.0,
+            variants: n,
+        })
+        .filter(|c| c.value.is_finite())
+        .collect();
+    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(6);
+    out
+}
+
+struct TsvWord {
+    text: String,
+    conf: f64,
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+fn run_tesseract(png: &Path, psm: u32) -> Result<Vec<TsvWord>> {
+    let out = Command::new("tesseract")
+        .arg(png)
+        .args(["stdout", "--psm", &psm.to_string(), "-l", "eng", "tsv"])
+        .env("OMP_THREAD_LIMIT", "1")
+        .output()
+        .context("se requiere tesseract (paquete tesseract y tesseract-data-eng)")?;
+    if !out.status.success() {
+        return Err(anyhow!("tesseract falló: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("")));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut words = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if i == 0 {
+            continue; // header
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 || cols[0] != "5" {
+            continue;
+        }
+        let conf: f64 = cols[10].parse().unwrap_or(-1.0);
+        let w = cols[11].trim();
+        if w.is_empty() || conf < 0.0 {
+            continue;
+        }
+        let left = cols[6].parse().unwrap_or(0);
+        let top = cols[7].parse().unwrap_or(0);
+        let width = cols[8].parse().unwrap_or(0);
+        let height = cols[9].parse().unwrap_or(0);
+        words.push(TsvWord {
+            text: w.to_string(),
+            conf,
+            left,
+            top,
+            width,
+            height,
+        });
+    }
+    Ok(words)
+}
+
+/// Convert a token like `O123A5`, `l2O`, `S60` into digits. Returns `None` when the token contains
+/// characters that cannot plausibly be a register digit.
+fn digits_from_token(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        let d = match ch {
+            '0'..='9' => ch,
+            'O' | 'o' | 'Q' | 'D' => '0',
+            'I' | 'l' | 'i' | '|' | '!' => '1',
+            'Z' | 'z' => '2',
+            'S' | 's' => '5',
+            'G' | 'b' => '6',
+            'T' | 't' | '?' => '7',
+            'B' => '8',
+            'g' | 'q' => '9',
+            _ => return None,
+        };
+        out.push(d);
+    }
+    Some(out)
+}
+
+fn score_word(
+    word: &TsvWord,
+    img_w: u32,
+    img_h: u32,
+    expected_digits: usize,
+    variant_weight: f64,
+) -> Option<(String, f64)> {
+    let digits = digits_from_token(&word.text)?;
+    let len = digits.len();
+    if len < 4 || len > 9 {
+        return None;
+    }
+    // Reject barcode/line noise such as "Illllll" or "lllll": real OCR digit tokens contain mostly
+    // actual digits. (A digit misread as O/I/S/B is still accepted.)
+    let actual_digits = word.text.chars().filter(|c| c.is_ascii_digit()).count();
+    if actual_digits < 3 || (actual_digits as f64 / len as f64) < 0.5 {
+        return None;
+    }
+    if actual_digits < len && word.text.chars().all(|c| c.eq_ignore_ascii_case(&word.text.chars().next().unwrap_or(' '))) {
+        return None;
+    }
+    let mut score = 20.0 + variant_weight * 10.0 + word.conf * 0.2;
+    if expected_digits > 0 {
+        if len == expected_digits {
+            score += 40.0;
+        } else {
+            score -= 7.0 * (len as f64 - expected_digits as f64).abs();
+        }
+    } else {
+        score += match len {
+            5..=7 => 14.0,
+            8 => 8.0,
+            4 => 2.0,
+            _ => -4.0,
+        };
+    }
+    let yc = (word.top as f64 + word.height as f64 / 2.0) / img_h.max(1) as f64;
+    let xc = (word.left as f64 + word.width as f64 / 2.0) / img_w.max(1) as f64;
+    if (0.32..=0.92).contains(&yc) {
+        score += 8.0;
+    } else if (0.15..=0.97).contains(&yc) {
+        score += 2.0;
+    } else {
+        score -= 4.0;
+    }
+    if (0.12..=0.88).contains(&xc) {
+        score += 2.0;
+    }
+    score += (word.height as f64 / 9.0).min(14.0);
+    let ambiguous = word
+        .text
+        .chars()
+        .filter(|c| !c.is_ascii_digit())
+        .count() as f64;
+    score -= ambiguous * 4.0;
+    Some((digits, score))
+}
+
+/// Run OCR over a photo and return ranked digit candidates.
+pub fn ocr_photo(path: &Path) -> Result<OcrResult> {
+    if !path.exists() {
+        return Err(anyhow!("la foto no existe: {}", path.display()));
+    }
+    let img = load_image(path)?;
+    let gray = fit_max_dim(&img.to_luma8(), 1600);
+    let (w, h) = gray.dimensions();
+
+    // Fast, specialized pass for seven-segment LCD meters.
+    let candidates = seven_segment_candidates(&gray);
+    let mut excerpts: Vec<String> = Vec::new();
+    if !candidates.is_empty() {
+        excerpts.push(format!("lector de 7 segmentos: {} candidato(s)", candidates.len()));
+        // Seven-segment candidates are far more reliable than general OCR on these displays.
+        // Add a short tesseract pass only when no seven-segment reading was found.
+        return Ok(OcrResult { candidates, excerpts });
+    }
+
+    let tmp = tempfile::tempdir().context("no se pudo crear un directorio temporal")?;
+
+    // Build variants: (name, image, psm, weight)
+    let mut variants: Vec<(String, GrayImage, u32, f64)> = Vec::new();
+    variants.push(("full-11".into(), gray.clone(), 11, 1.0));
+
+    // Region of the photo where LCD registers usually are (lower-middle band).
+    let bx = (w as f32 * 0.05) as u32;
+    let by = (h as f32 * 0.35) as u32;
+    let bw = ((w as f32 * 0.90) as u32).min(w.saturating_sub(bx)).max(1);
+    let bh = ((h as f32 * 0.57) as u32).min(h.saturating_sub(by)).max(1);
+    let band = crop_imm(&gray, bx, by, bw, bh).to_image();
+    let band = auto_level(&band);
+    let up = if band.width() < 1400 {
+        let s = 1400.0 / band.width() as f32;
+        resize(&band, (band.width() as f32 * s) as u32, (band.height() as f32 * s) as u32, FilterType::Lanczos3)
+    } else {
+        band.clone()
+    };
+    variants.push(("band-8".into(), up.clone(), 8, 1.1));
+    let band_bin = otsu(&up);
+    variants.push(("band-bin-8".into(), band_bin.clone(), 8, 1.0));
+
+    // Lower strip: if the band missed the display.
+    let ly = (h as f32 * 0.48) as u32;
+    let lower = crop_imm(&gray, 0, ly, w, h.saturating_sub(ly).max(1)).to_image();
+    variants.push(("lower-11".into(), auto_level(&lower), 11, 0.8));
+
+    let mut agg: HashMap<String, (f64, f64, HashSet<String>)> = HashMap::new();
+    for (idx, (name, vimg, psm, weight)) in variants.iter().enumerate() {
+        let png = save_png(vimg, tmp.path(), &format!("v{idx}"))?;
+        let words = match run_tesseract(&png, *psm) {
+            Ok(w) => w,
+            Err(e) => return Err(e),
+        };
+        let (vw, vh) = vimg.dimensions();
+        let mut line_words: Vec<String> = Vec::new();
+        for word in &words {
+            if let Some((digits, score)) = score_word(word, vw, vh, 0, *weight) {
+                let entry = agg.entry(digits).or_insert((0.0, 0.0, HashSet::new()));
+                entry.0 = entry.0.max(score);
+                entry.1 = entry.1.max(word.conf);
+                entry.2.insert(name.clone());
+                line_words.push(word.text.clone());
+            }
+        }
+        if !line_words.is_empty() && excerpts.len() < 6 {
+            excerpts.push(format!("{name} (psm {psm}): {}", line_words.join(" · ")));
+        }
+    }
+    let mut candidates: Vec<OcrCandidate> = agg
+        .into_iter()
+        .map(|(digits, (best, conf, vars))| OcrCandidate {
+            value: digits.parse::<f64>().unwrap_or(f64::NAN),
+            digits,
+            score: best + vars.len() as f64 * 3.0,
+            confidence: conf,
+            variants: vars.len(),
+        })
+        .filter(|c| c.value.is_finite())
+        .collect();
+    candidates.extend(seven_segment_candidates(&gray));
+    candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.truncate(12);
+    Ok(OcrResult { candidates, excerpts })
+}
+
+/// Pick the best candidate for a given expected digit count (0 = any) and an optional previous
+/// register value. Candidates lower than the previous reading or implausibly far above it are
+/// skipped, because meter registers only move forward.
+pub fn best_valid_candidate<'a>(
+    result: &'a OcrResult,
+    expected_digits: usize,
+    previous: Option<f64>,
+    days_since_previous: i64,
+) -> Option<&'a OcrCandidate> {
+    let mut ranked: Vec<&OcrCandidate> = result.candidates.iter().collect();
+    ranked.sort_by(|a, b| {
+        let sa = adjusted_score(a, expected_digits, previous, days_since_previous);
+        let sb = adjusted_score(b, expected_digits, previous, days_since_previous);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ranked.into_iter().next()
+}
+
+fn validity(c: &OcrCandidate, previous: Option<f64>, days: i64) -> (bool, f64) {
+    match previous {
+        None => (true, 0.0),
+        Some(prev) => {
+            let max_delta = 500.0 * days.max(1) as f64 + 100.0;
+            let delta = c.value - prev;
+            (delta >= 0.0 && delta <= max_delta, 0.0)
+        }
+    }
+}
+
+pub fn adjusted_score(c: &OcrCandidate, expected_digits: usize, previous: Option<f64>, days: i64) -> f64 {
+    let (ok, _) = validity(c, previous, days);
+    let mut s = c.score;
+    if !ok {
+        s -= 1000.0;
+    }
+    if expected_digits > 0 {
+        s -= 8.0 * (c.digits.len() as f64 - expected_digits as f64).abs();
+    }
+    s
+}
+
+pub fn candidate_is_valid(c: &OcrCandidate, previous: Option<f64>, days: i64) -> bool {
+    validity(c, previous, days).0
+}

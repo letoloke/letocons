@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Letocons" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/letocons_bg</item>
+        <item name="android:statusBarColor">@color/letocons_bg</item>
+        <item name="android:navigationBarColor">@color/letocons_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <color name="letocons_bg">#11111B</color>
+    <color name="letocons_accent">#FAB387</color>
+    <color name="letocons_fg">#CDD6F4</color>
+</resources>

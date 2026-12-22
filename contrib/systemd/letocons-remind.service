@@ -1,0 +1,9 @@
+[Unit]
+Description=letocons: recordatorio diario de lecturas faltantes
+Documentation=file://%h/Work/letocons/README.md
+
+[Service]
+Type=oneshot
+Environment=LETOCONS_CONFIG=%h/.config/letocons/config.toml
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
+ExecStart=%h/.local/bin/letocons remind
