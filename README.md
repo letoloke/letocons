@@ -153,16 +153,33 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.1.0-debug.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (debug-signed APK; Play Protect may ask to install anyway).
+**Easiest install:** download `letocons-android-0.1.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+
+**Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
 Build from source:
 
 ```bash
 cd android
-JAVA_HOME=/opt/android-studio/jbr ./gradlew :app:testDebugUnitTest :app:assembleDebug
-# APK: app/build/outputs/apk/debug/app-debug.apk
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+JAVA_HOME=/opt/android-studio/jbr ./gradlew :app:testDebugUnitTest :app:assembleRelease
+# Release APK: app/build/outputs/apk/release/app-release.apk (signed if android/keystore.properties exists)
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
+
+### Android signing, versions and Obtainium
+
+- Official APKs are signed with a dedicated RSA-4096 release key (certificate SHA-256 `3E:E3:8D:64:98:E3:06:EA:D2:1F:29:B4:DA:22:A0:65:F0:11:59:AD:2A:ED:46:FE:44:39:B1:E4:C0:F6:F2:99`) using APK Signature Scheme v2.
+- Every release bumps `versionCode` and `versionName` in `android/app/build.gradle.kts`; release assets are named `letocons-android-<versionName>.apk`.
+- The keystore and its passwords are **not in this repository**. A maintainer build needs an untracked `android/keystore.properties`:
+  ```properties
+  storeFile=/absolute/path/to/letocons-release.p12
+  storePassword=…
+  keyAlias=letocons
+  keyPassword=…
+  ```
+  Without that file, `assembleRelease` produces an unsigned APK; debug builds stay debug-signed and cannot update over a release install.
+- Obtainium tracks the repository URL above and installs newer releases over the existing app because the signing key and application id stay the same.
+- v0.1.0 was a debug-signed prototype release and has been replaced. If you installed it, export your data, uninstall it, then install v0.1.1 (Android rejects the signature change).
 
 - **Offline only**: `filesDir/letocons.json` + `filesDir/photos/`. No server, no account, no network permission requested.
 - **Demo seed**: on first launch the app imports the bundled `assets/seed.letocons.zip` (4 demo meters, 28 readings, no photos). Import a package from the desktop to replace/extend it with your own data.

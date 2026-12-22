@@ -1063,7 +1063,7 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             }
         }
         Panel("Acerca de") {
-            Mono("letocons 0.1.0 · Android offline · Kotlin + Compose + ML Kit · base de datos local y paquetes compatibles con la TUI de escritorio en Rust.", color = Muted, size = 11)
+            Mono("letocons ${BuildConfig.VERSION_NAME} · Android offline · Kotlin + Compose + ML Kit · base de datos local y paquetes compatibles con la TUI de escritorio en Rust.", color = Muted, size = 11)
             Mono("El widget de inicio registra una lectura en un toque. Añádelo desde la pantalla de inicio → Widgets → letocons.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
         }
     }

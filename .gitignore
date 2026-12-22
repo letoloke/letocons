@@ -7,3 +7,4 @@
 *.iml
 .DS_Store
 /dist/
+/android/keystore.properties
