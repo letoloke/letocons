@@ -361,7 +361,7 @@ impl App {
         let t = self.theme();
         let _ = t;
         match self.screen {
-            Screen::Dashboard => " ↑↓/[ ] medidor · G grupo · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · ? ayuda · q salir".into(),
+            Screen::Dashboard => " ↑↓/[ ] medidor · G grupo · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · Esc Resumen · ? ayuda · q salir".into(),
             Screen::Charts => " g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · [ ] medidor · a lectura · ? ayuda".into(),
             Screen::History => {
                 if self.history_sheet {
@@ -1902,7 +1902,7 @@ impl App {
                 "1-9 / Tab / Shift+Tab   cambiar de sección",
                 "[ ]                     medidor anterior / siguiente",
                 "r                       siguiente registro del medidor",
-                "? / F1                  esta ayuda      ·      q / Ctrl+C salir",
+                "Esc                     volver a Resumen (no cierra la app)      ·      q / Ctrl+C salir",
                 "Ratón: clic en pestañas y medidores; rueda para mover selección o ventana",
             ]),
             ("Resumen", &[

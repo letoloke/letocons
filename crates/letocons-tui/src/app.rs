@@ -927,12 +927,10 @@ impl App {
                 if self.screen == Screen::History && self.history_sheet {
                     self.history_sheet = false;
                     self.reset_sheet_state();
-                } else if self.screen == Screen::Dashboard {
-                    self.should_quit = true;
-                } else {
-                    self.screen = Screen::Dashboard;
-                    self.history_sel = 0;
                 }
+                // Esc always returns to Resumen; it never closes the app (use q / Ctrl+C to quit).
+                self.screen = Screen::Dashboard;
+                self.history_sel = 0;
                 return;
             }
             KeyCode::Tab => {
