@@ -93,6 +93,7 @@ Keys (also in `?` inside the app):
 Matching details (`crates/letocons-core/src/serial.rs`):
 
 - Serials are normalized to uppercase alphanumerics and matched against OCR tokens, concatenations of 2–4 adjacent tokens, and flattened text for serials of 6+ characters.
+- **Optional `CFE` prefix:** CFE nameplates print the serial as `CFE <core>` (for example `CFE ABC123`), surrounded by model/barcode text. The matcher strips a leading `CFE` (with or without separators/spaces, or concatenated as `CFEABC123`) from both stored serials and OCR tokens, so `CFE ABC123`, `CFE-ABC123`, `CFEABC123` and a stored core `ABC123` all match the same meter. The prefix is ignored for fuzzy comparison too, so near serials remain distinct. You can store a meter serial with or without `CFE`; existing `ABC123` entries keep working unchanged.
 - OCR confusions are canonicalized (`0/O/Q/D`, `1/I/L`, `2/Z`, `5/S`, `6/G`, `7/T`, `8/B`) so e.g. `DEMOB53` matches `DEMO853`.
 - Short edit distances are accepted only when close in length; a tie between multiple meters is marked **ambiguous** and never preselected.
 - Water meters whose serials are embossed/tilted may not be read; the human then selects the meter from the photo. Android uses ML Kit text recognition + the same matcher; the desktop uses Tesseract label OCR.
@@ -162,7 +163,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.2.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.2.2.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 

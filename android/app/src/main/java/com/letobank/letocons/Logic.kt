@@ -526,6 +526,13 @@ data class SerialMatchResult(
 fun normalizeSerial(s: String): String =
     s.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
 
+/** Strip the optional leading utility prefix "CFE" from a normalized serial (CFE DEMO852 → DEMO852). */
+fun stripCfePrefix(normalized: String): String =
+    if (normalized.length >= 7 && normalized.startsWith("CFE")) normalized.substring(3) else normalized
+
+/** Significant serial part used for matching: uppercase alphanumerics without an optional CFE prefix. */
+fun serialCore(raw: String): String = stripCfePrefix(normalizeSerial(raw))
+
 fun canonicalSerial(s: String): String = buildString {
     for (c in normalizeSerial(s)) {
         append(
@@ -582,7 +589,7 @@ fun matchSerialText(text: String, meters: List<Meter>): SerialMatchResult {
     val guesses = ArrayList<SerialGuess>()
     for (m in meters) {
         val rawSerial = m.serial?.trim().orEmpty()
-        val serial = normalizeSerial(rawSerial)
+        val serial = serialCore(rawSerial)
         if (serial.length < 4) continue
         val canon = canonicalSerial(serial)
         var best: Triple<Int, SerialMatchKind, String>? = null
@@ -590,16 +597,18 @@ fun matchSerialText(text: String, meters: List<Meter>): SerialMatchResult {
             if (best == null || score > best!!.first) best = Triple(score, kind, matched)
         }
         for (t in tokens + windows) {
-            if (t == serial) consider(100, SerialMatchKind.EXACT, t)
-            else if (canonicalSerial(t) == canon) consider(96, SerialMatchKind.CONFUSABLE, t)
+            val key = stripCfePrefix(t)
+            if (key == serial) consider(100, SerialMatchKind.EXACT, t)
+            else if (canonicalSerial(key) == canon) consider(96, SerialMatchKind.CONFUSABLE, t)
         }
         if (serial.length >= 6 && flat.contains(serial)) consider(100, SerialMatchKind.EXACT, serial)
         else if (canon.length >= 6 && canonFlat.contains(canon)) consider(96, SerialMatchKind.CONFUSABLE, canon)
         for (t in tokens + windows) {
-            if (t.length < 4) continue
-            val lenDiff = abs(t.length - serial.length)
+            val key = stripCfePrefix(t)
+            if (key.length < 4) continue
+            val lenDiff = abs(key.length - serial.length)
             if (lenDiff > 1) continue
-            val dist = minOf(levenshtein(t, serial), levenshtein(canonicalSerial(t), canon))
+            val dist = minOf(levenshtein(key, serial), levenshtein(canonicalSerial(key), canon))
             val maxDist = if (serial.length >= 8) 2 else 1
             if (dist in 1..maxDist) {
                 consider(if (dist == 1) 75 else 70, SerialMatchKind.APPROXIMATE, t)

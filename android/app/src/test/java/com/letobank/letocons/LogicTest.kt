@@ -107,4 +107,18 @@ class LogicTest {
         assertEquals(6L, matchSerialText("Medidor 25-98765432 m3", meters).confidentMeterId)
         assertEquals(5L, matchSerialText("12345678", meters).confidentMeterId)
     }
+
+    @Test fun serialMatchingIgnoresOptionalCfePrefix() {
+        val storedCore = listOf(m(1, "Casa A", "DEMO852"))
+        assertEquals(1L, matchSerialText("CM F623 CFE DEMO852 CL 22NU", storedCore).confidentMeterId)
+        assertEquals(1L, matchSerialText("CFEDEMO852 F623", storedCore).confidentMeterId)
+        assertEquals(1L, matchSerialText("CFE-DEMO852", storedCore).confidentMeterId)
+        val storedFull = listOf(m(1, "Casa A", "CFE DEMO852"))
+        for (text in listOf("CM F623 CFE DEMO852 CL 22NU", "CFEDEMO852 F623", "CFE-DEMO852", "DEMO852")) {
+            assertEquals(1L, matchSerialText(text, storedFull).confidentMeterId)
+        }
+        val near = matchSerialText("CFE DEMO853", storedCore)
+        assertEquals(null, near.confidentMeterId)
+        assertTrue(near.guesses.all { it.meterId != 1L || it.score < 96 })
+    }
 }

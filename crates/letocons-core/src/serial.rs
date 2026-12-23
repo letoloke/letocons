@@ -82,6 +82,23 @@ pub fn normalize_serial(s: &str) -> String {
         .collect()
 }
 
+/// Strip the optional `CFE` utility prefix that printed CFE meter serials carry
+/// ("CFE ABC123" → "ABC123"). Only stripped when the remaining core has at least 4 chars.
+pub fn strip_cfe_prefix(normalized: &str) -> &str {
+    if normalized.len() >= 7 && normalized.starts_with("CFE") {
+        &normalized[3..]
+    } else {
+        normalized
+    }
+}
+
+/// The significant part of a serial used for matching: uppercase alphanumerics with an
+/// optional leading `CFE` removed. Both stored serials and OCR tokens go through this.
+pub fn serial_core(raw: &str) -> String {
+    let norm = normalize_serial(raw);
+    strip_cfe_prefix(&norm).to_string()
+}
+
 /// Canonicalize characters commonly confused by OCR so that e.g. `DEMOB53` and `DEMO853` match.
 pub fn canonical_serial(s: &str) -> String {
     normalize_serial(s)
@@ -156,7 +173,7 @@ pub fn match_serial_text(text: &str, meters: &[Meter]) -> SerialMatchResult {
     let mut guesses: Vec<SerialGuess> = Vec::new();
     for m in meters {
         let Some(raw_serial) = m.serial.as_deref() else { continue };
-        let serial = normalize_serial(raw_serial);
+        let serial = serial_core(raw_serial);
         if serial.len() < 4 {
             continue;
         }
@@ -168,11 +185,13 @@ pub fn match_serial_text(text: &str, meters: &[Meter]) -> SerialMatchResult {
             }
         };
 
-        // 1) Exact normalized tokens / adjacent-token windows.
+        // 1) Exact normalized tokens / adjacent-token windows after dropping any CFE prefix
+        //    (so OCR "CFE ABC123", "CFE-ABC123" and "CFEABC123" all compare as ABC123).
         for t in tokens.iter().chain(windows.iter()) {
-            if *t == serial {
+            let key = strip_cfe_prefix(t);
+            if key == serial {
                 consider(100, SerialMatchKind::Exact, t);
-            } else if canonical_serial(t) == canon {
+            } else if canonical_serial(key) == canon {
                 consider(96, SerialMatchKind::Confusable, t);
             }
         }
@@ -185,15 +204,16 @@ pub fn match_serial_text(text: &str, meters: &[Meter]) -> SerialMatchResult {
         // 3) Approximate token matches. Short serials only accept a single edit; longer
         //    serials tolerate two edits when the lengths are close.
         for t in tokens.iter().chain(windows.iter()) {
-            if t.len() < 4 {
+            let key = strip_cfe_prefix(t);
+            if key.len() < 4 {
                 continue;
             }
-            let len_diff = (t.len() as isize - serial.len() as isize).abs();
+            let len_diff = (key.len() as isize - serial.len() as isize).abs();
             if len_diff > 1 {
                 continue;
             }
-            let d = levenshtein(t, &serial);
-            let dc = levenshtein(&canonical_serial(t), &canon);
+            let d = levenshtein(key, &serial);
+            let dc = levenshtein(&canonical_serial(key), &canon);
             let dist = d.min(dc);
             let max_dist = if serial.len() >= 8 { 2 } else { 1 };
             if dist >= 1 && dist <= max_dist {
@@ -235,8 +255,8 @@ mod tests {
     use super::*;
     use crate::model::MeterKind;
 
-    fn meters() -> Vec<Meter> {
-        let mk = |id, name: &str, serial: &str| Meter {
+    fn mk(id: i64, name: &str, serial: &str) -> Meter {
+        Meter {
             id,
             name: name.into(),
             kind: MeterKind::Electricity,
@@ -250,7 +270,10 @@ mod tests {
             archived: false,
             created_at: String::new(),
             updated_at: String::new(),
-        };
+        }
+    }
+
+    fn meters() -> Vec<Meter> {
         vec![
             mk(1, "Casa A", "DEMO852"),
             mk(2, "Casa B", "DEMO853"),
@@ -304,6 +327,30 @@ mod tests {
         assert_eq!(r.confident_meter_id, None);
         assert!(r.ambiguous);
         assert_eq!(r.guesses.iter().filter(|g| g.score == 100).count(), 2);
+    }
+
+    #[test]
+    fn cfe_prefix_is_optional_on_both_sides() {
+        let stored_core = vec![mk(1, "Casa A", "DEMO852")];
+        // OCR reads the full printed serial "CFE DEMO852"; stored serial omits the prefix.
+        let r = match_serial_text("CM F623 CFE DEMO852 CL 22NU", &stored_core);
+        assert_eq!(r.confident_meter_id, Some(1));
+        let r2 = match_serial_text("CFEDEMO852 F623", &stored_core);
+        assert_eq!(r2.confident_meter_id, Some(1));
+        let r3 = match_serial_text("CFE-DEMO852", &stored_core);
+        assert_eq!(r3.confident_meter_id, Some(1));
+
+        // Stored serial includes CFE; OCR may read either the full or the core part.
+        let stored_full = vec![mk(1, "Casa A", "CFE DEMO852")];
+        for text in ["CM F623 CFE DEMO852 CL 22NU", "CFEDEMO852 F623", "CFE-DEMO852", "DEMO852"] {
+            let r = match_serial_text(text, &stored_full);
+            assert_eq!(r.confident_meter_id, Some(1), "text: {text}");
+        }
+
+        // The prefix is ignored, but near serials must still not match exactly.
+        let near = match_serial_text("CFE DEMO853", &stored_core);
+        assert_eq!(near.confident_meter_id, None);
+        assert!(near.guesses.iter().all(|g| g.meter_id != 1 || g.score < 96));
     }
 
     #[test]
