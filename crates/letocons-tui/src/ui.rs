@@ -367,7 +367,7 @@ impl App {
             Screen::Meters => " ←→ panel · ↑↓ elegir · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
             Screen::Costs => " ↑↓/[ ] medidor · t editar tarifa · p periodo facturado · 6 metas · ? ayuda".into(),
             Screen::Targets => " ↑↓ elegir · a nueva meta · e editar · d borrar · ? ayuda".into(),
-            Screen::Photos => " Pega/arrastra la foto y Enter para OCR · Esc volver · Ctrl+U limpiar ruta".into(),
+            Screen::Photos => " Arrastra varias fotos o una carpeta · Alt+Enter otra línea · Enter analizar lote · Esc volver · Ctrl+U limpiar".into(),
             Screen::Import => " Pega/arrastra CSV/Excel y Enter para previsualizar · Esc volver · Ctrl+U limpiar".into(),
             Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
         }
@@ -1340,44 +1340,59 @@ impl App {
 
     fn draw_photos(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
-        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(8), Constraint::Length(3), Constraint::Min(5)]).split(area);
-        frame.render_widget(panel("Fotos · OCR con confirmación obligatoria", &t, true), rows[0]);
+        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(8), Constraint::Length(6), Constraint::Min(4)]).split(area);
+        frame.render_widget(panel("Fotos · lote con serie + lectura verificadas", &t, true), rows[0]);
         let hi = inner(rows[0]);
         let help = vec![
             Line::from(vec![
-                Span::styled("Arrastra una foto al terminal o pega su ruta y pulsa ", fg(&t, t.fg)),
+                Span::styled("Arrastra una o varias fotos (o una carpeta) al terminal, o pega sus rutas, y pulsa ", fg(&t, t.fg)),
                 Span::styled("Enter", bold(&t, t.highlight)),
-                Span::styled(". La app propone una lectura OCR y tú la confirmas o corriges.", fg(&t, t.fg)),
+                Span::styled(".", fg(&t, t.fg)),
             ]),
-            Line::from(Span::styled("La fecha se toma del nombre (AAAAMMDD_hora) o se puede editar. El valor propuesto nunca se guarda sin tu confirmación.", fg(&t, t.muted))),
-            Line::from(Span::styled("Medidores analógicos: el valor se captura manualmente. Fotos HEIC/HEIF requieren ImageMagick; OCR requiere tesseract.", fg(&t, t.muted))),
-            Line::from(Span::styled("Las fotos originales se guardan como auditoría en data/photos y en el respaldo, y se eliminan a los 90 días.", fg(&t, t.muted))),
-            Line::from(Span::styled("Consejo: foto derecha, sin reflejos y con los dígitos completos visibles mejora la propuesta OCR.", fg(&t, t.muted))),
+            Line::from(Span::styled("1) La app lee la serie de cada foto y propone el medidor; tú confirmas o corriges la asignación. 2) Después verificas cada lectura como siempre.", fg(&t, t.fg))),
+            Line::from(Span::styled("Alt+Enter añade otra línea de ruta · Ctrl+U limpia · Ctrl+O abre la foto en el visor. La fecha sale del nombre (AAAAMMDD_hora) o se edita.", fg(&t, t.muted))),
+            Line::from(Span::styled("Medidores analógicos y series no reconocidas: eliges el medidor y capturas el valor manualmente. Nada se guarda sin tu confirmación.", fg(&t, t.muted))),
+            Line::from(Span::styled("Las fotos originales se guardan como auditoría 90 días en data/photos y en el respaldo. HEIC/HEIF requiere ImageMagick; OCR requiere tesseract.", fg(&t, t.muted))),
         ];
         frame.render_widget(Paragraph::new(Text::from(help)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), hi);
 
-        frame.render_widget(panel("Ruta de la foto", &t, true), rows[1]);
+        let paths_count = self.photo_input.lines().filter(|l| !l.trim().is_empty()).count();
+        let input_title = if paths_count > 0 { format!("Rutas del lote (archivos o carpeta) · {} línea(s)", paths_count) } else { "Rutas del lote (archivos o carpeta)".to_string() };
+        frame.render_widget(panel(input_title, &t, true), rows[1]);
         let ii = inner(rows[1]);
-        let shown = if self.photo_input.is_empty() {
-            Span::styled("(arrastra la foto aquí o escribe la ruta)", fg(&t, t.muted))
-        } else {
-            Span::styled(clip(&self.photo_input, ii.width as usize), Style::default().fg(t.sel_fg).bg(t.sel_bg).add_modifier(Modifier::BOLD))
-        };
-        let line = Line::from(vec![Span::styled("▸ ", bold(&t, t.accent)), shown]);
-        frame.render_widget(Paragraph::new(line).style(Style::default().bg(t.bg)), ii);
         if self.photo_input.is_empty() {
-            let x = ii.x + 2;
-            frame.set_cursor_position((x, ii.y));
+            put(frame.buffer_mut(), ii, ii.x, ii.y, "▸ (arrastra aquí una o varias fotos, o una carpeta)", fg(&t, t.muted));
+            frame.set_cursor_position((ii.x + 2, ii.y));
         } else {
-            let w = clip(&self.photo_input, ii.width as usize).width() as u16;
-            frame.set_cursor_position(((ii.x + 2 + w).min(ii.x + ii.width.saturating_sub(1)), ii.y));
+            let mut lines: Vec<&str> = self.photo_input.split('\n').collect();
+            if self.photo_input.ends_with('\n') {
+                lines.push("");
+            }
+            let h = ii.height as usize;
+            let start = lines.len().saturating_sub(h);
+            let shown = &lines[start..];
+            for (i, line) in shown.iter().enumerate() {
+                let y = ii.y + i as u16;
+                let is_last = start + i == lines.len() - 1;
+                let prefix = if is_last { "▸ " } else { "  " };
+                let body = clip(line, (ii.width as usize).saturating_sub(2));
+                let style = if is_last { Style::default().fg(t.sel_fg).bg(t.sel_bg).add_modifier(Modifier::BOLD) } else { fg(&t, t.fg) };
+                if is_last {
+                    frame.buffer_mut().set_string(ii.x, y, " ".repeat(ii.width as usize), Style::default().bg(t.sel_bg));
+                }
+                put(frame.buffer_mut(), ii, ii.x, y, &format!("{prefix}{body}"), style);
+                if is_last {
+                    let w = (2 + clip(line, (ii.width as usize).saturating_sub(2)).width()) as u16;
+                    frame.set_cursor_position(((ii.x + w).min(ii.x + ii.width.saturating_sub(1)), y));
+                }
+            }
         }
 
         let recent = self.db.list_photos().unwrap_or_default();
         frame.render_widget(panel(format!("Fotos recientes · {} en archivo", recent.len()), &t, false), rows[2]);
         let ri = inner(rows[2]);
         if recent.is_empty() {
-            frame.render_widget(Paragraph::new("Aún no hay fotos guardadas. Usa esta pantalla para añadir la primera.").style(fg(&t, t.muted)).wrap(Wrap { trim: true }), ri);
+            frame.render_widget(Paragraph::new("Aún no hay fotos guardadas. Las fotos confirmadas se guardan aquí como auditoría durante 90 días.").style(fg(&t, t.muted)).wrap(Wrap { trim: true }), ri);
         } else {
             let mut lines: Vec<Line> = Vec::new();
             for p in recent.iter().take(ri.height as usize) {
@@ -1521,7 +1536,104 @@ impl App {
                 frame.render_widget(Paragraph::new(body.clone()).style(fg(&t, t.fg)).wrap(Wrap { trim: true }), pi);
             }
             Overlay::Photo(pc) => self.draw_photo_confirm(frame, area, pc, &t),
+            Overlay::Assign(ac) => self.draw_assign_overlay(frame, area, ac, &t),
         }
+    }
+
+    fn draw_assign_overlay(&self, frame: &mut Frame, area: Rect, ac: &AssignConfirm, t: &Theme) {
+        let pop = centered(area, 86, 82, 68, 18);
+        frame.render_widget(Clear, pop);
+        frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
+        frame.render_widget(panel(format!("Asignar foto {}/{} · verifica la serie del medidor", ac.batch_index + 1, ac.total), t, true), pop);
+        let pi = inner(pop);
+        let meters = self.meters();
+        let meter_name = |id: i64| meters.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
+        let mut y = pi.y;
+        let w = pi.width as usize;
+        let fname = std::path::Path::new(&ac.path).file_name().and_then(|s| s.to_str()).unwrap_or(&ac.path);
+        put(frame.buffer_mut(), pi, pi.x, y, &format!("Foto: {}", clip(fname, w.saturating_sub(6))), bold(t, t.accent));
+        y += 1;
+
+        let top = ac.result.best();
+        if let Some(err) = &ac.serial_error {
+            put(frame.buffer_mut(), pi, pi.x, y, &clip(&format!("⚠ OCR de serie no disponible: {err}"), w), bold(t, t.warn));
+            y += 1;
+            put(frame.buffer_mut(), pi, pi.x, y, &clip("Elige el medidor manualmente comparando la foto (pulsa o para abrirla).", w), fg(t, t.muted));
+            y += 1;
+        } else if let Some(g) = top {
+            let (head, color) = if let Some(id) = ac.result.confident_meter_id {
+                (format!("✓ Serie detectada: {} → {} ({}).", g.matched_text, meter_name(id), g.kind.label_es()), t.ok)
+            } else if ac.result.ambiguous {
+                (format!("⚠ Serie detectada ambigua: {} coincide con varios medidores.", g.matched_text), t.warn)
+            } else {
+                (format!("⚠ Serie detectada sin coincidencia segura: {} ({}).", g.matched_text, g.kind.label_es()), t.warn)
+            };
+            put(frame.buffer_mut(), pi, pi.x, y, &clip(&head, w), bold(t, color));
+            y += 1;
+            let max_show = 4.min(ac.result.guesses.len());
+            for g in ac.result.guesses.iter().take(max_show) {
+                let tied = g.score == ac.result.guesses[0].score;
+                let color = if g.score >= 96 && tied && ac.result.ambiguous {
+                    t.warn
+                } else if g.score >= 96 {
+                    t.ok
+                } else {
+                    t.muted
+                };
+                let prefix = if tied && ac.result.ambiguous { "⚠" } else if g.score >= 96 { "✓" } else { "~" };
+                let line = format!("  {prefix} {} → {} · {} ({})", g.matched_text, meter_name(g.meter_id), g.kind.label_es(), g.score);
+                put(frame.buffer_mut(), pi, pi.x, y, &clip(&line, w), fg(t, color));
+                y += 1;
+            }
+            if y < pi.y + pi.height.saturating_sub(8) {
+                let toks: Vec<String> = ac.result.tokens.iter().take(8).cloned().collect();
+                if !toks.is_empty() {
+                    put(frame.buffer_mut(), pi, pi.x, y, &clip(&format!("Trozos OCR: {}", toks.join(" · ")), w), fg(t, t.muted));
+                    y += 1;
+                }
+            }
+        } else {
+            put(frame.buffer_mut(), pi, pi.x, y, &clip("⚠ OCR no encontró ninguna serie conocida en la foto.", w), bold(t, t.warn));
+            y += 1;
+            if !ac.result.tokens.is_empty() {
+                let toks: Vec<String> = ac.result.tokens.iter().take(8).cloned().collect();
+                put(frame.buffer_mut(), pi, pi.x, y, &clip(&format!("Trozos OCR: {}", toks.join(" · ")), w), fg(t, t.muted));
+                y += 1;
+            }
+            put(frame.buffer_mut(), pi, pi.x, y, &clip("Elige el medidor manualmente (pulsa o para abrir la foto).", w), fg(t, t.muted));
+            y += 1;
+        }
+
+        // Meter selector near the bottom so long candidate lists have room.
+        let select_y = (pi.y + pi.height.saturating_sub(5)).max(y + 1).min(pi.y + pi.height.saturating_sub(3));
+        let mut sy = select_y;
+        put(frame.buffer_mut(), pi, pi.x, sy, "Medidor asignado:", bold(t, t.accent));
+        sy += 1;
+        if let Some(m) = meters.get(ac.meter_idx) {
+            let text = format!("◀ {} ({}) ▶", m.name, m.serial.as_deref().unwrap_or("sin serie"));
+            frame.buffer_mut().set_string(pi.x, sy, " ".repeat(w), Style::default().bg(t.sel_bg));
+            put(frame.buffer_mut(), pi, pi.x, sy, &clip(&text, w), sel_style(t));
+        }
+        sy += 1;
+        let hint = if ac.auto_meter_id == meters.get(ac.meter_idx).map(|m| m.id) {
+            "✓ Coincidencia automática por serie. Enter la confirma; ←→ la corrige si hace falta."
+        } else if ac.auto_meter_id.is_some() {
+            "Elegido manualmente. La serie detectada apuntaba a otro medidor."
+        } else {
+            "⚠ Sin coincidencia segura: compara la foto y elige el medidor (o pulsa o para abrirla)."
+        };
+        if sy < pi.y + pi.height {
+            let color = if ac.auto_meter_id.is_some() && ac.auto_meter_id == meters.get(ac.meter_idx).map(|m| m.id) { t.ok } else { t.warn };
+            put(frame.buffer_mut(), pi, pi.x, sy, &clip(hint, w), fg(t, color));
+        }
+        put(
+            frame.buffer_mut(),
+            pi,
+            pi.x,
+            pi.y + pi.height.saturating_sub(1),
+            &clip("←→ medidor · Enter confirmar y siguiente · o abrir foto · Esc cancelar lote", w),
+            fg(t, t.muted),
+        );
     }
 
     fn draw_form_overlay(&self, frame: &mut Frame, area: Rect, form: &Form, t: &Theme) {
@@ -1684,8 +1796,11 @@ impl App {
                 "Costos: ↑↓ medidor · t editar tarifa (bloques, IVA, DAP, ancla, días) · p periodo facturado",
                 "Metas: ↑↓ elegir · a nueva · e editar · d borrar · avisos al 90% y 100%",
             ]),
-            ("Fotos e importación", &[
-                "Fotos: arrastra/pega ruta → Enter → OCR propone → revisa y confirma con Enter",
+            ("Fotos en lote e importación", &[
+                "Fotos: arrastra varias fotos o una carpeta, o pega rutas (una por línea) → Enter inicia el lote",
+                "  Paso 1: para cada foto la app lee la serie y propone el medidor → ←→ lo corriges · o abre la foto · Enter confirma y pasa a la siguiente",
+                "  Paso 2: con todos los medidores asignados verifica cada lectura como siempre (valor, registro, fecha) → Enter guarda y avanza",
+                "  Alt+Enter añade otra línea de ruta · Ctrl+U limpia · Esc cancela el lote (las lecturas ya guardadas se conservan)",
                 "Importar: ruta CSV/Excel → Enter → previsualiza → Enter/y aplica",
                 "Ajustes: b carpeta respaldo · k conservar · t notificaciones · c respaldar",
                 "         e exportar CSV · z exportar paquete Android · i importar paquete · p purgar fotos",
@@ -1712,7 +1827,11 @@ impl App {
         let pop = centered(area, 86, 86, 66, 17);
         frame.render_widget(Clear, pop);
         frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
-        frame.render_widget(panel("Confirmar foto · lectura OCR obligatoria de revisar", t, true), pop);
+        let title = match pc.batch_progress {
+            Some((i, n)) => format!("Lecturas del lote · foto {i}/{n} · confirma la lectura"),
+            None => "Confirmar foto · lectura OCR obligatoria de revisar".to_string(),
+        };
+        frame.render_widget(panel(title, t, true), pop);
         let pi = inner(pop);
         let meters = self.meters();
         let mut y = pi.y;
@@ -1812,7 +1931,7 @@ impl App {
                 pi,
                 pi.x,
                 pi.y + pi.height - 1,
-                &clip("Tab/↑↓ campo · ←→ cambiar selector · Ctrl+U borrar campo · Enter guardar lectura · Esc cancelar", pi.width as usize),
+                &clip("Tab/↑↓ campo · ←→ selector · Ctrl+U borrar campo · Ctrl+O abrir foto · Enter guardar · Esc cancelar", pi.width as usize),
                 fg(t, t.muted),
             );
         }

@@ -2,7 +2,7 @@
 
 **Meter consumption monitor with a btop-style TUI on Linux and an offline Android app.**
 
-letocons tracks electricity (kWh) and water (m³) meters from daily readings. It reads values from photos (OCR + mandatory confirmation) or manual entry, keeps an audit copy of each photo for 90 days, charts consumption with Unicode braille, prices usage with editable CFE-style block tariffs or flat water tariffs, warns about missing days / targets / anomalies, and exchanges data with Android through a single `.letocons.zip` file.
+letocons tracks electricity (kWh) and water (m³) meters from daily readings. It reads values from photos (batch labels/serials OCR that proposes the matching meter, then reading OCR, always with mandatory human confirmation) or manual entry, keeps an audit copy of each photo for 90 days, charts consumption with Unicode braille, prices usage with editable CFE-style block tariffs or flat water tariffs, warns about missing days / targets / anomalies, and exchanges data with Android through a single `.letocons.zip` file.
 
 The repository ships with **neutral demonstration data** only: four made-up meters, 28 readings, no photos and no personal information.
 
@@ -21,8 +21,8 @@ The repository ships with **neutral demonstration data** only: four made-up mete
 
 | Piece | Status |
 |---|---|
-| Linux TUI (Arch / Omarchy / Hyprland) | Built and exercised: dashboard, braille charts, calendar heatmap, history, meters/registers, costs, targets, photo OCR confirmation, CSV/Excel import, backups, settings, help |
-| Rust core (`letocons-core`) | Schema, interpolation, aggregation, tariffs, forecasts, anomalies, targets, braille charts, CSV/TSV/XLSX/ODS import, CSV export, `.letocons.zip` bundle, tests |
+| Linux TUI (Arch / Omarchy / Hyprland) | Built and exercised: dashboard, braille charts, calendar heatmap, history, meters/registers, costs, targets, batch photo serial/reading OCR confirmation, CSV/Excel import, backups, settings, help |
+| Rust core (`letocons-core`) | Schema, interpolation, aggregation, tariffs, forecasts, anomalies, targets, braille charts, serial-number matching (OCR-confusable/fuzzy with ambiguity detection), CSV/TSV/XLSX/ODS import, CSV export, `.letocons.zip` bundle, tests |
 | Android app (offline) | Kotlin + Jetpack Compose + bundled ML Kit OCR; release APK attached to GitHub Releases; seeded, navigation, quick-reading intent and bundle round-trip smoke-tested on an emulator |
 | Daily reminder | `letocons remind` + `systemd --user` timer (`contrib/systemd/`) |
 | Hyprland | Live Omarchy theme following, `notify-send` alerts, floating/blur/opacity window rule and `SUPER + ALT + L` binding (`contrib/hypr/`) |
@@ -77,23 +77,30 @@ Keys (also in `?` inside the app):
 | 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `a` new meter · `n` new register · `e` edit · `d` delete |
 | 5 Costos | `↑`/`↓` meter · `t` edit tariff (blocks, IVA, fixed charge, flat price, export credit, cycle anchor/days) · `p` add/update a billed period |
 | 6 Metas | `↑`/`↓` choose · `a` new target, `e` edit, `d` delete · alerts at 90% and 100% |
-| 7 Fotos | drag a photo into the terminal or paste its path → `Enter` → OCR proposes → review/correct → `Enter` saves |
+| 7 Fotos | drag one or more photos/folder into the terminal or paste paths → `Enter` starts the batch · per photo: verify serial/meter (`←`/`→`, `Enter`) · then verify each reading as usual · `Alt+Enter` new input line · `o`/`Ctrl+O` opens the photo |
 | 8 Importar | drag/paste a CSV/TSV/XLSX/XLS/ODS path → `Enter` previews → `Enter`/`y` applies |
 | 9 Ajustes | `b` backup folder · `k` snapshots kept · `t` notifications · `c` backup now · `p` purge old photos · `e` export CSV · `z` export bundle · `i` import bundle |
 
-### Photos and OCR
+### Batch photos, serial identification and reading confirmation
 
-1. Open **7 Fotos**, drag the photo into the terminal (the terminal pastes its path) or type the path, press `Enter`.
-2. The app proposes OCR candidates. **Nothing is saved without confirmation.** The modal shows the meter, register, date (from a filename such as `20260315_101500.heic`, else today), value and note.
-3. For a meter that already has an earlier reading, only candidates that do not go backwards and are plausible for the elapsed days can be prefilled. On a first reading, or for analog meters, the value starts empty on purpose; candidates are shown for reference.
-4. Confirming copies the original into the audit store and links it to the reading. Photos are purged after 90 days in both the data folder and the backup mirror; readings remain.
+1. Open **7 Fotos**. Drag one or more photo files (or a whole folder) into the terminal, or paste paths one per line, then press `Enter` (`Alt+Enter` inserts another input line; `Ctrl+U` clears). Folders are scanned recursively for image files; up to 300 photos per batch.
+2. **Step 1 — assign each photo to a meter, one by one.** For every photo the app OCRs the printed meter label and ranks the configured serials (exact match, OCR-confusable spelling, or a small edit distance). The assignment modal shows the detected serial/tokens and proposed meter. A unique exact/confusable match is preselected; an ambiguous or missing match warns and requires you to choose. Confirm with `Enter` or correct with `←`/`→`; `o` opens the photo in the system viewer to compare the label.
+3. **Step 2 — verify the readings as usual.** Once every photo has a meter, the app opens the reading confirmation for each photo with that meter preselected: OCR candidates, date from the filename (`AAAAMMDD_hora`) or today, value and note. Candidates that go backwards or are implausible for the elapsed days are discarded as proposals; first readings and analog meters start empty on purpose. Confirm or correct, then `Enter` saves and advances to the next photo.
+4. **Nothing is saved without confirmation.** Confirming copies the original into the audit store and links it to the reading. Photos are purged after 90 days in both the data folder and the backup mirror; readings remain. `Esc` cancels the rest of the batch (readings already saved are kept) and reports how many were saved.
 
-OCR engine on the desktop:
+Matching details (`crates/letocons-core/src/serial.rs`):
 
-- **Seven-segment LCD reader** (Rust): adaptive local thresholding, dilation, connected components, digit grouping and segment decoding, with a small parameter ensemble and voting. It can read clear LCD displays and returns nothing when the display is too noisy/blurred.
-- **Tesseract fallback** (four preprocessing variants, numeric scoring, barcode/noise rejection): helps with clear printed/rolling digits when it can; often finds nothing on difficult LCD photos.
-- **Analog dial meters are manual** in v1.
-- Water rolling-digit photos are best-effort on desktop; the value is always confirmed or typed manually. Android uses on-device ML Kit text recognition with the same confirmation rule.
+- Serials are normalized to uppercase alphanumerics and matched against OCR tokens, concatenations of 2–4 adjacent tokens, and flattened text for serials of 6+ characters.
+- OCR confusions are canonicalized (`0/O/Q/D`, `1/I/L`, `2/Z`, `5/S`, `6/G`, `7/T`, `8/B`) so e.g. `DEMOB53` matches `DEMO853`.
+- Short edit distances are accepted only when close in length; a tie between multiple meters is marked **ambiguous** and never preselected.
+- Water meters whose serials are embossed/tilted may not be read; the human then selects the meter from the photo. Android uses ML Kit text recognition + the same matcher; the desktop uses Tesseract label OCR.
+
+Reading OCR on the desktop:
+
+- **Seven-segment LCD reader** (Rust): adaptive local thresholding, dilation, connected components, digit grouping and segment decoding, with a small parameter ensemble and voting. It can read clear LCD displays and returns nothing when noisy/blurred.
+- **Tesseract fallback** (four preprocessing variants, numeric scoring, barcode/noise rejection) for other printed/rolling digits.
+- **Analog dial meters are manual**; mechanical water readings are best-effort and always confirmed or typed manually.
+- OCR proposals are suggestions only. A wrong proposal is rejected by the human (or can be overwritten), and confirming against the photo is mandatory.
 
 No real meter photos are distributed in this repository; the demo seed contains no photos.
 
@@ -153,7 +160,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.1.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.2.0.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -179,7 +186,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
   ```
   Without that file, `assembleRelease` produces an unsigned APK; debug builds stay debug-signed and cannot update over a release install.
 - Obtainium tracks the repository URL above and installs newer releases over the existing app because the signing key and application id stay the same.
-- v0.1.0 was a debug-signed prototype release and has been replaced. If you installed it, export your data, uninstall it, then install v0.1.1 (Android rejects the signature change).
+- v0.1.0 was a debug-signed prototype release and has been replaced. If you installed it, export your data, uninstall it, then install the current release (Android rejects the signature change).
 
 - **Offline only**: `filesDir/letocons.json` + `filesDir/photos/`. No server, no account, no network permission requested.
 - **Demo seed**: on first launch the app imports the bundled `assets/seed.letocons.zip` (4 demo meters, 28 readings, no photos). Import a package from the desktop to replace/extend it with your own data.
@@ -187,7 +194,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
   - **Inicio**: meter/register chips, last reading/status, cards (last day, last 7 days, current month + forecast + cost, current cycle cost), 30-day braille line chart, alerts/targets. Buttons for manual reading and photo OCR.
   - **Gráficas**: day/week/month, line/bars braille chart, window paging, compare consumption registers of the same kind, stats, projection, anomalies and a month calendar heatmap.
   - **Historial**: readings for the selected register, usage per day, edit/delete, add manual reading.
-  - **Foto**: camera (`TakePicture`) or gallery (`PickVisualMedia`), on-device ML Kit OCR, preview + proposed candidates, mandatory confirmation, manual value/date/note/meter/register, audit copy with 90-day purge. First readings/analog have no prefilled value.
+  - **Foto (batches)**: camera (`TakePicture`) or multi-select gallery (`PickMultipleVisualMedia`, up to 50 per batch). On-device ML Kit OCR runs on the full image plus upscaled label crops (reused for both serial matching and reading candidates). **Step 1** assigns each photo to a meter one by one: it shows a preview, detected serial/matches with ambiguity warnings, and meter chips; confirm or correct. **Step 2** verifies each reading as usual with the assigned meter preselected, OCR candidates, date/value/note and mandatory confirmation. Confirm advances to the next photo; cancelling stops the rest while keeping saved readings. First readings/analog have no prefilled value. Audit copy with 90-day purge.
   - **Ajustes**: export/import `.letocons.zip`, export CSV, meters list, new meter, new target, active targets, about. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
 - **Widget**: "letocons · lectura rápida" (3×2): shows the latest reading for the first active meter with readings, and one tap opens the app with the **Nueva lectura** dialog already open (`ACTION_QUICK_READING`).
 - **No network permission** is declared. Camera photos are taken through the system camera via `FileProvider`; no CAMERA permission is required.
@@ -219,7 +226,7 @@ letocons [--data-dir DIR] [--config FILE] [COMMAND]
   seed                        Load the neutral demo meters/readings
   backup                      Snapshot the DB now into the configured backup folder
   purge-photos                Delete audit photos past 90 days
-  ocr PHOTO                   Print seven-segment/Tesseract OCR candidates for debugging
+  ocr PHOTO                   Print reading OCR candidates and serial OCR/matching for debugging
   doctor                      Paths, counts, cost check and available tools
 ```
 

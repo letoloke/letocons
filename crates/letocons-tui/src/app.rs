@@ -9,6 +9,7 @@ use letocons_core::db::Db;
 use letocons_core::exchange::*;
 use letocons_core::model::*;
 use letocons_core::seed;
+use letocons_core::serial::*;
 use letocons_core::tariff::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::path::{Path, PathBuf};
@@ -235,6 +236,7 @@ pub enum Overlay {
     Form(Form),
     Confirm { title: String, message: String, action: ConfirmAction },
     Photo(PhotoConfirm),
+    Assign(AssignConfirm),
     ImportConfirm { path: String, report: ImportReport },
     BundleConfirm { path: String, report: BundleImportReport },
     Help,
@@ -256,6 +258,39 @@ pub struct PhotoConfirm {
     pub value_touched: bool,
     pub top_candidates: Vec<(OcrCandidate, bool)>,
     pub error: Option<String>,
+    /// `Some((actual, total))` while verifying a photo batch.
+    pub batch_progress: Option<(usize, usize)>,
+}
+
+/// Human verification of the meter assigned to one photo in a batch.
+#[derive(Debug, Clone)]
+pub struct AssignConfirm {
+    pub batch_index: usize,
+    pub total: usize,
+    pub path: String,
+    /// Raw label text read by the serial OCR pass (also used for computer vision debugging).
+    pub serial_text: String,
+    pub serial_error: Option<String>,
+    pub result: SerialMatchResult,
+    /// Index into the active meters list.
+    pub meter_idx: usize,
+    /// Unique exact/confusable serial match (preselected); `None` means the human must choose.
+    pub auto_meter_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchStage {
+    Assign,
+    Verify,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchState {
+    pub paths: Vec<String>,
+    pub stage: BatchStage,
+    pub index: usize,
+    pub assigned_meter_ids: Vec<Option<i64>>,
+    pub saved: usize,
 }
 
 pub struct App {
@@ -279,6 +314,7 @@ pub struct App {
     pub target_sel: usize,
     pub period_sel: usize,
     pub photo_input: String,
+    pub batch: Option<BatchState>,
     pub import_input: String,
     pub toast: Option<Toast>,
     pub should_quit: bool,
@@ -311,6 +347,7 @@ impl App {
             target_sel: 0,
             period_sel: 0,
             photo_input: String::new(),
+            batch: None,
             import_input: String::new(),
             toast: None,
             should_quit: false,
@@ -674,7 +711,7 @@ impl App {
             },
             Some(_) => {}
             None => match self.screen {
-                Screen::Photos => self.photo_input.push_str(&normalize_pasted_path(text)),
+                Screen::Photos => append_batch_paste(&mut self.photo_input, text),
                 Screen::Import => self.import_input.push_str(&normalize_pasted_path(text)),
                 _ => {}
             },
@@ -936,7 +973,11 @@ impl App {
                 self.screen = Screen::Dashboard;
                 self.photo_input.clear();
             }
-            KeyCode::Enter => self.start_photo_ocr(),
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                // Alt+Enter adds another path line without starting the batch yet.
+                self.photo_input.push('\n');
+            }
+            KeyCode::Enter => self.start_photo_batch(),
             KeyCode::Backspace => {
                 self.photo_input.pop();
             }
@@ -978,50 +1019,196 @@ impl App {
         }
     }
 
-    fn start_photo_ocr(&mut self) {
-        let path = self.photo_input.trim().trim_matches('"').trim_matches('\'').to_string();
-        if path.is_empty() {
-            self.toast("Arrastra una foto al terminal o escribe su ruta y pulsa Enter", ToastKind::Warn);
+    /// Start a photo batch from the paths in `photo_input` (files, multiple lines, or folders).
+    fn start_photo_batch(&mut self) {
+        let input = self.photo_input.clone();
+        if input.trim().is_empty() {
+            self.toast("Arrastra una o varias fotos (o una carpeta) y pulsa Enter", ToastKind::Warn);
             return;
         }
-        let p = Path::new(&path);
-        if !p.exists() {
-            self.toast(format!("La foto no existe: {path}"), ToastKind::Err);
+        if self.meters().is_empty() {
+            self.toast("Primero crea un medidor", ToastKind::Warn);
             return;
         }
-        match ocr::ocr_photo(p) {
-            Ok(result) => self.open_photo_confirm(path, result),
-            Err(e) => {
-                // Even without OCR the photo can be saved with a manual value.
-                self.open_photo_confirm(path, OcrResult::default());
-                self.toast(format!("OCR no disponible ({e}); captura el valor manualmente"), ToastKind::Warn);
+        let (paths, warnings) = collect_batch_paths(&input);
+        if paths.is_empty() {
+            self.toast(
+                format!("No se encontraron fotos válidas en la entrada{}", warnings.first().map(|w| format!(" ({w})")).unwrap_or_default()),
+                ToastKind::Err,
+            );
+            return;
+        }
+        let n = paths.len();
+        self.batch = Some(BatchState {
+            paths,
+            stage: BatchStage::Assign,
+            index: 0,
+            assigned_meter_ids: vec![None; n],
+            saved: 0,
+        });
+        self.photo_input.clear();
+        self.begin_batch_assignment();
+    }
+
+    /// OCR the serial/label of the current batch photo and open the assignment step.
+    fn begin_batch_assignment(&mut self) {
+        let Some(batch) = self.batch.as_ref() else { return };
+        if batch.index >= batch.paths.len() {
+            self.begin_batch_verification();
+            return;
+        }
+        let index = batch.index;
+        let total = batch.paths.len();
+        let path = batch.paths[index].clone();
+        let meters = self.meters();
+        if meters.is_empty() {
+            self.batch = None;
+            self.toast("Primero crea un medidor", ToastKind::Warn);
+            return;
+        }
+        let (serial_text, serial_error) = match ocr::ocr_serial_text(Path::new(&path)) {
+            Ok(t) => (t, None),
+            Err(e) => (String::new(), Some(e.to_string())),
+        };
+        let result = match_serial_text(&serial_text, &meters);
+        let auto_meter_id = result.confident_meter_id;
+        let fallback_idx = self.selected_meter_index().min(meters.len() - 1);
+        let meter_idx = auto_meter_id
+            .and_then(|id| meters.iter().position(|m| m.id == id))
+            .unwrap_or(fallback_idx);
+        self.overlay = Some(Overlay::Assign(AssignConfirm {
+            batch_index: index,
+            total,
+            path,
+            serial_text,
+            serial_error,
+            result,
+            meter_idx,
+            auto_meter_id,
+        }));
+    }
+
+    fn handle_assign_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Assign(mut ac)) = self.overlay.take() else { return };
+        match key.code {
+            KeyCode::Esc => {
+                self.batch = None;
+                self.photo_input.clear();
+                self.toast("Lote cancelado; no se guardó ninguna foto", ToastKind::Info);
+                return;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                open_in_viewer(&ac.path);
+            }
+            KeyCode::Enter => {
+                let meters = self.meters();
+                let Some(m) = meters.get(ac.meter_idx) else {
+                    self.overlay = Some(Overlay::Assign(ac));
+                    return;
+                };
+                let meter_id = m.id;
+                let Some(mut batch) = self.batch.take() else { return };
+                if ac.batch_index < batch.assigned_meter_ids.len() {
+                    batch.assigned_meter_ids[ac.batch_index] = Some(meter_id);
+                }
+                batch.index = ac.batch_index + 1;
+                if batch.index < batch.paths.len() {
+                    batch.stage = BatchStage::Assign;
+                    self.batch = Some(batch);
+                    self.begin_batch_assignment();
+                } else {
+                    batch.stage = BatchStage::Verify;
+                    batch.index = 0;
+                    self.batch = Some(batch);
+                    self.begin_batch_verification();
+                }
+                return;
+            }
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('h') | KeyCode::Char('k') => {
+                let n = self.meters().len();
+                if n > 0 {
+                    ac.meter_idx = (ac.meter_idx + n - 1) % n;
+                }
+                self.overlay = Some(Overlay::Assign(ac));
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Char('l') | KeyCode::Char('j') => {
+                let n = self.meters().len();
+                if n > 0 {
+                    ac.meter_idx = (ac.meter_idx + 1) % n;
+                }
+                self.overlay = Some(Overlay::Assign(ac));
+            }
+            _ => {
+                self.overlay = Some(Overlay::Assign(ac));
             }
         }
     }
 
-    fn open_photo_confirm(&mut self, path: String, ocr: OcrResult) {
+    /// Build the reading confirmation for the current batch photo (assigned meter preselected).
+    fn begin_batch_verification(&mut self) {
+        let Some(batch) = self.batch.as_ref() else { return };
+        if batch.index >= batch.paths.len() {
+            self.batch = None;
+            return;
+        }
+        let index = batch.index;
+        let total = batch.paths.len();
+        let path = batch.paths[index].clone();
+        let assigned_id = batch.assigned_meter_ids.get(index).copied().flatten();
         let meters = self.meters();
         if meters.is_empty() {
-            self.toast("Primero crea un medidor", ToastKind::Warn);
+            self.batch = None;
+            self.toast("No hay medidores", ToastKind::Err);
             return;
         }
-        let meter_idx = self.selected_meter_index().min(meters.len() - 1);
-        let meter = &meters[meter_idx];
+        let meter_idx = assigned_id
+            .and_then(|id| meters.iter().position(|m| m.id == id))
+            .unwrap_or_else(|| self.selected_meter_index().min(meters.len() - 1));
+        let ocr = match ocr::ocr_photo(Path::new(&path)) {
+            Ok(r) => r,
+            Err(e) => {
+                self.toast(format!("OCR de lectura no disponible ({}); captura el valor manualmente", e), ToastKind::Warn);
+                OcrResult::default()
+            }
+        };
+        if let Some(pc) = self.make_photo_confirm(path, ocr, meter_idx, None, Some((index + 1, total))) {
+            self.overlay = Some(Overlay::Photo(pc));
+        } else {
+            self.batch = None;
+            self.toast("El medidor asignado no tiene registros", ToastKind::Err);
+        }
+    }
+
+    /// Construct the reading-confirmation modal for `path`. The meter is preselected (assigned
+    /// batch meter or the current meter) and the human can still change meter/register/date/value.
+    fn make_photo_confirm(
+        &self,
+        path: String,
+        ocr: OcrResult,
+        meter_idx: usize,
+        register_id: Option<i64>,
+        batch_progress: Option<(usize, usize)>,
+    ) -> Option<PhotoConfirm> {
+        let meters = self.meters();
+        let meter = meters.get(meter_idx)?;
         let registers = self.db.list_registers(meter.id).unwrap_or_default();
         if registers.is_empty() {
-            self.toast("El medidor no tiene registros", ToastKind::Warn);
-            return;
+            return None;
         }
-        let register_idx = registers
-            .iter()
-            .position(|r| r.enabled && r.role == RegisterRole::Consumption)
-            .unwrap_or(0);
+        let register_idx = register_id
+            .and_then(|id| registers.iter().position(|r| r.id == id))
+            .unwrap_or_else(|| {
+                registers
+                    .iter()
+                    .position(|r| r.enabled && r.role == RegisterRole::Consumption)
+                    .unwrap_or(0)
+            });
         let filename = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
         let date = date_from_filename(filename).unwrap_or(self.today);
         let mut pc = PhotoConfirm {
             path,
             ocr,
-            meter_idx,
+            meter_idx: meter_idx.min(meters.len().saturating_sub(1)),
             registers,
             register_idx,
             date: date.format("%Y-%m-%d").to_string(),
@@ -1031,9 +1218,10 @@ impl App {
             value_touched: false,
             top_candidates: Vec::new(),
             error: None,
+            batch_progress,
         };
         self.recompute_photo_candidates(&mut pc, true);
-        self.overlay = Some(Overlay::Photo(pc));
+        Some(pc)
     }
 
     /// Re-rank OCR candidates for the selected meter/register/date. When `auto_fill` is true and
@@ -1093,12 +1281,29 @@ impl App {
     fn handle_photo_key(&mut self, key: KeyEvent) {
         let Some(Overlay::Photo(mut pc)) = self.overlay.take() else { return };
         match key.code {
-            KeyCode::Esc => return,
+            KeyCode::Esc => {
+                if let Some(batch) = self.batch.take() {
+                    if batch.stage == BatchStage::Verify {
+                        self.toast(
+                            format!("Lote detenido: {} de {} lectura(s) guardadas; el resto se canceló", batch.saved, batch.paths.len()),
+                            ToastKind::Warn,
+                        );
+                    } else {
+                        self.toast("Lote cancelado; no se guardó ninguna foto", ToastKind::Info);
+                    }
+                    self.photo_input.clear();
+                }
+                return;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                open_in_viewer(&pc.path);
+                self.overlay = Some(Overlay::Photo(pc));
+                return;
+            }
             KeyCode::Enter => {
                 match self.confirm_photo(&pc) {
                     Ok(msg) => {
-                        self.toast(msg, ToastKind::Ok);
-                        self.photo_input.clear();
+                        self.after_photo_saved(msg);
                         return;
                     }
                     Err(e) => {
@@ -1209,6 +1414,29 @@ impl App {
                 pc.note.pop();
             }
             _ => {}
+        }
+    }
+
+    /// Called after a reading (single or batch) was saved. Advances the batch if one is active.
+    fn after_photo_saved(&mut self, msg: String) {
+        let Some(mut batch) = self.batch.take() else {
+            self.toast(msg, ToastKind::Ok);
+            return;
+        };
+        if batch.stage != BatchStage::Verify {
+            self.batch = Some(batch);
+            self.toast(msg, ToastKind::Ok);
+            return;
+        }
+        batch.saved += 1;
+        batch.index += 1;
+        if batch.index < batch.paths.len() {
+            self.batch = Some(batch);
+            self.begin_batch_verification();
+        } else {
+            let (saved, total) = (batch.saved, batch.paths.len());
+            self.photo_input.clear();
+            self.toast(format!("Lote completado: {saved}/{total} lectura(s) guardadas y verificadas"), ToastKind::Ok);
         }
     }
 
@@ -1337,6 +1565,10 @@ impl App {
             Overlay::Photo(pc) => {
                 self.overlay = Some(Overlay::Photo(pc));
                 self.handle_photo_key(key);
+            }
+            Overlay::Assign(ac) => {
+                self.overlay = Some(Overlay::Assign(ac));
+                self.handle_assign_key(key);
             }
             Overlay::Form(mut form) => match key.code {
                 KeyCode::Esc => {
@@ -2247,6 +2479,143 @@ pub fn date_from_filename(name: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(d[0..4].parse().ok()?, d[4..6].parse().ok()?, d[6..8].parse().ok()?)
 }
 
+fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "tif" | "tiff" | "bmp")
+    )
+}
+
+fn clean_dropped_token(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    if let Some(rest) = s.strip_prefix("file://") {
+        s = rest.to_string();
+    }
+    s.replace("\\ ", " ").trim_matches('"').trim_matches('\'').to_string()
+}
+
+/// Split one line of dropped paths into tokens, respecting single/double quotes and backslash escapes.
+fn split_path_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), ch) if ch == q => quote = None,
+            (Some(_), ch) => cur.push(ch),
+            (None, '\'') | (None, '"') => quote = Some(c),
+            (None, '\\') => {
+                if let Some(&next) = chars.peek() {
+                    if next == ' ' || next == '\\' || next == '\'' || next == '"' {
+                        cur.push(next);
+                        chars.next();
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            }
+            (None, ch) if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, ch) => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn collect_images_into(dir: &Path, depth: usize, out: &mut Vec<String>, warnings: &mut Vec<String>) {
+    if depth > 4 || out.len() >= 300 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        warnings.push(format!("No se pudo leer la carpeta {}", dir.display()));
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= 300 {
+            warnings.push("Se alcanzó el límite de 300 fotos por lote".into());
+            break;
+        }
+        if p.is_dir() {
+            collect_images_into(&p, depth + 1, out, warnings);
+        } else if is_image_path(&p) {
+            out.push(p.to_string_lossy().to_string());
+        }
+    }
+}
+
+/// Parse the batch input (multiline paths, dragged files, folders) into a list of image files.
+/// Missing paths and non-image files are reported in `warnings` and skipped.
+pub fn collect_batch_paths(input: &str) -> (Vec<String>, Vec<String>) {
+    let mut out: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // A whole line that already is an existing path may contain spaces without quotes.
+        let whole = clean_dropped_token(line);
+        let tokens: Vec<String> = if !whole.is_empty() && Path::new(&whole).exists() {
+            vec![whole]
+        } else {
+            split_path_line(line).into_iter().map(|t| clean_dropped_token(&t)).filter(|t| !t.is_empty()).collect()
+        };
+        for token in tokens {
+            if out.len() >= 300 {
+                warnings.push("Se alcanzó el límite de 300 fotos por lote".into());
+                return (out, warnings);
+            }
+            let p = Path::new(&token);
+            if p.is_dir() {
+                collect_images_into(p, 0, &mut out, &mut warnings);
+            } else if p.is_file() {
+                if is_image_path(p) {
+                    out.push(p.to_string_lossy().to_string());
+                } else {
+                    warnings.push(format!("No es una imagen: {token}"));
+                }
+            } else {
+                warnings.push(format!("No existe: {token}"));
+            }
+        }
+    }
+    // Deduplicate while preserving order.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    (out, warnings)
+}
+
+/// Append pasted/dragged paths to the batch input, one cleaned path per line.
+pub fn append_batch_paste(input: &mut String, text: &str) {
+    let cleaned: Vec<String> = text
+        .split(['\n', '\r'])
+        .map(clean_dropped_token)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return;
+    }
+    if !input.is_empty() && !input.ends_with('\n') {
+        input.push('\n');
+    }
+    input.push_str(&cleaned.join("\n"));
+}
+
+fn open_in_viewer(path: &str) {
+    let _ = Command::new("xdg-open").arg(path).spawn();
+}
+
 /// Clean a path pasted from a terminal/file manager: trim, drop quotes, `file://`, and escaped spaces.
 pub fn normalize_pasted_path(text: &str) -> String {
     let first = text.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
@@ -2362,3 +2731,32 @@ pub fn fmt_qty(v: f64, decimals: usize) -> String {
     out
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_paths_from_multiline_quotes_and_folder() {
+        let dir = std::env::temp_dir().join(format!("letocons-batch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b.png"), b"x").unwrap();
+        std::fs::write(dir.join("c.heic"), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let a = dir.join("a b.png");
+        let c = dir.join("c.heic");
+        let input = format!("{}\n'{}'\n", a.display(), c.display());
+        let (paths, warnings) = collect_batch_paths(&input);
+        assert_eq!(paths, vec![a.to_string_lossy().to_string(), c.to_string_lossy().to_string()]);
+        assert!(warnings.is_empty());
+        // A folder expands recursively to image files only.
+        let (from_dir, _) = collect_batch_paths(&dir.to_string_lossy());
+        assert_eq!(from_dir.len(), 2);
+        // Bare CR from terminal pastes is accepted by append_batch_paste.
+        let mut buf = String::new();
+        append_batch_paste(&mut buf, &format!("{}\r{}", a.display(), c.display()));
+        assert_eq!(buf.lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -46,6 +46,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -827,161 +828,457 @@ fun AddReadingDialog(
 fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onReload: () -> Unit) {
     val ctx = LocalContext.current
     val active = data.meters.filter { !it.archived }
-    val scope = rememberCoroutineScope()
-    var pendingUri by remember { mutableStateOf<Uri?>(null) }
-    var cameraUri by remember { mutableStateOf<Uri?>(null) }
-    var bitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+
+    // Batch state: idle -> assign (serial -> meter, one photo at a time) -> verify (readings as usual).
+    var batch by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var stage by remember { mutableStateOf("idle") }
+    var index by remember { mutableIntStateOf(0) }
+    var assigned by remember { mutableStateOf<Map<Int, Long>>(emptyMap()) }
+    var ocrTexts by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var ocrErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrLoading by remember { mutableStateOf(false) }
-    var ocrText by remember { mutableStateOf("") }
-    var ocrError by remember { mutableStateOf<String?>(null) }
-    var candidates by remember { mutableStateOf<List<OcrCandidate>>(emptyList()) }
-    var meterId by remember { mutableStateOf(meter?.id ?: -1L) }
-    val formMeter = active.firstOrNull { it.id == meterId } ?: active.firstOrNull()
-    var registerId by remember(formMeter?.id) { mutableStateOf(formMeter?.let { Store.defaultRegister(it)?.id } ?: -1L) }
-    val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
-    var date by remember { mutableStateOf(LocalDate.now().toString()) }
-    var value by remember { mutableStateOf("") }
-    var note by remember { mutableStateOf("") }
-    var valueTouched by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var savedCount by remember { mutableIntStateOf(0) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    val currentUri = batch.getOrNull(index)
+
+    fun startBatch(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        batch = uris.take(100)
+        stage = "assign"
+        index = 0
+        assigned = emptyMap()
+        ocrTexts = emptyMap()
+        ocrErrors = emptyMap()
+        savedCount = 0
+        notice = null
+    }
 
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        if (ok) { pendingUri = cameraUri; date = LocalDate.now().toString(); value = ""; note = ""; valueTouched = false; candidates = emptyList(); ocrText = ""; error = null }
+        if (ok) {
+            val uri = cameraUri
+            if (uri != null) startBatch(listOf(uri))
+        }
     }
-    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) { pendingUri = uri; date = LocalDate.now().toString(); value = ""; note = ""; valueTouched = false; candidates = emptyList(); ocrText = ""; error = null }
+    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { uris ->
+        if (uris.isNotEmpty()) startBatch(uris)
     }
 
-    // OCR + preview when a photo is picked.
-    LaunchedEffect(pendingUri) {
-        val uri = pendingUri ?: return@LaunchedEffect
-        ocrLoading = true; ocrError = null
-        bitmap = withContext(Dispatchers.IO) {
-            try {
-                ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
-            } catch (_: Exception) { null }
-        }
+    // OCR once per photo; the text is reused for serial matching and for reading candidates.
+    LaunchedEffect(stage, index, currentUri) {
+        val uri = currentUri ?: return@LaunchedEffect
+        if (stage == "idle" || ocrTexts.containsKey(index)) return@LaunchedEffect
+        ocrLoading = true
         try {
-            val text = withContext(Dispatchers.IO) {
-                val img = InputImage.fromFilePath(ctx, uri)
-                val result = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(img).awaitResult()
-                result.text
-            }
-            ocrText = text
-            candidates = extractOcrCandidates(text, expectedDigits(formMeter))
+            val text = recognizeMeterText(ctx, uri)
+            ocrTexts = ocrTexts + (index to text)
         } catch (e: Exception) {
-            ocrError = "OCR no disponible: ${e.message ?: "error"}"
-            ocrText = ""
-            candidates = emptyList()
+            ocrErrors = ocrErrors + (index to (e.message ?: "error"))
+            ocrTexts = ocrTexts + (index to "")
+        } finally {
+            ocrLoading = false
         }
-        ocrLoading = false
     }
 
-    // Re-rank candidates and auto-fill (only against a known previous reading, never for analog/first).
-    val today = LocalDate.now()
-    LaunchedEffect(formMeter?.id, formReg?.id, date, ocrText) {
-        candidates = extractOcrCandidates(ocrText, expectedDigits(formMeter))
-        if (!valueTouched) {
-            val d = parseDateLoose(date)
-            val prev = previousBefore(formReg, d ?: today)
-            val best = if (formMeter?.meterType == "analog" || prev == null) null else bestValidCandidate(candidates, expectedDigits(formMeter), prev.first, prev.second)
-            value = best?.digits ?: ""
+    fun cancelBatch() {
+        val done = savedCount
+        batch = emptyList()
+        stage = "idle"
+        index = 0
+        assigned = emptyMap()
+        ocrTexts = emptyMap()
+        ocrErrors = emptyMap()
+        savedCount = 0
+        notice = if (done > 0) "Lote detenido: $done lectura(s) guardadas; el resto se canceló." else "Lote cancelado; no se guardó ninguna lectura."
+        if (done > 0) onReload()
+    }
+
+    fun saveCurrent(m: Meter, r: Register, d: LocalDate, v: Double, note: String, topValue: Double?, topDigits: String?): String? {
+        val uri = currentUri ?: return "No hay foto en este paso"
+        return try {
+            val photo = Store.savePhoto(ctx, data, uri, topValue, topDigits)
+            val reading = Store.upsertReading(data, r, d.toString(), v, "photo", topValue, note.trim().ifEmpty { null }, photo.id)
+            photo.meterId = m.id
+            photo.registerId = r.id
+            photo.readingDate = d.toString()
+            if (photo.ocrText == null) photo.ocrText = (ocrTexts[index] ?: "").take(400)
+            reading.photoId = photo.id
+            Store.purgeExpired(ctx, data)
+            Store.save(ctx, data)
+            savedCount += 1
+            if (index + 1 < batch.size) {
+                index += 1
+                null
+            } else {
+                val total = batch.size
+                val saved = savedCount
+                batch = emptyList()
+                stage = "idle"
+                index = 0
+                assigned = emptyMap()
+                ocrTexts = emptyMap()
+                ocrErrors = emptyMap()
+                savedCount = 0
+                notice = "Lote completado: $saved/$total lecturas guardadas y verificadas."
+                onReload()
+                Toast.makeText(ctx, "Lote completado: $saved/$total lecturas guardadas", Toast.LENGTH_SHORT).show()
+                null
+            }
+        } catch (e: Exception) {
+            "No se pudo guardar la foto: ${e.message ?: "error"}"
         }
     }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-        if (pendingUri == null) {
-            Panel("Foto · OCR con confirmación obligatoria") {
-                Mono("Toma una foto o elige una de la galería. La app propone una lectura y tú la confirmas o corriges antes de guardar.", color = Fg, size = 12)
+        if (notice != null) Panel("Aviso") { Mono(notice ?: "", color = Green, size = 12) }
+        if (stage == "idle") {
+            Panel("Fotos · lote con serie + lectura verificadas") {
+                Mono("Elige varias fotos de una vez. La app lee la serie impresa en cada medidor y propone a qué medidor pertenece cada foto; tú confirmas o corriges la asignación foto por foto. Cuando todas tienen medidor, verificas cada lectura como siempre.", color = Fg, size = 12)
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth()) {
                     Button(onClick = {
                         val uri = createCameraUri(ctx); cameraUri = uri; cameraLauncher.launch(uri)
                     }, modifier = Modifier.weight(1f).padding(end = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("◉ Tomar foto", color = Bg, size = 12, bold = true) }
-                    Button(onClick = { galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("🖼 Galería", color = Fg, size = 12, bold = true) }
+                    Button(onClick = { galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.weight(1.4f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("🖼 Elegir fotos (lote)", color = Fg, size = 12, bold = true) }
                 }
-                Mono("Funciona sin conexión (ML Kit en el dispositivo). Medidores analógicos: captura manual.", color = Muted, size = 11, modifier = Modifier.padding(top = 8.dp))
-                Mono("Las fotos se guardan como auditoría 90 días en el almacenamiento privado de la app y viajan en el paquete .letocons.zip.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+                Mono("Funciona sin conexión (ML Kit en el dispositivo, OCR de etiqueta y lectura). Nada se guarda sin tu confirmación.", color = Muted, size = 11, modifier = Modifier.padding(top = 8.dp))
+                Mono("Medidores analógicos o series que el OCR no reconozca: eliges el medidor mirando la foto y capturas el valor manualmente.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+                Mono("Las fotos confirmadas se guardan como auditoría 90 días en el almacenamiento privado y viajan en el paquete .letocons.zip.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
             }
-            val recent = data.photos.sortedByDescending { it.importedAt }.take(8)
             Panel("Fotos recientes · ${data.photos.size}") {
-                if (recent.isEmpty()) Mono("Aún no hay fotos.", color = Muted, size = 12)
+                val recent = data.photos.sortedByDescending { it.importedAt }.take(10)
+                if (recent.isEmpty()) Mono("Aún no hay fotos guardadas.", color = Muted, size = 12)
                 for (p in recent) {
                     val m = p.meterId?.let { id -> data.meters.firstOrNull { it.id == id } }
                     Mono("● ${p.originalName.take(26)} · ${m?.name ?: "sin medidor"} · se purga ${p.purgeAfter.take(10)}" + (p.ocrCandidate?.let { " · OCR ${fmtQty(it, 0)}" } ?: ""), color = Muted, size = 11, modifier = Modifier.padding(vertical = 2.dp))
                 }
             }
         } else {
-            Panel("Confirmar foto · revisa la propuesta OCR") {
-                if (bitmap != null) {
-                    Image(bitmap = bitmap!!, contentDescription = "Foto del medidor", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().height(170.dp).clip(RoundedCornerShape(8.dp)).background(Bg))
-                    Spacer(Modifier.height(8.dp))
+            val total = batch.size
+            val stepLabel = if (stage == "assign") "serie y medidor" else "lectura"
+            Panel("Lote · foto ${index + 1}/$total · $stepLabel") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Mono(if (stage == "assign") "● 1 · Asignar medidor" else "1 · Asignar medidor", color = if (stage == "assign") Accent else Muted, size = 11, bold = stage == "assign")
+                    Mono("  →  ", color = Muted, size = 11)
+                    Mono(if (stage == "verify") "● 2 · Verificar lectura" else "2 · Verificar lectura", color = if (stage == "verify") Accent else Green, size = 11, bold = stage == "verify")
                 }
-                if (ocrLoading) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.material3.CircularProgressIndicator(color = Accent, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp)); Mono("Leyendo la foto con OCR…", color = Muted, size = 12)
+                Spacer(Modifier.height(4.dp))
+                val text = ocrTexts[index]
+                if (text == null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 14.dp)) {
+                        androidx.compose.material3.CircularProgressIndicator(color = Accent, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Mono(if (ocrLoading) "Leyendo la etiqueta y los dígitos de la foto…" else "Preparando OCR…", color = Muted, size = 12)
+                    }
+                } else if (stage == "assign") {
+                    val uri = currentUri
+                    if (uri != null) {
+                        key(index) {
+                            BatchAssignStep(
+                                active = active,
+                                uri = uri,
+                                index = index,
+                                total = total,
+                                ocrText = text,
+                                ocrError = ocrErrors[index],
+                                defaultMeterId = meter?.id,
+                                onConfirm = { mid ->
+                                    assigned = assigned + (index to mid)
+                                    if (index + 1 < batch.size) {
+                                        index += 1
+                                    } else {
+                                        stage = "verify"
+                                        index = 0
+                                    }
+                                },
+                                onCancel = { cancelBatch() },
+                            )
+                        }
                     }
                 } else {
-                    val prev = previousBefore(formReg, parseDateLoose(date) ?: today)
-                    val expected = expectedDigits(formMeter)
-                    if (candidates.isEmpty()) {
-                        Mono("OCR sin propuesta válida. Escribe la lectura manualmente.", color = Yellow, size = 12)
-                    } else {
-                        Mono("Propuestas OCR (toca una para usarla; ✓ = válida frente a la lectura anterior):", color = Muted, size = 11)
-                        Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp)) {
-                            for (c in candidates.take(8)) {
-                                val ok = prev == null || validCandidate(c, prev.first, prev.second)
-                                val sel = value.trim() == c.digits
-                                Chip("${c.digits} ${if (prev == null) "·" else if (ok) "✓" else "✗"}", sel) { value = c.digits; valueTouched = true; error = null }
-                            }
+                    val uri = currentUri
+                    if (uri != null) {
+                        key(index) {
+                            BatchVerifyStep(
+                                active = active,
+                                uri = uri,
+                                index = index,
+                                total = total,
+                                ocrText = text,
+                                ocrError = ocrErrors[index],
+                                assignedMeterId = assigned[index],
+                                onSave = { m, r, d, v, note, topValue, topDigits -> saveCurrent(m, r, d, v, note, topValue, topDigits) },
+                                onCancel = { cancelBatch() },
+                            )
                         }
                     }
-                    if (ocrError != null) Mono("⚠ $ocrError", color = Yellow, size = 11)
                 }
-                Spacer(Modifier.height(6.dp))
-                Mono("Medidor", color = Muted, size = 11)
-                MeterChips(active, formMeter?.id) { id -> meterId = id; valueTouched = false; value = "" }
-                if ((formMeter?.registers?.count { it.enabled } ?: 0) > 1) {
-                    Mono("Registro", color = Muted, size = 11)
-                    Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        for (r in formMeter?.registers?.filter { it.enabled } ?: emptyList()) Chip(r.name, r.id == formReg?.id) { registerId = r.id; valueTouched = false; value = "" }
-                    }
+            }
+        }
+    }
+}
+
+/**
+ * OCR for a meter photo: full image plus upscaled crops of the printed label band, where the
+ * serial lives. All texts are combined for serial matching and reading candidates.
+ */
+private suspend fun recognizeMeterText(ctx: Context, uri: Uri): String {
+    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    try {
+        val texts = ArrayList<String>()
+        val full = withContext(Dispatchers.IO) {
+            try {
+                val img = InputImage.fromFilePath(ctx, uri)
+                recognizer.process(img).awaitResult().text
+            } catch (_: Exception) { "" }
+        }
+        if (full.isNotBlank()) texts.add(full)
+        val bmp = withContext(Dispatchers.IO) {
+            try { ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } } catch (_: Exception) { null }
+        }
+        if (bmp != null && bmp.width > 50 && bmp.height > 50) {
+            // (top fraction, bottom fraction, target width) passes over the label area.
+            val passes = listOf(
+                Triple(0.00f, 0.66f, 2400),
+                Triple(0.06f, 0.42f, 2800),
+                Triple(0.20f, 0.55f, 2800),
+            )
+            for ((y0f, y1f, targetW) in passes) {
+                val text = withContext(Dispatchers.IO) {
+                    try {
+                        val y0 = (bmp.height * y0f).toInt().coerceIn(0, bmp.height - 1)
+                        val y1 = (bmp.height * y1f).toInt().coerceIn(y0 + 1, bmp.height)
+                        val crop = android.graphics.Bitmap.createBitmap(bmp, 0, y0, bmp.width, y1 - y0)
+                        val scale = (targetW.toFloat() / crop.width).coerceIn(1f, 3f)
+                        val scaled = if (scale > 1.01f) android.graphics.Bitmap.createScaledBitmap(
+                            crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
+                        ) else crop
+                        recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult().text
+                    } catch (_: Exception) { "" }
                 }
-                OutlinedTextField(value = date, onValueChange = { date = it; valueTouched = false; error = null }, label = { Text("Fecha (AAAA-MM-DD)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(value = value, onValueChange = { value = it; valueTouched = true; error = null }, label = { Text(if (formMeter?.kind == "water") "Valor (m³)" else "Valor (kWh)") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Nota (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
-                Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth()) {
-                    OutlinedButton(onClick = { pendingUri = null; bitmap = null; candidates = emptyList(); ocrText = ""; error = null }, modifier = Modifier.weight(1f).padding(end = 5.dp)) { Mono("Cancelar", color = Muted, size = 12) }
-                    Button(onClick = {
-                        val m = formMeter; val r = formReg
-                        val d = parseDateLoose(date)
-                        val v = value.trim().replace(',', '.').toDoubleOrNull()
-                        if (m == null || r == null) { error = "Selecciona medidor y registro"; return@Button }
-                        if (d == null) { error = "Fecha inválida (usa AAAA-MM-DD)"; return@Button }
-                        if (d.isAfter(LocalDate.now().plusDays(1))) { error = "La fecha está en el futuro"; return@Button }
-                        if (v == null || v < 0) { error = "Valor inválido: escribe la lectura del medidor"; return@Button }
-                        try {
-                            val uri = pendingUri!!
-                            val top = candidates.firstOrNull()
-                            val photo = Store.savePhoto(ctx, data, uri, top?.value, top?.digits)
-                            val reading = Store.upsertReading(data, r, d.toString(), v, "photo", top?.value, note.trim().ifEmpty { null }, photo.id)
-                            photo.meterId = m.id; photo.registerId = r.id; photo.readingDate = d.toString()
-                            if (photo.ocrText == null) photo.ocrText = ocrText.take(300)
-                            reading.photoId = photo.id
-                            Store.purgeExpired(ctx, data)
-                            pendingUri = null; bitmap = null; candidates = emptyList(); ocrText = ""
-                            onReload()
-                            Toast.makeText(ctx, "Lectura guardada: ${r.name} = ${fmtQty(v, 3)} (${fmtDateEs(d)})", Toast.LENGTH_SHORT).show()
-                        } catch (e: Exception) {
-                            error = "No se pudo guardar la foto: ${e.message ?: "error"}"
-                        }
-                    }, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("Guardar lectura", color = Bg, size = 12, bold = true) }
+                if (text.isNotBlank()) texts.add(text)
+            }
+        }
+        return texts.joinToString("\n")
+    } finally {
+        try { recognizer.close() } catch (_: Exception) {}
+    }
+}
+
+@Composable
+private fun PhotoPreview(uri: Uri, modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    var bmp by remember(uri) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uri) {
+        bmp = withContext(Dispatchers.IO) {
+            try {
+                ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
+            } catch (_: Exception) { null }
+        }
+    }
+    if (bmp != null) {
+        Image(bitmap = bmp!!, contentDescription = "Foto del medidor", contentScale = ContentScale.Fit, modifier = modifier.clip(RoundedCornerShape(8.dp)).background(Bg))
+    } else {
+        Box(modifier = modifier.clip(RoundedCornerShape(8.dp)).background(Bg), contentAlignment = Alignment.Center) {
+            Mono("Cargando vista previa…", color = Muted, size = 11)
+        }
+    }
+}
+
+private fun displayNameOf(ctx: Context, uri: Uri): String {
+    try {
+        ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val n = c.getString(idx)
+                    if (!n.isNullOrBlank()) return n
                 }
+            }
+        }
+    } catch (_: Exception) {
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "foto.jpg" } ?: "foto.jpg"
+}
+
+private fun dateFromName(name: String): LocalDate? {
+    val m = Regex("(20\\d{2})(\\d{2})(\\d{2})").find(name) ?: return null
+    return try {
+        LocalDate.of(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt())
+    } catch (_: Exception) {
+        null
+    }
+}
+
+@Composable
+private fun BatchAssignStep(
+    active: List<Meter>,
+    uri: Uri,
+    index: Int,
+    total: Int,
+    ocrText: String,
+    ocrError: String?,
+    defaultMeterId: Long?,
+    onConfirm: (Long) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val res = remember(ocrText, active) { matchSerialText(ocrText, active) }
+    val fallback = active.firstOrNull { it.id == defaultMeterId }?.id ?: active.firstOrNull()?.id ?: -1L
+    var selectedId by remember(index, ocrText) { mutableStateOf(res.confidentMeterId ?: fallback) }
+    var chosenManually by remember(index) { mutableStateOf(false) }
+    val selectedMeter = active.firstOrNull { it.id == selectedId }
+    val confidentMeter = res.confidentMeterId?.let { id -> active.firstOrNull { it.id == id } }
+    Column(Modifier.fillMaxWidth()) {
+        PhotoPreview(uri, Modifier.fillMaxWidth().height(160.dp))
+        Spacer(Modifier.height(6.dp))
+        Mono("Foto ${index + 1} de $total", color = Muted, size = 11)
+        if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Elige el medidor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
+        Spacer(Modifier.height(6.dp))
+        Mono("Serie detectada por OCR", color = Accent, size = 12, bold = true)
+        val top = res.guesses.firstOrNull()
+        when {
+            top == null -> Mono("⚠ No se reconoció ninguna serie conocida en esta foto. Elige el medidor comparando la imagen.", color = Yellow, size = 12, bold = true, modifier = Modifier.padding(top = 4.dp))
+            res.confidentMeterId != null -> Mono("✓ ${top.matchedText} → ${confidentMeter?.name ?: "?"} · ${top.kind.label} (${top.score})", color = Green, size = 12, bold = true, modifier = Modifier.padding(top = 4.dp))
+            res.ambiguous -> Mono("⚠ Serie ambigua: ${top.matchedText} coincide con varios medidores. Elige mirando la foto.", color = Yellow, size = 12, bold = true, modifier = Modifier.padding(top = 4.dp))
+            else -> Mono("⚠ ${top.matchedText} no coincide con exactitud con ninguna serie (${top.kind.label}, ${top.score}). Elige mirando la foto.", color = Yellow, size = 12, bold = true, modifier = Modifier.padding(top = 4.dp))
+        }
+        for (g in res.guesses.take(4)) {
+            val tied = g.score == top?.score
+            val color = when {
+                g.score >= 96 && tied && res.ambiguous -> Yellow
+                g.score >= 96 -> Green
+                else -> Muted
+            }
+            val mark = when {
+                g.score >= 96 && tied && res.ambiguous -> "⚠"
+                g.score >= 96 -> "✓"
+                else -> "~"
+            }
+            val nm = active.firstOrNull { it.id == g.meterId }?.name ?: "?"
+            Mono("$mark ${g.matchedText} → $nm · ${g.kind.label} (${g.score})", color = color, size = 11, modifier = Modifier.padding(top = 2.dp))
+        }
+        if (res.tokens.isNotEmpty()) {
+            Mono("Trozos OCR: ${res.tokens.take(10).joinToString(" · ")}", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        Mono("Medidor asignado", color = Muted, size = 11)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            for (m in active) Chip("${m.name} (${m.serial ?: "sin serie"})", m.id == selectedId) {
+                selectedId = m.id; chosenManually = true
+            }
+        }
+        val hint = when {
+            confidentMeter != null && selectedMeter?.id == confidentMeter.id -> "✓ Coincidencia automática por serie. Confírmala o elige otro medidor si no corresponde."
+            confidentMeter != null -> "Elegido manualmente (${chosenManually.let { "la serie apuntaba a ${confidentMeter.name}" }})."
+            else -> "⚠ Sin coincidencia segura: compara la foto y elige el medidor manualmente."
+        }
+        Mono(hint, color = if (confidentMeter != null && selectedMeter?.id == confidentMeter.id) Green else Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f).padding(end = 5.dp)) { Mono("Cancelar lote", color = Muted, size = 12) }
+            Button(onClick = { if (selectedId > 0) onConfirm(selectedId) }, modifier = Modifier.weight(1.3f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) {
+                Mono(if (index + 1 < total) "Confirmar y siguiente →" else "Confirmar asignación →", color = Bg, size = 12, bold = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchVerifyStep(
+    active: List<Meter>,
+    uri: Uri,
+    index: Int,
+    total: Int,
+    ocrText: String,
+    ocrError: String?,
+    assignedMeterId: Long?,
+    onSave: (Meter, Register, LocalDate, Double, String, Double?, String?) -> String?,
+    onCancel: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val today = LocalDate.now()
+    val initialName = remember(uri) { displayNameOf(ctx, uri) }
+    val initialMeter = active.firstOrNull { it.id == assignedMeterId } ?: active.firstOrNull()
+    var meterId by remember(index) { mutableStateOf(initialMeter?.id ?: -1L) }
+    var registerId by remember(index) { mutableStateOf(initialMeter?.let { Store.defaultRegister(it)?.id } ?: -1L) }
+    val formMeter = active.firstOrNull { it.id == meterId } ?: initialMeter
+    val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
+    var date by remember(index) { mutableStateOf((dateFromName(initialName) ?: today).toString()) }
+    var value by remember(index) { mutableStateOf("") }
+    var note by remember(index) { mutableStateOf("") }
+    var valueTouched by remember(index) { mutableStateOf(false) }
+    var error by remember(index) { mutableStateOf<String?>(null) }
+
+    val expected = expectedDigits(formMeter)
+    val candidates = remember(ocrText, expected) { extractOcrCandidates(ocrText, expected) }
+    val parsedDate = parseDateLoose(date)
+
+    LaunchedEffect(formMeter?.id, formReg?.id, date, ocrText) {
+        if (!valueTouched) {
+            val prev = previousBefore(formReg, parsedDate ?: today)
+            val best = if (formMeter?.meterType == "analog" || prev == null) null else bestValidCandidate(candidates, expected, prev.first, prev.second)
+            value = best?.digits ?: ""
+        }
+    }
+
+    Column(Modifier.fillMaxWidth()) {
+        PhotoPreview(uri, Modifier.fillMaxWidth().height(150.dp))
+        Spacer(Modifier.height(6.dp))
+        Mono("Foto ${index + 1}/$total · ${formMeter?.name ?: "sin medidor"} · ${formReg?.name ?: "sin registro"}", color = Muted, size = 11)
+        if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Captura el valor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
+        Spacer(Modifier.height(6.dp))
+        val prev = previousBefore(formReg, parsedDate ?: today)
+        if (candidates.isEmpty()) {
+            Mono("OCR sin propuesta para la lectura. Escribe el valor manualmente revisando la foto.", color = Yellow, size = 12)
+        } else {
+            Mono("Propuestas OCR (toca una para usarla; ✓ válida frente a la lectura anterior de este registro):", color = Muted, size = 11)
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp)) {
+                for (c in candidates.take(8)) {
+                    val ok = prev == null || validCandidate(c, prev.first, prev.second)
+                    val sel = value.trim() == c.digits
+                    Chip("${c.digits} ${if (prev == null) "·" else if (ok) "✓" else "✗"}", sel) { value = c.digits; valueTouched = true; error = null }
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Mono("Medidor (asignado en el paso 1; puedes corregirlo)", color = Muted, size = 11)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            for (m in active) Chip(m.name, m.id == formMeter?.id) {
+                meterId = m.id
+                registerId = Store.defaultRegister(m)?.id ?: -1L
+                value = ""; valueTouched = false; error = null
+            }
+        }
+        if ((formMeter?.registers?.count { it.enabled } ?: 0) > 1) {
+            Mono("Registro", color = Muted, size = 11)
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                for (r in formMeter?.registers?.filter { it.enabled } ?: emptyList()) Chip(r.name, r.id == formReg?.id) {
+                    registerId = r.id; value = ""; valueTouched = false; error = null
+                }
+            }
+        }
+        OutlinedTextField(value = date, onValueChange = { date = it; valueTouched = false; error = null }, label = { Text("Fecha (AAAA-MM-DD)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(value = value, onValueChange = { value = it; valueTouched = true; error = null }, label = { Text(if (formMeter?.kind == "water") "Valor (m³)" else "Valor (kWh)") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Nota (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f).padding(end = 5.dp)) { Mono("Cancelar lote", color = Muted, size = 12) }
+            Button(onClick = {
+                val m = formMeter; val r = formReg
+                val d = parseDateLoose(date)
+                val v = value.trim().replace(',', '.').toDoubleOrNull()
+                if (m == null || r == null) { error = "Selecciona medidor y registro"; return@Button }
+                if (d == null) { error = "Fecha inválida (usa AAAA-MM-DD)"; return@Button }
+                if (d.isAfter(LocalDate.now().plusDays(1))) { error = "La fecha está en el futuro"; return@Button }
+                if (v == null || v < 0) { error = "Valor inválido: revisa la lectura en la foto"; return@Button }
+                val top = candidates.firstOrNull()
+                val err = onSave(m, r, d, v, note, top?.value, top?.digits)
+                if (err != null) error = err
+            }, modifier = Modifier.weight(1.4f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) {
+                Mono(if (index + 1 < total) "Guardar y siguiente →" else "Guardar última ✓", color = Bg, size = 12, bold = true)
             }
         }
     }

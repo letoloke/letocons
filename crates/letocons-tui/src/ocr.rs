@@ -489,7 +489,67 @@ fn run_tesseract(png: &Path, psm: u32) -> Result<Vec<TsvWord>> {
     Ok(words)
 }
 
-/// Convert a token like `O123A5`, `l2O`, `S60` into digits. Returns `None` when the token contains
+fn run_tesseract_text(png: &Path, psm: u32) -> Result<String> {
+    let out = Command::new("tesseract")
+        .arg(png)
+        .args(["stdout", "--psm", &psm.to_string(), "-l", "eng"])
+        .env("OMP_THREAD_LIMIT", "1")
+        .output()
+        .context("se requiere tesseract (paquete tesseract y tesseract-data-eng)")?;
+    if !out.status.success() {
+        return Err(anyhow!("tesseract falló: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("")));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// OCR the printed label text of a meter photo (serial number, brand, barcode text).
+///
+/// This is deliberately separate from the seven-segment reading pipeline: serials are
+/// ordinary printed text, which Tesseract can often read from the top label area. The
+/// returned text is matched against configured meter serials by the core matcher, and a
+/// human still confirms every assignment.
+pub fn ocr_serial_text(path: &Path) -> Result<String> {
+    if !path.exists() {
+        return Err(anyhow!("la foto no existe: {}", path.display()));
+    }
+    let img = load_image(path)?;
+    let gray = fit_max_dim(&img.to_luma8(), 1800);
+    let (w, h) = gray.dimensions();
+    let tmp = tempfile::tempdir().context("no se pudo crear un directorio temporal")?;
+
+    // Printed labels are usually in the upper two thirds; include the whole image too
+    // (some water meters print the serial on the body below the dial).
+    let full = auto_level(&gray);
+    let full_bin = otsu(&full);
+    let top_h = ((h as f32 * 0.70) as u32).max(1);
+    let top = auto_level(&crop_imm(&gray, 0, 0, w, top_h).to_image());
+
+    let variants: [(&str, &GrayImage, u32); 4] = [
+        ("label-full-11", &full, 11),
+        ("label-full-6", &full, 6),
+        ("label-bin-11", &full_bin, 11),
+        ("label-top-6", &top, 6),
+    ];
+    let mut texts: Vec<String> = Vec::new();
+    for (i, (_, image, psm)) in variants.iter().enumerate() {
+        let png = save_png(image, tmp.path(), &format!("label{i}"))?;
+        if let Ok(t) = run_tesseract_text(&png, *psm) {
+            let t = t.trim();
+            if !t.is_empty() {
+                texts.push(t.to_string());
+            }
+        }
+    }
+    if texts.is_empty() {
+        // If tesseract itself is missing, surface the error instead of silently treating
+        // every photo as "no serial found".
+        let png = save_png(&full, tmp.path(), "label-check")?;
+        let _ = run_tesseract_text(&png, 11)?;
+    }
+    Ok(texts.join("\n"))
+}
+
+/// Convert a token like `O12345`, `l2O`, `S60` into digits. Returns `None` when the token contains
 /// characters that cannot plausibly be a register digit.
 fn digits_from_token(raw: &str) -> Option<String> {
     let mut out = String::new();
@@ -670,7 +730,7 @@ pub fn best_valid_candidate<'a>(
         let sb = adjusted_score(b, expected_digits, previous, days_since_previous);
         sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
     });
-    ranked.into_iter().next()
+    ranked.into_iter().find(|c| validity(c, previous, days_since_previous).0)
 }
 
 fn validity(c: &OcrCandidate, previous: Option<f64>, days: i64) -> (bool, f64) {
@@ -698,4 +758,39 @@ pub fn adjusted_score(c: &OcrCandidate, expected_digits: usize, previous: Option
 
 pub fn candidate_is_valid(c: &OcrCandidate, previous: Option<f64>, days: i64) -> bool {
     validity(c, previous, days).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(digits: &str, score: f64) -> OcrCandidate {
+        OcrCandidate {
+            digits: digits.into(),
+            value: digits.parse().unwrap(),
+            score,
+            confidence: 90.0,
+            variants: 1,
+        }
+    }
+
+    #[test]
+    fn best_valid_candidate_skips_invalid_candidates() {
+        // Previous reading 10000: 009900 would go backwards and 010050 is valid.
+        let res = OcrResult {
+            candidates: vec![cand("009900", 200.0), cand("010050", 180.0)],
+            excerpts: vec![],
+        };
+        let best = best_valid_candidate(&res, 6, Some(10000.0), 9).unwrap();
+        assert_eq!(best.digits, "010050");
+    }
+
+    #[test]
+    fn no_valid_candidate_returns_none() {
+        let res = OcrResult {
+            candidates: vec![cand("009900", 200.0)],
+            excerpts: vec![],
+        };
+        assert!(best_valid_candidate(&res, 6, Some(10000.0), 9).is_none());
+    }
 }

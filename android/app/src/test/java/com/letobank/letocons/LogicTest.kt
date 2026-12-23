@@ -71,4 +71,40 @@ class LogicTest {
         assertEquals(1, st.size)
         assertEquals("exceeded", st[0].state)
     }
+    private fun m(id: Long, name: String, serial: String) = Meter(
+        id = id, name = name, kind = "electricity", serial = serial, meterType = "digital",
+    )
+
+    @Test fun serialMatchingExactAndConfusable() {
+        val meters = listOf(m(1, "Casa A", "DEMO852"), m(2, "Casa B", "DEMO853"), m(4, "Solar", "DEMO866"))
+        val exact = matchSerialText("MIAL CFE DEMO852 *DEMO852 F623*", meters)
+        assertEquals(1L, exact.confidentMeterId)
+        assertEquals(SerialMatchKind.EXACT, exact.guesses[0].kind)
+        val confusable = matchSerialText("DEMOB53 F623", meters)
+        assertEquals(2L, confusable.confidentMeterId)
+        assertEquals(SerialMatchKind.CONFUSABLE, confusable.guesses[0].kind)
+        val jag = matchSerialText("*DEMOB66*", meters)
+        assertEquals(4L, jag.confidentMeterId)
+    }
+
+    @Test fun serialMatchingAmbiguousAndMissing() {
+        val meters = listOf(m(1, "Casa A", "DEMO852"), m(2, "Casa B", "DEMO853"), m(3, "Casa C", "DEMO854"))
+        val short = matchSerialText("DEMO85", meters)
+        assertEquals(null, short.confidentMeterId)
+        assertTrue(short.ambiguous)
+        val two = matchSerialText("DEMO852 y DEMO853", meters)
+        assertEquals(null, two.confidentMeterId)
+        assertTrue(two.ambiguous)
+        val none = matchSerialText("MEDIDOR DE kWh 120V 60Hz", meters)
+        assertEquals(null, none.confidentMeterId)
+    }
+
+    @Test fun serialMatchingWaterNumbers() {
+        val meters = listOf(
+            m(5, "Agua A", "12345678").copy(kind = "water"),
+            m(6, "Agua B", "25-98765432").copy(kind = "water"),
+        )
+        assertEquals(6L, matchSerialText("Medidor 25-98765432 m3", meters).confidentMeterId)
+        assertEquals(5L, matchSerialText("12345678", meters).confidentMeterId)
+    }
 }

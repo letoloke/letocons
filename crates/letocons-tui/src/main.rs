@@ -121,7 +121,7 @@ fn real_main() -> Result<()> {
         Commands::Seed => cmd_seed(&paths),
         Commands::Backup => cmd_backup(&paths),
         Commands::PurgePhotos => cmd_purge(&paths),
-        Commands::Ocr { foto } => cmd_ocr(&foto),
+        Commands::Ocr { foto } => cmd_ocr(&paths, &foto),
         Commands::Doctor => cmd_doctor(&paths),
     }
 }
@@ -272,14 +272,45 @@ fn cmd_purge(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn cmd_ocr(file: &Path) -> Result<()> {
+fn cmd_ocr(paths: &Paths, file: &Path) -> Result<()> {
     let res = ocr::ocr_photo(file)?;
-    println!("Candidatos OCR ({}):", res.candidates.len());
+    println!("Candidatos de lectura ({}):", res.candidates.len());
     for c in &res.candidates {
         println!("  {:>10}  score {:>6.1}  conf {:>5.1}  variantes {}", c.digits, c.score, c.confidence, c.variants);
     }
     for e in &res.excerpts {
         println!("  · {e}");
+    }
+    println!("--- Serie (texto OCR) ---");
+    match ocr::ocr_serial_text(file) {
+        Ok(text) => {
+            println!("{}", text.replace('\n', " | "));
+            if paths.db_path.exists() {
+                if let Ok(db) = Db::open(&paths.db_path) {
+                    let meters = db.list_meters(false)?;
+                    let m = letocons_core::serial::match_serial_text(&text, &meters);
+                    println!("Trozos: {}", m.tokens.join(" · "));
+                    for g in &m.guesses {
+                        println!(
+                            "  {} → medidor {} ({}) · {} {}",
+                            g.matched_text,
+                            g.meter_id,
+                            meters.iter().find(|x| x.id == g.meter_id).map(|x| x.name.as_str()).unwrap_or("?"),
+                            g.kind.label_es(),
+                            g.score
+                        );
+                    }
+                    if let Some(id) = m.confident_meter_id {
+                        println!("Confianza automática: medidor {} ({})", id, meters.iter().find(|x| x.id == id).map(|x| x.name.as_str()).unwrap_or("?"));
+                    } else if m.ambiguous {
+                        println!("Confianza automática: ambigua (elige el humano)");
+                    } else {
+                        println!("Confianza automática: ninguna (elige el humano)");
+                    }
+                }
+            }
+        }
+        Err(e) => println!("Error OCR de serie: {e}"),
     }
     Ok(())
 }

@@ -499,3 +499,121 @@ fun monthCells(anchor: LocalDate): Pair<List<Pair<Int, LocalDate>>, Int> {
     val weeks = (offset + days + 6) / 7
     return cells to weeks
 }
+
+// ------------------------------------------------------------------ serial matching from photo OCR
+
+enum class SerialMatchKind(val label: String) {
+    EXACT("coincidencia exacta"),
+    CONFUSABLE("coincidencia con confusión OCR"),
+    APPROXIMATE("coincidencia aproximada"),
+}
+
+data class SerialGuess(
+    val meterId: Long,
+    val serial: String,
+    val score: Int,
+    val kind: SerialMatchKind,
+    val matchedText: String,
+)
+
+data class SerialMatchResult(
+    val guesses: List<SerialGuess>,
+    val confidentMeterId: Long?,
+    val ambiguous: Boolean,
+    val tokens: List<String>,
+)
+
+fun normalizeSerial(s: String): String =
+    s.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
+
+fun canonicalSerial(s: String): String = buildString {
+    for (c in normalizeSerial(s)) {
+        append(
+            when (c) {
+                '0', 'O', 'Q', 'D' -> 'O'
+                '1', 'I', 'L' -> 'I'
+                '2', 'Z' -> 'Z'
+                '5', 'S' -> 'S'
+                '6', 'G' -> 'G'
+                '7', 'T' -> 'T'
+                '8', 'B' -> 'B'
+                else -> c
+            }
+        )
+    }
+}
+
+fun serialTokens(text: String): List<String> =
+    text.split(Regex("\\s+")).map { normalizeSerial(it) }
+        .filter { it.length in 4..24 }.distinct()
+
+fun levenshtein(a: String, b: String): Int {
+    val prev = IntArray(b.length + 1) { it }
+    val cur = IntArray(b.length + 1)
+    for (i in a.indices) {
+        cur[0] = i + 1
+        for (j in b.indices) {
+            val cost = if (a[i] == b[j]) 0 else 1
+            cur[j + 1] = minOf(prev[j + 1] + 1, cur[j] + 1, prev[j] + cost)
+        }
+        for (j in prev.indices) prev[j] = cur[j]
+    }
+    return prev[b.length]
+}
+
+/**
+ * Rank known meter serials against OCR text from one photo. Mirrors the desktop Rust matcher:
+ * exact/confusable matches can preselect a meter, but only when unique; everything still needs
+ * human confirmation in the UI.
+ */
+fun matchSerialText(text: String, meters: List<Meter>): SerialMatchResult {
+    val tokens = serialTokens(text)
+    val flat = normalizeSerial(text)
+    val canonFlat = canonicalSerial(flat)
+    val rawTokens = text.split(Regex("\\s+")).map { normalizeSerial(it) }.filter { it.isNotEmpty() }
+    val windows = ArrayList<String>()
+    for (start in rawTokens.indices) {
+        val acc = StringBuilder()
+        for (end in start until minOf(start + 4, rawTokens.size)) {
+            acc.append(rawTokens[end])
+            if (acc.length in 4..24) windows.add(acc.toString())
+        }
+    }
+    val guesses = ArrayList<SerialGuess>()
+    for (m in meters) {
+        val rawSerial = m.serial?.trim().orEmpty()
+        val serial = normalizeSerial(rawSerial)
+        if (serial.length < 4) continue
+        val canon = canonicalSerial(serial)
+        var best: Triple<Int, SerialMatchKind, String>? = null
+        fun consider(score: Int, kind: SerialMatchKind, matched: String) {
+            if (best == null || score > best!!.first) best = Triple(score, kind, matched)
+        }
+        for (t in tokens + windows) {
+            if (t == serial) consider(100, SerialMatchKind.EXACT, t)
+            else if (canonicalSerial(t) == canon) consider(96, SerialMatchKind.CONFUSABLE, t)
+        }
+        if (serial.length >= 6 && flat.contains(serial)) consider(100, SerialMatchKind.EXACT, serial)
+        else if (canon.length >= 6 && canonFlat.contains(canon)) consider(96, SerialMatchKind.CONFUSABLE, canon)
+        for (t in tokens + windows) {
+            if (t.length < 4) continue
+            val lenDiff = abs(t.length - serial.length)
+            if (lenDiff > 1) continue
+            val dist = minOf(levenshtein(t, serial), levenshtein(canonicalSerial(t), canon))
+            val maxDist = if (serial.length >= 8) 2 else 1
+            if (dist in 1..maxDist) {
+                consider(if (dist == 1) 75 else 70, SerialMatchKind.APPROXIMATE, t)
+            }
+        }
+        best?.let { (score, kind, matched) ->
+            guesses.add(SerialGuess(m.id, rawSerial, score, kind, matched))
+        }
+    }
+    guesses.sortWith(compareByDescending<SerialGuess> { it.score }.thenBy { it.serial }.thenBy { it.meterId })
+    val top = guesses.take(6)
+    val topScore = top.firstOrNull()?.score ?: 0
+    val topCount = top.count { it.score == topScore }
+    val ambiguous = topCount > 1
+    val confident = if (topScore >= 96 && !ambiguous) top.first().meterId else null
+    return SerialMatchResult(top, confident, ambiguous, tokens)
+}
