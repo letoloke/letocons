@@ -289,6 +289,28 @@ contrib/hypr/            letocons.lua (window rule + binding)
 scripts/install.sh       User installer
 ```
 
+## Deferred for later
+
+These are intentionally parked for a future release; they are not part of the current v0.2.x scope.
+
+- **Google Play Store release**
+  - Create the Play Console account and complete identity verification. A new personal account (created after 13 Nov 2023) must run a closed test with at least 12 testers opted in continuously for 14 days before applying for production; an organization account avoids that rule but needs D-U-N-S verification.
+  - Build a signed Android App Bundle (`./gradlew :app:bundleRelease`) from the **sanitized public repo only**, never from the local full-data repo.
+  - Choose Play App Signing strategy: enroll the existing release key as the app signing key (keeps GitHub/Obtainium installs update-compatible) and register a separate upload key, or let Google generate the app signing key (simpler, but Play and GitHub builds then have different signatures).
+  - Privacy/store readiness: strip ML Kit's transitive `datatransport` telemetry components and the unused `INTERNET`/`ACCESS_NETWORK_STATE` permissions, retest OCR offline, and disable or restrict Android Auto Backup for the database and audit photos.
+  - Store presence: 512×512 PNG app icon, 1024×500 feature graphic, phone screenshots, short/full descriptions, hosted privacy policy URL, Data Safety answers, content rating questionnaire, target audience and category.
+  - Bump `versionCode` above the current release before the first Play upload.
+
+- **Google Sheets sync / Google Sheet as a shared database**
+  - Recommended model: keep local SQLite/JSON as the offline source of truth for OCR, audit photos and fast local use, then add two-way sync with a Google Sheet (`local-first + Sheet mirror/master`) rather than making every read/write depend on the network.
+  - Access without running our own server: direct Google Sheets API with OAuth on desktop and Android (`drive.file` scope preferred), or a per-user Google Apps Script web app called over HTTPS.
+  - Sheet schema: `Medidores`, `Registros`, `Lecturas` (long format with readable meter/register columns plus stable IDs), optional `Tarifas`/`Metas`/`Periodos`, and an optional generated `Resumen` tab in the wide `Date,<meter>,...` format.
+  - Sync rules: stable UUIDs, `actualizado` timestamps, tombstones for deletions (never just clearing a cell), batched pull/push, last-write-wins conflict reporting, and backups before writes.
+  - Start with a smaller milestone if desired: push/pull the current wide CSV view first, then add two-way editing of the full multi-tab schema.
+  - Privacy: readings and serials would live in the user's Google account and be visible to anyone the sheet is shared with; photos remain local. Update privacy wording before shipping.
+
+- **Existing future work** (see [Known limitations / next steps](#known-limitations--next-steps)): live desktop↔Android server sync (`letocons serve` + Tailscale), Windows packaging, GUI desktop frontend, further Android parity, and shared Rust core via UniFFI.
+
 ## Known limitations / next steps
 
 - **OCR is best-effort**, never authoritative: clear seven-segment LCDs can be read automatically; blurry/glared LCDs, mechanical water registers and analog dials often need manual input. Photos rotated by multiples of 90° are detected automatically (EXIF + rotation-aware OCR); arbitrary tilt/perspective still needs manual help. Confirmation is mandatory and first readings are never prefilled.
