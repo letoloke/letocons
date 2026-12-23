@@ -128,7 +128,7 @@ fun Mono(
     maxLines: Int = Int.MAX_VALUE, overflow: TextOverflow = TextOverflow.Ellipsis,
 ) {
     Text(
-        text = text, color = color, fontSize = size.sp, fontFamily = FontFamily.Monospace,
+        text = tr(text), color = color, fontSize = size.sp, fontFamily = FontFamily.Monospace,
         fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
         lineHeight = (size + 3).sp, modifier = modifier, textAlign = align,
         maxLines = maxLines, overflow = overflow,
@@ -308,6 +308,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        initLanguage(applicationContext)
         dataState = Store.load(applicationContext)
         handleIntent(intent)
         setContent {
@@ -350,6 +351,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickConsumed: () -> Unit, onReload: () -> Unit) {
     val ctx = LocalContext.current
+    setProtectedStrings(buildList {
+        for (m in data.meters) {
+            add(m.name)
+            m.serial?.let { add(it) }
+            m.location?.let { add(it) }
+        }
+        for (p in data.photos) add(p.originalName)
+    })
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val activeMeters = data.meters.filter { !it.archived }
     var selectedMeterId by rememberSaveable { mutableLongStateOf(activeMeters.firstOrNull()?.id ?: -1L) }
@@ -829,14 +838,14 @@ fun AddReadingDialog(
                             }
                         }
                     }
-                    OutlinedTextField(value = date, onValueChange = { date = it; error = null }, label = { Text("Fecha (AAAA-MM-DD)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = date, onValueChange = { date = it; error = null }, label = { Text(tr("Fecha (AAAA-MM-DD)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(6.dp))
                 } else {
                     Mono("${meter?.name ?: ""} · ${register?.name ?: ""} · ${fmtDateEs(parseDateLoose(editing.second.date) ?: LocalDate.now())}", color = Muted, size = 11, modifier = Modifier.padding(bottom = 6.dp))
                 }
-                OutlinedTextField(value = value, onValueChange = { value = it; error = null }, label = { Text(if (meter?.kind == "water") "Valor (m³)" else "Valor (kWh)") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = value, onValueChange = { value = it; error = null }, label = { Text(tr(if (meter?.kind == "water") "Valor (m³)" else "Valor (kWh)")) }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
-                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Nota (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text(tr("Nota (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
             }
         },
@@ -876,6 +885,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var ocrTexts by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrRotations by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
     var ocrFocus by remember { mutableStateOf<Map<Int, PhotoFocus>>(emptyMap()) }
+    var photoTaken by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var savedCount by remember { mutableIntStateOf(0) }
@@ -892,6 +902,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         ocrTexts = emptyMap()
         ocrRotations = emptyMap()
         ocrFocus = emptyMap()
+        photoTaken = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
         notice = null
@@ -913,6 +924,10 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         if (stage == "idle" || ocrTexts.containsKey(index)) return@LaunchedEffect
         ocrLoading = true
         try {
+            val taken = withContext(Dispatchers.IO) {
+                try { photoTakenDateTime(ctx, uri) } catch (_: Exception) { null }
+            }
+            photoTaken = photoTaken + (index to (taken ?: ""))
             val outcome = recognizeMeterText(ctx, uri, active)
             ocrTexts = ocrTexts + (index to outcome.text)
             ocrRotations = ocrRotations + (index to outcome.rotation)
@@ -936,6 +951,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         ocrTexts = emptyMap()
         ocrRotations = emptyMap()
         ocrFocus = emptyMap()
+        photoTaken = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
         notice = if (done > 0) "Lote detenido: $done lectura(s) guardadas; el resto se canceló." else "Lote cancelado; no se guardó ninguna lectura."
@@ -945,7 +961,8 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     fun saveCurrent(m: Meter, r: Register, d: LocalDate, v: Double, note: String, topValue: Double?, topDigits: String?): String? {
         val uri = currentUri ?: return "No hay foto en este paso"
         return try {
-            val photo = Store.savePhoto(ctx, data, uri, topValue, topDigits)
+            val takenAt = photoTaken[index]?.takeIf { it.isNotBlank() }
+            val photo = Store.savePhoto(ctx, data, uri, topValue, topDigits, takenAt)
             val reading = Store.upsertReading(data, r, d.toString(), v, "photo", topValue, note.trim().ifEmpty { null }, photo.id)
             photo.meterId = m.id
             photo.registerId = r.id
@@ -968,6 +985,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 ocrTexts = emptyMap()
                 ocrRotations = emptyMap()
                 ocrFocus = emptyMap()
+                photoTaken = emptyMap()
                 ocrErrors = emptyMap()
                 savedCount = 0
                 notice = "Lote completado: $saved/$total lecturas guardadas y verificadas."
@@ -1035,6 +1053,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 ocrError = ocrErrors[index],
                                 rotation = ocrRotations[index] ?: 0,
                                 defaultMeterId = meter?.id,
+                                photoTakenAt = photoTaken[index]?.takeIf { it.isNotBlank() },
                                 onConfirm = { mid ->
                                     assigned = assigned + (index to mid)
                                     if (index + 1 < batch.size) {
@@ -1061,6 +1080,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 ocrError = ocrErrors[index],
                                 rotation = ocrRotations[index] ?: 0,
                                 assignedMeterId = assigned[index],
+                                photoTakenAt = photoTaken[index]?.takeIf { it.isNotBlank() },
                                 focus = ocrFocus[index] ?: PhotoFocus(0.5f, 0.62f, 2f),
                                 onSave = { m, r, d, v, note, topValue, topDigits -> saveCurrent(m, r, d, v, note, topValue, topDigits) },
                                 onCancel = { cancelBatch() },
@@ -1318,6 +1338,34 @@ private fun dateFromName(name: String): LocalDate? {
     }
 }
 
+/** Parse an EXIF "yyyy:MM:dd HH:mm:ss" value into an ISO local datetime string. */
+private fun parseExifDateTime(raw: String?): String? {
+    val t = raw?.trim().orEmpty()
+    val m = Regex("(\\d{4}):(\\d{2}):(\\d{2})[ T](\\d{2}):(\\d{2}):(\\d{2})").find(t) ?: return null
+    return try {
+        val d = LocalDate.of(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt())
+        val time = java.time.LocalTime.of(m.groupValues[4].toInt(), m.groupValues[5].toInt(), m.groupValues[6].toInt())
+        java.time.LocalDateTime.of(d, time).toString() + if (java.time.LocalDateTime.of(d, time).second == 0 && java.time.LocalDateTime.of(d, time).toString().length == 16) ":00" else ""
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** Read the date/time the photo was taken from EXIF (DateTimeOriginal → DateTimeDigitized → DateTime). */
+private fun photoTakenDateTime(ctx: Context, uri: Uri): String? {
+    try {
+        ctx.contentResolver.openInputStream(uri)?.use { input ->
+            val exif = ExifInterface(input)
+            val raw = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+            return parseExifDateTime(raw)
+        }
+    } catch (_: Exception) {
+    }
+    return null
+}
+
 @Composable
 private fun BatchAssignStep(
     data: AppData,
@@ -1329,6 +1377,7 @@ private fun BatchAssignStep(
     ocrError: String?,
     rotation: Int,
     defaultMeterId: Long?,
+    photoTakenAt: String? = null,
     onConfirm: (Long) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -1343,7 +1392,8 @@ private fun BatchAssignStep(
     Column(Modifier.fillMaxWidth()) {
         PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(assignPreviewH), PhotoFocus(0.5f, 0.45f, 1f))
         Spacer(Modifier.height(4.dp))
-        Mono("Foto ${index + 1} de $total" + (if (rotation != 0) " · corregida ${rotation}° para OCR" else "") + " · pellizca/arrastra para zoom", color = Muted, size = 11)
+        val takenLabel = photoTakenAt?.substringBefore('T')?.let { " · fecha $it" } ?: ""
+        Mono("Foto ${index + 1} de $total" + takenLabel + (if (rotation != 0) " · corregida ${rotation}° para OCR" else "") + " · pellizca/arrastra para zoom", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Elige el medidor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(6.dp))
         Mono("Serie detectada por OCR", color = Accent, size = 12, bold = true)
@@ -1435,7 +1485,7 @@ private fun AddMeterFromBatchDialog(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Mono("Serie detectada por OCR (revísala; el prefijo CFE es opcional):", color = Muted, size = 11)
                 Mono(suggestion.ifBlank { "(sin sugerencia; escribe la serie)" }, color = Accent, size = 12, bold = true, modifier = Modifier.padding(bottom = 6.dp))
-                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text("Nombre") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text(tr("Nombre")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
                 Mono("Tipo", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -1450,7 +1500,7 @@ private fun AddMeterFromBatchDialog(
                         if (decimals == "0") decimals = "3"
                     }
                 }
-                OutlinedTextField(value = serial, onValueChange = { serial = it; error = null }, label = { Text("Serie (con o sin CFE)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = serial, onValueChange = { serial = it; error = null }, label = { Text(tr("Serie (con o sin CFE)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
                 Mono("Tipo de medidor", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -1466,7 +1516,7 @@ private fun AddMeterFromBatchDialog(
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     for (g in meterGroupOptions(data.meters)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
                 }
-                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notas (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text(tr("Notas (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
             }
         },
@@ -1506,6 +1556,7 @@ private fun BatchVerifyStep(
     ocrError: String?,
     rotation: Int,
     assignedMeterId: Long?,
+    photoTakenAt: String? = null,
     focus: PhotoFocus,
     onSave: (Meter, Register, LocalDate, Double, String, Double?, String?) -> String?,
     onCancel: () -> Unit,
@@ -1518,7 +1569,8 @@ private fun BatchVerifyStep(
     var registerId by remember(index) { mutableStateOf(initialMeter?.let { Store.defaultRegister(it)?.id } ?: -1L) }
     val formMeter = active.firstOrNull { it.id == meterId } ?: initialMeter
     val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
-    var date by remember(index) { mutableStateOf((dateFromName(initialName) ?: today).toString()) }
+    val exifDate = photoTakenAt?.substringBefore('T')?.let { parseDateLoose(it) }
+    var date by remember(index) { mutableStateOf((exifDate ?: dateFromName(initialName) ?: today).toString()) }
     var value by remember(index) { mutableStateOf("") }
     var note by remember(index) { mutableStateOf("") }
     var valueTouched by remember(index) { mutableStateOf(false) }
@@ -1573,11 +1625,11 @@ private fun BatchVerifyStep(
                 }
             }
         }
-        OutlinedTextField(value = date, onValueChange = { date = it; valueTouched = false; error = null }, label = { Text("Fecha (AAAA-MM-DD)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = date, onValueChange = { date = it; valueTouched = false; error = null }, label = { Text(tr("Fecha (AAAA-MM-DD)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(value = value, onValueChange = { value = it; valueTouched = true; error = null }, label = { Text(if (formMeter?.kind == "water") "Valor (m³)" else "Valor (kWh)") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = value, onValueChange = { value = it; valueTouched = true; error = null }, label = { Text(tr(if (formMeter?.kind == "water") "Valor (m³)" else "Valor (kWh)")) }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Nota (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text(tr("Nota (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
         if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth()) {
@@ -1650,8 +1702,24 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
         }
     }
 
+    val currentLang = appLanguage
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
         if (message != null) Panel("Aviso") { Mono(message ?: "", color = Green, size = 12) }
+        Panel("Idioma") {
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                Chip("Español", currentLang == "es") {
+                    if (currentLang != "es") { setLanguage(ctx, "es"); message = null }
+                }
+                Chip("English", currentLang == "en") {
+                    if (currentLang != "en") { setLanguage(ctx, "en"); message = null }
+                }
+            }
+            Mono(
+                if (currentLang == "en") "The whole interface switches immediately and is saved on this device."
+                else "Toda la interfaz cambia al instante y se guarda en este dispositivo.",
+                color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp),
+            )
+        }
         Panel("Datos") {
             Mono("${data.meters.count { !it.archived }} medidores activos · ${data.meters.sumOf { it.registers.sumOf { r -> r.readings.size } }} lecturas · ${data.photos.size} fotos", color = Fg, size = 12, bold = true)
             Mono("Almacenamiento privado de la app (sin servidor). Las fotos de auditoría se purgan a los 90 días; las lecturas se conservan.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
@@ -1735,9 +1803,9 @@ fun AddMeterDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Un
                     Chip("Electricidad", kind == "electricity") { kind = "electricity"; if (meterType == "mechanical") meterType = "digital"; if (decimals == "3") decimals = "0" }
                     Chip("Agua", kind == "water") { kind = "water"; if (meterType == "digital" || meterType == "bidirectional") meterType = "mechanical"; if (decimals == "0") decimals = "3" }
                 }
-                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text("Nombre") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text(tr("Nombre")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
-                OutlinedTextField(value = serial, onValueChange = { serial = it }, label = { Text("Serie (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = serial, onValueChange = { serial = it }, label = { Text(tr("Serie (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
                 Mono("Grupo / ubicación", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -1751,7 +1819,7 @@ fun AddMeterDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Un
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     for (d in listOf("0", "1", "2", "3")) Chip(d, decimals == d) { decimals = d }
                 }
-                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notas (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text(tr("Notas (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
             }
         },
@@ -1793,7 +1861,7 @@ fun AddTargetDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> U
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     for ((k, lbl) in listOf("daily" to "Diario", "weekly" to "Semanal", "monthly" to "Mensual", "cycle" to "Ciclo")) Chip(lbl, period == k) { period = k }
                 }
-                OutlinedTextField(value = amount, onValueChange = { amount = it; error = null }, label = { Text("Límite") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = amount, onValueChange = { amount = it; error = null }, label = { Text(tr("Límite")) }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
                 if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
             }
         },

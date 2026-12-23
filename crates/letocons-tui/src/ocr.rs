@@ -789,6 +789,140 @@ pub fn candidate_is_valid(c: &OcrCandidate, previous: Option<f64>, days: i64) ->
     validity(c, previous, days).0
 }
 
+
+// ------------------------------------------------------------------ EXIF capture date (JPEG/TIFF)
+
+fn exif_u16(b: &[u8], off: usize, le: bool) -> Option<u16> {
+    let s = b.get(off..off + 2)?;
+    Some(if le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
+}
+
+fn exif_u32(b: &[u8], off: usize, le: bool) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(if le { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } else { u32::from_be_bytes([s[0], s[1], s[2], s[3]]) })
+}
+
+fn exif_ifd_entry(b: &[u8], dir_off: usize, le: bool, tag: u16) -> Option<usize> {
+    let count = exif_u16(b, dir_off, le)? as usize;
+    if count > 1024 {
+        return None;
+    }
+    for i in 0..count {
+        let e = dir_off.checked_add(2 + i * 12)?;
+        if exif_u16(b, e, le)? == tag {
+            return Some(e);
+        }
+    }
+    None
+}
+
+fn exif_entry_ascii(b: &[u8], entry_off: usize, le: bool) -> Option<String> {
+    let typ = exif_u16(b, entry_off + 2, le)?;
+    if typ != 2 {
+        return None;
+    }
+    let count = exif_u32(b, entry_off + 4, le)? as usize;
+    if count == 0 || count > 128 {
+        return None;
+    }
+    let start = if count <= 4 { entry_off + 8 } else { exif_u32(b, entry_off + 8, le)? as usize };
+    let raw = b.get(start..start.checked_add(count)?)?;
+    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    Some(String::from_utf8_lossy(&raw[..end]).trim().to_string())
+}
+
+fn exif_ifd_datetime(b: &[u8], dir_off: usize, le: bool, tag: u16) -> Option<String> {
+    let e = exif_ifd_entry(b, dir_off, le, tag)?;
+    let s = exif_entry_ascii(b, e, le)?;
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn parse_tiff_datetime(b: &[u8]) -> Option<String> {
+    if b.len() < 8 {
+        return None;
+    }
+    let le = match &b[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if exif_u16(b, 2, le)? != 42 {
+        return None;
+    }
+    let ifd0 = exif_u32(b, 4, le)? as usize;
+    let mut original: Option<String> = None;
+    let mut digitized: Option<String> = None;
+    let mut fallback: Option<String> = None;
+    if let Some(e) = exif_ifd_entry(b, ifd0, le, 0x8769) {
+        if let Some(ptr) = exif_u32(b, e + 8, le) {
+            let ptr = ptr as usize;
+            original = exif_ifd_datetime(b, ptr, le, 0x9003);
+            digitized = exif_ifd_datetime(b, ptr, le, 0x9004);
+        }
+    }
+    if let Some(e) = exif_ifd_entry(b, ifd0, le, 0x0132) {
+        fallback = exif_entry_ascii(b, e, le);
+    }
+    original.filter(|s| !s.is_empty())
+        .or_else(|| digitized.filter(|s| !s.is_empty()))
+        .or_else(|| fallback.filter(|s| !s.is_empty()))
+}
+
+fn parse_exif_bytes(bytes: &[u8]) -> Option<String> {
+    // JPEG: walk segments until SOS/EOI looking for APP1 "Exif\0\0".
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = bytes[i + 1];
+            if marker == 0xFF {
+                i += 1;
+                continue;
+            }
+            if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if len < 2 || i + 2 + len > bytes.len() {
+                break;
+            }
+            let seg = &bytes[i + 4..i + 2 + len];
+            if marker == 0xE1 && seg.len() >= 6 && &seg[..6] == b"Exif\0\0" {
+                if let Some(dt) = parse_tiff_datetime(&seg[6..]) {
+                    return Some(dt);
+                }
+            }
+            i += 2 + len;
+        }
+        return None;
+    }
+    // Bare TIFF.
+    parse_tiff_datetime(bytes)
+}
+
+/// Date/time the photo was taken from EXIF (`DateTimeOriginal` → `DateTimeDigitized` → `DateTime`).
+pub fn photo_taken_datetime(path: &Path) -> Option<chrono::NaiveDateTime> {
+    let bytes = std::fs::read(path).ok()?;
+    let raw = parse_exif_bytes(&bytes)?;
+    chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y:%m:%d %H:%M:%S").ok()
+}
+
+pub fn photo_taken_date(path: &Path) -> Option<chrono::NaiveDate> {
+    photo_taken_datetime(path).map(|dt| dt.date())
+}
+
+/// ISO local datetime (`YYYY-MM-DDTHH:MM:SS`) for the photo audit `taken_at` column.
+pub fn photo_taken_iso(path: &Path) -> Option<String> {
+    photo_taken_datetime(path).map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,5 +965,39 @@ mod tests {
         assert_eq!(rotate_gray(&img, 180).dimensions(), (6, 2));
         assert_eq!(rotate_gray(&img, 270).dimensions(), (2, 6));
         assert_eq!(rotate_gray(&img, 360).dimensions(), (6, 2));
+    }
+
+    #[test]
+    fn exif_datetime_original_reads_from_jpeg_app1() {
+        // Minimal little-endian TIFF: IFD0 -> ExifIFD -> DateTimeOriginal.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes()); // ExifIFD at 26
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // Exif IFD: 1 entry
+        tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        tiff.extend_from_slice(&20u32.to_le_bytes());
+        tiff.extend_from_slice(&44u32.to_le_bytes()); // string at 44
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 44);
+        tiff.extend_from_slice(b"2026:12:14 16:49:28\0");
+        let dt = parse_tiff_datetime(&tiff).unwrap();
+        assert_eq!(dt, "2026:12:14 16:49:28");
+        let mut jpeg = vec![0xFF, 0xD8];
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        jpeg.push(0xFF);
+        jpeg.push(0xE1);
+        jpeg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&payload);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(parse_exif_bytes(&jpeg).unwrap(), "2026:12:14 16:49:28");
     }
 }

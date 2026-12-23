@@ -1,6 +1,7 @@
 //! Rendering for the btop-style TUI.
 
 use crate::app::*;
+use crate::i18n;
 use crate::theme::{luminance, mix, Theme};
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use letocons_core::analysis::*;
@@ -70,18 +71,45 @@ fn put(buf: &mut Buffer, area: Rect, x: u16, y: u16, text: &str, style: Style) {
     if max == 0 {
         return;
     }
-    let s = clip(text, max);
+    let translated = i18n::tr(text);
+    let s = clip(&translated, max);
     buf.set_string(x, y, s, style);
+}
+
+/// Translate every span of a paragraph's text while preserving styles.
+fn tr_text<'a, T: Into<Text<'a>>>(t: T) -> Text<'static> {
+    let text: Text<'a> = t.into();
+    let style = text.style;
+    let lines: Vec<Line<'static>> = text
+        .lines
+        .into_iter()
+        .map(|line| {
+            let style_line = line.style;
+            let alignment = line.alignment;
+            let spans: Vec<Span<'static>> = line
+                .spans
+                .into_iter()
+                .map(|sp| Span::styled(i18n::tr(&sp.content), sp.style))
+                .collect();
+            let mut l = Line::from(spans).style(style_line);
+            if let Some(a) = alignment {
+                l = l.alignment(a);
+            }
+            l
+        })
+        .collect();
+    Text::from(lines).style(style)
 }
 
 fn panel<'a>(title: impl Into<String>, t: &'a Theme, active: bool) -> Block<'a> {
     let c = if active { t.accent } else { t.border };
     let tc = if active { t.accent } else { t.highlight };
+    let title = i18n::tr(&title.into());
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c).bg(t.bg))
-        .title(Span::styled(format!(" {} ", title.into()), Style::default().fg(tc).bg(t.bg).add_modifier(Modifier::BOLD)))
+        .title(Span::styled(format!(" {} ", title), Style::default().fg(tc).bg(t.bg).add_modifier(Modifier::BOLD)))
         .style(Style::default().fg(t.fg).bg(t.bg))
 }
 
@@ -188,7 +216,7 @@ fn render_grid(frame: &mut Frame, area: Rect, t: &Theme, grid: &BrailleGrid) {
         }
         lines.push(Line::from(spans));
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)), area);
+    frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)), area);
 }
 
 /// Draw a braille chart with a y-axis label column and an x-axis label row.
@@ -203,7 +231,7 @@ fn draw_chart(
 ) {
     let t = app.theme();
     if area.width < 14 || area.height < 3 {
-        let p = Paragraph::new(Span::styled("  (espacio insuficiente para la gráfica)", fg(t, t.muted))).style(Style::default().bg(t.bg));
+        let p = Paragraph::new(tr_text(Span::styled("  (espacio insuficiente para la gráfica)", fg(t, t.muted)))).style(Style::default().bg(t.bg));
         frame.render_widget(p, area);
         return;
     }
@@ -263,6 +291,29 @@ fn draw_chart(
 
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
+        let mut protected: Vec<String> = Vec::new();
+        for m in self.db.list_meters(true).unwrap_or_default() {
+            protected.push(m.name.clone());
+            if let Some(s) = m.serial { protected.push(s); }
+            if let Some(l) = m.location { protected.push(l); }
+        }
+        for p in self.db.list_photos().unwrap_or_default() {
+            protected.push(p.original_name);
+        }
+        for p in [
+            self.paths.data_dir.to_string_lossy().to_string(),
+            self.paths.db_path.to_string_lossy().to_string(),
+            self.paths.photos_dir.to_string_lossy().to_string(),
+            self.paths.config_path.to_string_lossy().to_string(),
+            self.config.backup_dir.clone().unwrap_or_default(),
+        ] {
+            protected.push(p);
+        }
+        if let Some(b) = &self.batch {
+            for p in &b.paths { protected.push(p.clone()); }
+        }
+        if !self.photo_input.trim().is_empty() { protected.push(self.photo_input.clone()); }
+        i18n::set_protected(protected);
         let area = frame.area();
         let t = self.theme().clone();
         frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), area);
@@ -271,7 +322,7 @@ impl App {
                 "letocons necesita una terminal de al menos 72×20 (actual {}×{}).\nAmplía la ventana o pulsa q para salir.",
                 area.width, area.height
             );
-            let p = Paragraph::new(msg).style(Style::default().fg(t.fg).bg(t.bg)).wrap(Wrap { trim: true }).alignment(Alignment::Center);
+            let p = Paragraph::new(tr_text(msg)).style(Style::default().fg(t.fg).bg(t.bg)).wrap(Wrap { trim: true }).alignment(Alignment::Center);
             frame.render_widget(p, area);
             return;
         }
@@ -289,7 +340,7 @@ impl App {
             spans.push(Span::raw(" ".repeat(area.width as usize - left_w - right_w)));
             spans.push(Span::styled(right, fg(&t, t.muted)));
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(t.bg)), header);
+        frame.render_widget(Paragraph::new(tr_text(Line::from(spans))).style(Style::default().bg(t.bg)), header);
 
         // Tabs (row 1).
         let tab_row = Rect { x: area.x, y: area.y + 1, width: area.width, height: 1 };
@@ -316,7 +367,7 @@ impl App {
             tabs.push(Span::styled(label, style));
             x += w;
         }
-        frame.render_widget(Paragraph::new(Line::from(tabs)).style(Style::default().bg(t.bg)), tab_row);
+        frame.render_widget(Paragraph::new(tr_text(Line::from(tabs))).style(Style::default().bg(t.bg)), tab_row);
 
         let footer_h = 1u16;
         let main = Rect {
@@ -375,7 +426,7 @@ impl App {
             Screen::Targets => " ↑↓ elegir · a nueva meta · e editar · d borrar · ? ayuda".into(),
             Screen::Photos => " Arrastra varias fotos o una carpeta · Alt+Enter otra línea · Enter analizar lote · Esc volver · Ctrl+U limpiar".into(),
             Screen::Import => " Pega/arrastra CSV/Excel y Enter para previsualizar · Esc volver · Ctrl+U limpiar".into(),
-            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
+            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · l idioma · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
         }
     }
 
@@ -394,7 +445,7 @@ impl App {
         frame.render_widget(block, list_area);
         self.meter_hits.clear();
         if meters.is_empty() {
-            let p = Paragraph::new("Sin medidores.\nVe a Medidores (4) y pulsa a.").style(fg(&t, t.muted));
+            let p = Paragraph::new(tr_text("Sin medidores.\nVe a Medidores (4) y pulsa a.")).style(fg(&t, t.muted));
             frame.render_widget(p, li);
         } else {
             let visible = li.height as usize;
@@ -431,7 +482,7 @@ impl App {
             let block = panel("Resumen", &t, true);
             let ri = inner(cols[1]);
             frame.render_widget(block, cols[1]);
-            frame.render_widget(Paragraph::new("Aún no hay medidores. Pulsa 4 para ir a Medidores y crea el primero con a.").style(fg(&t, t.muted)).wrap(Wrap { trim: true }), ri);
+            frame.render_widget(Paragraph::new(tr_text("Aún no hay medidores. Pulsa 4 para ir a Medidores y crea el primero con a.")).style(fg(&t, t.muted)).wrap(Wrap { trim: true }), ri);
             return;
         };
         let regs = self.db.list_registers(meter.id).unwrap_or_default();
@@ -602,7 +653,7 @@ impl App {
         let any = vals.iter().any(|v| v.is_some());
         if !any {
             let msg = "Aún no hay consumo calculable.\nNecesitas al menos dos lecturas del registro para ver la gráfica.";
-            frame.render_widget(Paragraph::new(msg).style(fg(&t, t.muted)).alignment(Alignment::Center).wrap(Wrap { trim: true }), ci);
+            frame.render_widget(Paragraph::new(tr_text(msg)).style(fg(&t, t.muted)).alignment(Alignment::Center).wrap(Wrap { trim: true }), ci);
         } else {
             let max_v = vals.iter().filter_map(|v| *v).fold(0.0f64, f64::max).max(0.001);
             let xlabels = vec![
@@ -647,7 +698,7 @@ impl App {
         if lines.is_empty() {
             lines.push(Line::from(Span::styled("Sin alertas. Lecturas y metas en orden.", fg(&t, t.ok))));
         }
-        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), ai);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), ai);
     }
 
     // ================================================================ CHARTS
@@ -759,7 +810,7 @@ impl App {
             Span::styled(format!("{} → {}", labels.first().cloned().unwrap_or_default(), labels.last().cloned().unwrap_or_default()), fg(&t, t.fg)),
             Span::styled("  ·  ←→ mover, Inicio = hoy", fg(&t, t.muted)),
         ]);
-        frame.render_widget(Paragraph::new(Text::from(vec![c1, c2])).style(Style::default().bg(t.bg)), ctrl_area);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(vec![c1, c2]))).style(Style::default().bg(t.bg)), ctrl_area);
 
         // Chart + calendar.
         let mid = rows[1];
@@ -780,7 +831,7 @@ impl App {
         let all_none = chart_series.iter().all(|s| s.values.iter().all(|v| v.is_none()));
         if all_none || chart_series.is_empty() {
             let msg = "Sin datos en esta ventana.\nAñade lecturas o mueve la ventana con ← → (Inicio vuelve a hoy).";
-            frame.render_widget(Paragraph::new(msg).style(fg(&t, t.muted)).alignment(Alignment::Center).wrap(Wrap { trim: true }), ci);
+            frame.render_widget(Paragraph::new(tr_text(msg)).style(fg(&t, t.muted)).alignment(Alignment::Center).wrap(Wrap { trim: true }), ci);
         } else {
             let max_v = chart_series.iter().flat_map(|s| s.values.iter().filter_map(|v| *v)).fold(0.0f64, f64::max).max(0.001);
             let series: Vec<Vec<Option<f64>>> = chart_series.iter().map(|s| s.values.clone()).collect();
@@ -843,7 +894,7 @@ impl App {
         } else {
             lines.push(Line::from(Span::styled("Sin datos.", fg(&t, t.muted))));
         }
-        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), si);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), si);
     }
 
     fn draw_calendar(&self, frame: &mut Frame, area: Rect, t: &Theme, reg_id: Option<i64>, anchor: NaiveDate, kind: MeterKind) {
@@ -877,7 +928,7 @@ impl App {
         for d in ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"] {
             header.push(Span::styled(format!("{:<4}", clip(d, 3)), fg(t, t.muted)));
         }
-        frame.render_widget(Paragraph::new(Line::from(header)).style(Style::default().bg(t.bg)), Rect { x: ci.x, y: ci.y, width: ci.width.min(28), height: 1 });
+        frame.render_widget(Paragraph::new(tr_text(Line::from(header))).style(Style::default().bg(t.bg)), Rect { x: ci.x, y: ci.y, width: ci.width.min(28), height: 1 });
         let mut cells: Vec<(u32, NaiveDate, Option<f64>, bool)> = Vec::new();
         for i in 0..days {
             let date = first + Duration::days(i as i64);
@@ -915,7 +966,8 @@ impl App {
                     st = st.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                 }
                 if x + 4 <= ci.x + ci.width {
-                    frame.buffer_mut().set_string(x, y, text, st);
+                    let text = i18n::tr(&text);
+                    frame.buffer_mut().set_string(x, y, &text, st);
                 }
             }
         }
@@ -928,7 +980,7 @@ impl App {
                 spans.push(Span::styled("  ", Style::default().bg(bg)));
             }
             spans.push(Span::styled(format!(" máx {} {}", fmt_qty(max_val, decimals_for(kind)), kind.default_unit()), fg(t, t.muted)));
-            frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(t.bg)), Rect { x: ci.x, y: ly, width: ci.width, height: 1 });
+            frame.render_widget(Paragraph::new(tr_text(Line::from(spans))).style(Style::default().bg(t.bg)), Rect { x: ci.x, y: ly, width: ci.width, height: 1 });
         }
     }
 
@@ -1305,7 +1357,7 @@ impl App {
             }
             None => lines.push(Line::from(Span::styled("Sin tarifa. Pulsa t para crear una.", bold(&t, t.warn)))),
         }
-        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), ti);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), ti);
 
         // Current cycle cost panel.
         frame.render_widget(panel("Costo del ciclo actual", &t, false), top[1]);
@@ -1347,7 +1399,7 @@ impl App {
                 false
             }
         };
-        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), bi);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), bi);
 
         // Bottom: billing periods + daily cost chart.
         let bottom = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(46), Constraint::Percentage(54)]).split(rows[1]);
@@ -1368,7 +1420,7 @@ impl App {
             }
         }
         plines.push(Line::from(Span::styled("El fin es exclusivo (inicio incluido, fin no incluido), como en un recibo.", fg(&t, t.muted))));
-        frame.render_widget(Paragraph::new(Text::from(plines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), pi);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(plines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), pi);
 
         let chart_area = bottom[1];
         frame.render_widget(panel("Costo diario del ciclo (energía + IVA − crédito)", &t, false), chart_area);
@@ -1383,10 +1435,10 @@ impl App {
                 let labels = vec![fmt_dm(c.start).to_string(), fmt_dm(end).to_string()];
                 draw_chart(frame, ci, self, &[vals], &labels, ChartMode::Bars, nice_max(max_v * 1.05));
             } else {
-                frame.render_widget(Paragraph::new("Sin costos diarios aún en este ciclo.").style(fg(&t, t.muted)), ci);
+                frame.render_widget(Paragraph::new(tr_text("Sin costos diarios aún en este ciclo.")).style(fg(&t, t.muted)), ci);
             }
         } else {
-            frame.render_widget(Paragraph::new("Configura una tarifa para ver costos.").style(fg(&t, t.muted)), ci);
+            frame.render_widget(Paragraph::new(tr_text("Configura una tarifa para ver costos.")).style(fg(&t, t.muted)), ci);
         }
         let _ = cycle_usage_known;
     }
@@ -1401,7 +1453,7 @@ impl App {
         let ti = inner(rows[0]);
         if statuses.is_empty() {
             frame.render_widget(
-                Paragraph::new("Sin metas todavía.\nPulsa a para crear una: consumo o costo, diario/semanal/mensual/ciclo.\nSe avisa al 90% (atención) y al 100% (excedida) con notificación de escritorio.")
+                Paragraph::new(tr_text("Sin metas todavía.\nPulsa a para crear una: consumo o costo, diario/semanal/mensual/ciclo.\nSe avisa al 90% (atención) y al 100% (excedida) con notificación de escritorio."))
                     .style(fg(&t, t.muted))
                     .wrap(Wrap { trim: true }),
                 ti,
@@ -1446,9 +1498,9 @@ impl App {
                 spans.push(Span::styled("░".repeat(bar_w.saturating_sub(filled)), Style::default().fg(t.muted).bg(base_bg)));
                 spans.push(Span::styled(format!("  {} → {}", fmt_dm(s.period_start), fmt_date_es(s.period_end)), Style::default().fg(t.muted).bg(base_bg)));
                 let line2 = Line::from(spans);
-                frame.render_widget(Paragraph::new(line1).style(Style::default().bg(base_bg)), Rect { x: ti.x, y, width: ti.width, height: 1 });
+                frame.render_widget(Paragraph::new(tr_text(line1)).style(Style::default().bg(base_bg)), Rect { x: ti.x, y, width: ti.width, height: 1 });
                 if y + 1 < ti.y + ti.height {
-                    frame.render_widget(Paragraph::new(line2).style(Style::default().bg(base_bg)), Rect { x: ti.x, y: y + 1, width: ti.width, height: 1 });
+                    frame.render_widget(Paragraph::new(tr_text(line2)).style(Style::default().bg(base_bg)), Rect { x: ti.x, y: y + 1, width: ti.width, height: 1 });
                 }
                 y += per_item;
             }
@@ -1467,9 +1519,9 @@ impl App {
                 Line::from(Span::styled(format!("Periodo: {} → {} · meta {} · registro {}", fmt_date_es(s.period_start), fmt_date_es(s.period_end), s.target.period.label(), s.register_name), fg(&t, t.muted))),
                 Line::from(Span::styled("Las metas de costo usan la tarifa del medidor y el cargo fijo del ciclo; las de consumo suman solo ese registro.", fg(&t, t.muted))),
             ];
-            frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), di);
+            frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), di);
         } else {
-            frame.render_widget(Paragraph::new("Crea metas para vigilar tu consumo o tu gasto.").style(fg(&t, t.muted)), di);
+            frame.render_widget(Paragraph::new(tr_text("Crea metas para vigilar tu consumo o tu gasto.")).style(fg(&t, t.muted)), di);
         }
     }
 
@@ -1491,7 +1543,7 @@ impl App {
             Line::from(Span::styled("Medidores analógicos y series no reconocidas: eliges el medidor y capturas el valor manualmente. Nada se guarda sin tu confirmación.", fg(&t, t.muted))),
             Line::from(Span::styled("Las fotos originales se guardan como auditoría 90 días en data/photos y en el respaldo. HEIC/HEIF requiere ImageMagick; OCR requiere tesseract.", fg(&t, t.muted))),
         ];
-        frame.render_widget(Paragraph::new(Text::from(help)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), hi);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(help))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), hi);
 
         let paths_count = self.photo_input.lines().filter(|l| !l.trim().is_empty()).count();
         let input_title = if paths_count > 0 { format!("Rutas del lote (archivos o carpeta) · {} línea(s)", paths_count) } else { "Rutas del lote (archivos o carpeta)".to_string() };
@@ -1529,7 +1581,7 @@ impl App {
         frame.render_widget(panel(format!("Fotos recientes · {} en archivo", recent.len()), &t, false), rows[2]);
         let ri = inner(rows[2]);
         if recent.is_empty() {
-            frame.render_widget(Paragraph::new("Aún no hay fotos guardadas. Las fotos confirmadas se guardan aquí como auditoría durante 90 días.").style(fg(&t, t.muted)).wrap(Wrap { trim: true }), ri);
+            frame.render_widget(Paragraph::new(tr_text("Aún no hay fotos guardadas. Las fotos confirmadas se guardan aquí como auditoría durante 90 días.")).style(fg(&t, t.muted)).wrap(Wrap { trim: true }), ri);
         } else {
             let mut lines: Vec<Line> = Vec::new();
             for p in recent.iter().take(ri.height as usize) {
@@ -1542,7 +1594,7 @@ impl App {
                     Span::styled(format!("  {}  ·  {}  ·  se purga {}{}", meter, fmt_num(p.byte_size as f64 / 1024.0, 0), purge, ocr), fg(&t, t.muted)),
                 ]));
             }
-            frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)), ri);
+            frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)), ri);
         }
     }
 
@@ -1565,7 +1617,7 @@ impl App {
             Line::from(Span::styled("Las lecturas existentes del mismo registro y fecha se actualizan. Se crea un respaldo automático después de importar.", fg(&t, t.muted))),
             Line::from(Span::styled("Paquetes de Android (.letocons.zip): Ajustes (9) → i. Exportar CSV/paquete: Ajustes → e / z.", fg(&t, t.muted))),
         ];
-        frame.render_widget(Paragraph::new(Text::from(help)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), hi);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(help))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), hi);
         frame.render_widget(panel("Archivo a importar", &t, true), rows[1]);
         let ii = inner(rows[1]);
         let shown = if self.import_input.is_empty() {
@@ -1574,7 +1626,7 @@ impl App {
             Span::styled(clip(&self.import_input, ii.width as usize), Style::default().fg(t.sel_fg).bg(t.sel_bg).add_modifier(Modifier::BOLD))
         };
         let line = Line::from(vec![Span::styled("▸ ", bold(&t, t.accent)), shown]);
-        frame.render_widget(Paragraph::new(line).style(Style::default().bg(t.bg)), ii);
+        frame.render_widget(Paragraph::new(tr_text(line)).style(Style::default().bg(t.bg)), ii);
         if self.import_input.is_empty() {
             frame.set_cursor_position((ii.x + 2, ii.y));
         } else {
@@ -1588,7 +1640,7 @@ impl App {
             "Después de previsualizar verás cuántas lecturas se importarán y qué medidores/registros se crearían.".into(),
         ];
         let l: Vec<Line> = lines.into_iter().map(|s| Line::from(Span::styled(s, fg(&t, t.muted)))).collect();
-        frame.render_widget(Paragraph::new(Text::from(l)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), si);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(l))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), si);
     }
 
     // ================================================================ SETTINGS
@@ -1601,7 +1653,7 @@ impl App {
         let m_count = self.meters().len();
         let r_count = self.db.list_all_readings().unwrap_or_default().len();
         let p_count = self.db.list_photos().unwrap_or_default().len();
-        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(11), Constraint::Min(8)]).split(i);
+        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(12), Constraint::Min(8)]).split(i);
         let kv = |k: &str, v: String| -> Line<'static> {
             Line::from(vec![Span::styled(format!("  {:<26}", k), fg(&t, t.muted)), Span::styled(v, fg(&t, t.fg))])
         };
@@ -1620,9 +1672,10 @@ impl App {
             ]),
             kv("Snapshots", format!("{} guardados · se conservan {} (k)  [c respaldar ahora]", self.fmt_backup_count(), if self.config.backup_keep == 0 { "todos".into() } else { self.config.backup_keep.to_string() })),
             kv("Avisos de escritorio", format!("{}  (t cambia)  ·  faltantes, metas y saltos anómalos", if self.config.notifications { "activados" } else { "desactivados" })),
+            kv("Idioma", format!("{}  (l cambia: Español / English)", crate::i18n::language_display())),
             kv("Retención de fotos", format!("90 días · purgar ahora con p  ({} en archivo)", p_count)),
         ];
-        frame.render_widget(Paragraph::new(Text::from(info)).style(Style::default().bg(t.bg)), rows[0]);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(info))).style(Style::default().bg(t.bg)), rows[0]);
         let actions = vec![
             Line::from(Span::styled("Acciones e intercambio", bold(&t, t.accent))),
             Line::from(Span::styled("  c  Crear un respaldo ahora (snapshot SQLite + fotos nuevas)", fg(&t, t.fg))),
@@ -1634,7 +1687,7 @@ impl App {
             Line::from(Span::styled("Cada cambio confirmado crea un snapshot en la carpeta de respaldo; las fotos nuevas se copian una vez y se purgan también a los 90 días.", fg(&t, t.muted))),
             Line::from(Span::styled("El servicio systemd `letocons-remind.timer` ejecuta `letocons remind` a diario y avisa si faltan 2+ días de lectura.", fg(&t, t.muted))),
         ];
-        frame.render_widget(Paragraph::new(Text::from(actions)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), rows[1]);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(actions))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), rows[1]);
     }
 
     // ================================================================ OVERLAYS
@@ -1659,7 +1712,7 @@ impl App {
                         Span::styled(" cancelar", fg(&t, t.muted)),
                     ]),
                 ];
-                frame.render_widget(Paragraph::new(Text::from(text)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), pi);
+                frame.render_widget(Paragraph::new(tr_text(Text::from(text))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), pi);
             }
             Overlay::ImportConfirm { path, report } => self.draw_import_confirm(frame, area, path, report, None, &t),
             Overlay::BundleConfirm { path, report } => self.draw_import_confirm(frame, area, path, &ImportReport::default(), Some(report), &t),
@@ -1670,7 +1723,7 @@ impl App {
                 frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
                 frame.render_widget(panel(title.clone(), &t, true), pop);
                 let pi = inner(pop);
-                frame.render_widget(Paragraph::new(body.clone()).style(fg(&t, t.fg)).wrap(Wrap { trim: true }), pi);
+                frame.render_widget(Paragraph::new(tr_text(body.clone())).style(fg(&t, t.fg)).wrap(Wrap { trim: true }), pi);
             }
             Overlay::Photo(pc) => self.draw_photo_confirm(frame, area, pc, &t),
             Overlay::Assign(ac) => self.draw_assign_overlay(frame, area, ac, &t),
@@ -1897,7 +1950,7 @@ impl App {
             Span::styled("Esc / n", bold(t, t.warn)),
             Span::styled(" cancelar", fg(t, t.muted)),
         ]));
-        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), pi);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), pi);
     }
 
     fn draw_help(&self, frame: &mut Frame, area: Rect, t: &Theme) {
@@ -1953,7 +2006,7 @@ impl App {
                 "  Alt+Enter añade otra línea de ruta · Ctrl+U limpia · Esc cancela el lote (las lecturas ya guardadas se conservan)",
                 "Importar: ruta CSV/Excel → Enter → previsualiza → Enter/y aplica",
                 "Ajustes: b carpeta respaldo · k conservar · t notificaciones · c respaldar",
-                "         e exportar CSV · z exportar paquete Android · i importar paquete · p purgar fotos",
+                "         e exportar CSV · z exportar paquete Android · i importar paquete · p purgar fotos · l idioma",
             ]),
             ("Cálculos", &[
                 "Consumo diario = diferencia entre lectura de hoy y la siguiente; huecos interpolados y marcados ~.",
@@ -1970,7 +2023,7 @@ impl App {
             lines.push(Line::from(""));
         }
         lines.push(Line::from(Span::styled("Cualquier tecla cierra la ayuda.", fg(t, t.muted))));
-        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), pi);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: false }), pi);
     }
 
     fn draw_photo_confirm(&self, frame: &mut Frame, area: Rect, pc: &PhotoConfirm, t: &Theme) {
@@ -2005,7 +2058,7 @@ impl App {
                 }
             }
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(t.bg)), Rect { x: pi.x, y, width: pi.width, height: 1 });
+        frame.render_widget(Paragraph::new(tr_text(Line::from(spans))).style(Style::default().bg(t.bg)), Rect { x: pi.x, y, width: pi.width, height: 1 });
         y += 1;
         put(
             frame.buffer_mut(),
@@ -2132,7 +2185,7 @@ fn tail_clip(s: &str, max: usize) -> String {
 fn draw_card(frame: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>, t: &Theme) {
     frame.render_widget(panel(title.to_string(), t, false), area);
     let i = inner(area);
-    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(t.bg)), i);
+    frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)), i);
 }
 
 fn bucket_start_of(d: NaiveDate, gran: Granularity) -> NaiveDate {

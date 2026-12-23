@@ -420,6 +420,7 @@ impl App {
             tab_hits: Vec::new(),
             meter_hits: Vec::new(),
         };
+        crate::i18n::set_language(&app.config.language);
         let seeded_now = if app.db.list_meters(true)?.is_empty() && !seed::is_seeded(&app.db) {
             let n = seed::seed_meters(&app.db)?;
             n > 0
@@ -1062,6 +1063,7 @@ impl App {
                 _ => {}
             },
             Screen::Settings => match key.code {
+                KeyCode::Char('l') => self.toggle_language(),
                 KeyCode::Char('b') => self.open_backup_dir_form(),
                 KeyCode::Char('k') => self.open_backup_keep_form(),
                 KeyCode::Char('t') => {
@@ -1521,7 +1523,9 @@ impl App {
                     .unwrap_or(0)
             });
         let filename = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let date = date_from_filename(filename).unwrap_or(self.today);
+        let date = ocr::photo_taken_date(Path::new(&path))
+            .or_else(|| date_from_filename(filename))
+            .unwrap_or(self.today);
         let mut pc = PhotoConfirm {
             path,
             ocr,
@@ -1782,7 +1786,8 @@ impl App {
         }
         let byte_size = std::fs::metadata(src).map(|m| m.len() as i64).unwrap_or(0);
         let filename = src.file_name().and_then(|s| s.to_str()).unwrap_or("foto").to_string();
-        let taken = date_from_filename(&filename).map(|d| format!("{d}T00:00:00"));
+        let taken = ocr::photo_taken_iso(src)
+            .or_else(|| date_from_filename(&filename).map(|d| format!("{d}T00:00:00")));
         let purge_after = (Utc::now() + Duration::days(90)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let top_value = pc.ocr.top().map(|c| c.value);
         let ocr_text = pc.ocr.top().map(|c| c.digits.clone());
@@ -3096,6 +3101,17 @@ impl App {
             ),
             action: ConfirmAction::DeleteReading { id: r.id, label: format!("{} {}", reg.name, r.reading_date) },
         });
+    }
+
+    pub fn toggle_language(&mut self) {
+        let next = if crate::i18n::is_en() { "es" } else { "en" };
+        self.config.language = next.to_string();
+        crate::i18n::set_language(next);
+        if let Err(e) = save_config(&self.paths.config_path, &self.config) {
+            self.toast(format!("No se pudo guardar la configuración: {e}"), ToastKind::Err);
+        }
+        let msg = format!("Idioma: {}", crate::i18n::language_display());
+        self.toast(msg, ToastKind::Info);
     }
 
     pub fn readings_desc(&self, register_id: i64) -> Vec<Reading> {

@@ -222,7 +222,7 @@ private fun SheetCellDialog(
         title = { Mono(title, color = Accent, size = 16, bold = true) },
         text = {
             Column {
-                OutlinedTextField(value = value, onValueChange = { value = it; error = null }, label = { Text(label) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = value, onValueChange = { value = it; error = null }, label = { Text(tr(label)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
             }
         },

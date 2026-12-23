@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">letocons</string>
+    <string name="widget_label">letocons · quick reading</string>
+    <string name="widget_description">Record a meter reading without opening the app</string>
+    <string name="widget_title">▌letocons</string>
+    <string name="widget_empty">Tap to record a reading</string>
+    <string name="widget_action">＋ Add reading</string>
+</resources>

@@ -343,7 +343,7 @@ object Store {
     }
 
     /** Copy the picked photo into the app's audit folder and register it. */
-    fun savePhoto(ctx: Context, data: AppData, uri: Uri, candidate: Double?, ocrText: String?): PhotoAsset {
+    fun savePhoto(ctx: Context, data: AppData, uri: Uri, candidate: Double?, ocrText: String?, takenAt: String? = null): PhotoAsset {
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("No se pudo leer la foto")
         val sha = sha256(bytes)
         val mime = ctx.contentResolver.getType(uri).orEmpty()
@@ -364,7 +364,7 @@ object Store {
             originalName = "foto_${LocalDate.now()}.$ext",
             storedPath = stored,
             sha256 = sha,
-            takenAt = now.toString().take(19),
+            takenAt = takenAt?.takeIf { it.isNotBlank() } ?: now.toString().take(19),
             importedAt = nowIso(),
             byteSize = bytes.size.toLong(),
             ocrText = ocrText,

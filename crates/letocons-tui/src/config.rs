@@ -13,6 +13,9 @@ pub struct Config {
     pub backup_keep: usize,
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// UI language: "es" (default) or "en".
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_keep() -> usize {
@@ -21,6 +24,9 @@ fn default_keep() -> usize {
 fn default_true() -> bool {
     true
 }
+fn default_language() -> String {
+    "es".to_string()
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -28,6 +34,7 @@ impl Default for Config {
             backup_dir: None,
             backup_keep: default_keep(),
             notifications: true,
+            language: default_language(),
         }
     }
 }
@@ -81,6 +88,11 @@ pub fn load_config(path: &Path, data_dir: &Path) -> Config {
             if cfg.backup_keep == 0 {
                 // 0 is a valid explicit value only if it was present; default otherwise.
                 cfg.backup_keep = cfg.backup_keep.max(0);
+            }
+            if !cfg.language.eq_ignore_ascii_case("en") && !cfg.language.eq_ignore_ascii_case("es") {
+                cfg.language = "es".to_string();
+            } else {
+                cfg.language = cfg.language.to_ascii_lowercase();
             }
             return cfg;
         }
