@@ -363,7 +363,13 @@ impl App {
         match self.screen {
             Screen::Dashboard => " ↑↓/[ ] medidor · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · ? ayuda · q salir".into(),
             Screen::Charts => " g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · [ ] medidor · a lectura · ? ayuda".into(),
-            Screen::History => " ↑↓ mover · a añadir · e editar · d borrar · r registro · [ ] medidor · ? ayuda · q salir".into(),
+            Screen::History => {
+                if self.history_sheet {
+                    " Hoja: ↑↓←→ mover · Enter editar · a nueva fila · d borrar · s volver a lista · r registro · [ ] medidor · Esc salir".into()
+                } else {
+                    " ↑↓ mover · a añadir · e editar · d borrar · s hoja de cálculo · r registro · [ ] medidor · ? ayuda".into()
+                }
+            }
             Screen::Meters => " ←→ panel · ↑↓ elegir · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
             Screen::Costs => " ↑↓/[ ] medidor · t editar tarifa · p periodo facturado · 6 metas · ? ayuda".into(),
             Screen::Targets => " ↑↓ elegir · a nueva meta · e editar · d borrar · ? ayuda".into(),
@@ -920,6 +926,10 @@ impl App {
 
     fn draw_history(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
+        if self.history_sheet {
+            self.draw_history_sheet(frame, area, &t);
+            return;
+        }
         let Some(meter) = self.selected_meter() else { return };
         let Some(reg) = self.selected_register() else { return };
         let readings = self.readings_desc(reg.id);
@@ -1005,6 +1015,118 @@ impl App {
                     put(frame.buffer_mut(), di, di.x, di.y + 1, &clip(&format!("Nota: {n}"), di.width as usize), fg(&t, t.muted));
                 }
             }
+        }
+    }
+
+    fn draw_history_sheet(&mut self, frame: &mut Frame, area: Rect, t: &Theme) {
+        let Some((meter, reg, readings)) = self.sheet_readings() else { return };
+        let total_rows = readings.len() + 1;
+        self.sheet_row = self.sheet_row.min(total_rows - 1);
+        self.sheet_col = self.sheet_col.min(5);
+        let title = format!(
+            "Hoja de cálculo · {} · {} · {} lectura(s) + fila nueva",
+            meter.name, reg.name, readings.len()
+        );
+        frame.render_widget(panel(title, t, true), area);
+        let inner = inner(area);
+        if inner.height < 2 || inner.width < 40 {
+            return;
+        }
+        let widths = {
+            let avail = (inner.width as usize).saturating_sub(5);
+            let name_w = (avail * 22 / 100).clamp(12, 30);
+            let serial_w = (avail * 14 / 100).clamp(9, 16);
+            let reg_w = (avail * 14 / 100).clamp(8, 16);
+            let date_w = 10usize;
+            let value_w = 10usize;
+            let note_w = avail.saturating_sub(name_w + serial_w + reg_w + date_w + value_w).max(6);
+            [name_w, serial_w, reg_w, date_w, value_w, note_w]
+        };
+        let headers = ["Medidor", "Serie", "Registro", "Fecha", "Valor", "Nota"];
+        let mut x = inner.x;
+        for (c, h) in headers.iter().enumerate() {
+            let style = if self.sheet_col == c { bold(t, t.accent) } else { bold(t, t.highlight) };
+            put(frame.buffer_mut(), inner, x, inner.y, &pad(h, widths[c]), style);
+            x += widths[c] as u16;
+            if c < 5 {
+                put(frame.buffer_mut(), inner, x, inner.y, "│", fg(t, t.border));
+                x += 1;
+            }
+        }
+        let visible = inner.height.saturating_sub(1) as usize;
+        let offset = if self.sheet_row >= visible { self.sheet_row + 1 - visible } else { 0 };
+        let mut cursor: Option<(u16, u16)> = None;
+        for (vis_i, row_i) in (offset..total_rows).take(visible).enumerate() {
+            let y = inner.y + 1 + vis_i as u16;
+            let blank = row_i >= readings.len();
+            let cells: [String; 6] = if blank {
+                [
+                    meter.name.clone(),
+                    meter.serial.clone().unwrap_or_default(),
+                    reg.name.clone(),
+                    self.sheet_new_date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+                    self.sheet_new_value.map(|v| fmt_num(v, 3)).unwrap_or_default(),
+                    self.sheet_new_note.clone(),
+                ]
+            } else {
+                let r = &readings[row_i];
+                [
+                    meter.name.clone(),
+                    meter.serial.clone().unwrap_or_default(),
+                    reg.name.clone(),
+                    r.reading_date.format("%Y-%m-%d").to_string(),
+                    fmt_num(r.value, 3),
+                    r.note.clone().unwrap_or_default(),
+                ]
+            };
+            let mut x = inner.x;
+            for c in 0..6 {
+                let selected = self.sheet_row == row_i && self.sheet_col == c;
+                let editing = selected && self.sheet_edit.is_some();
+                let width = widths[c];
+                if selected && !editing {
+                    frame.buffer_mut().set_string(x, y, " ".repeat(width), Style::default().bg(t.sel_bg));
+                }
+                if editing {
+                    let edit = self.sheet_edit.as_ref().unwrap();
+                    let chars: Vec<char> = edit.buffer.chars().collect();
+                    let cur = edit.cursor.min(chars.len());
+                    let start = if cur >= width { cur + 1 - width } else { 0 };
+                    let shown: String = chars[start.min(chars.len())..].iter().take(width).collect();
+                    put(frame.buffer_mut(), inner, x, y, &pad(&shown, width), sel_style(t));
+                    let cx = x + ((cur - start) as u16).min(width.saturating_sub(1) as u16);
+                    cursor = Some((cx, y));
+                } else if blank && c >= 3 && cells[c].is_empty() {
+                    let ph = match c { 3 => "(AAAA-MM-DD)", 4 => "valor", 5 => "nota", _ => "" };
+                    put(frame.buffer_mut(), inner, x, y, &pad(if selected { ph } else { "" }, width), if selected { sel_style(t) } else { fg(t, t.muted) });
+                } else if blank && c == 1 && cells[c].is_empty() {
+                    put(frame.buffer_mut(), inner, x, y, &pad("—", width), if selected { sel_style(t) } else { fg(t, t.muted) });
+                } else {
+                    let style = if selected {
+                        sel_style(t)
+                    } else if blank {
+                        fg(t, t.muted)
+                    } else {
+                        fg(t, t.fg)
+                    };
+                    put(frame.buffer_mut(), inner, x, y, &pad(&cells[c], width), style);
+                }
+                x += width as u16;
+                if c < 5 {
+                    put(
+                        frame.buffer_mut(),
+                        inner,
+                        x,
+                        y,
+                        "│",
+                        if selected { Style::default().fg(t.sel_fg).bg(t.sel_bg) } else { fg(t, t.border) },
+                    );
+                    x += 1;
+                }
+            }
+        }
+        if let Some((cx, cy)) = cursor {
+            frame.set_cursor_position((cx, cy));
         }
     }
 
@@ -1559,7 +1681,7 @@ impl App {
         if let Some(err) = &ac.serial_error {
             put(frame.buffer_mut(), pi, pi.x, y, &clip(&format!("⚠ OCR de serie no disponible: {err}"), w), bold(t, t.warn));
             y += 1;
-            put(frame.buffer_mut(), pi, pi.x, y, &clip("Elige el medidor manualmente comparando la foto (pulsa o para abrirla).", w), fg(t, t.muted));
+            put(frame.buffer_mut(), pi, pi.x, y, &clip("Elige el medidor manualmente, pulsa n para crear uno nuevo con esta serie, o o para abrir la foto.", w), fg(t, t.muted));
             y += 1;
         } else if let Some(g) = top {
             let (head, color) = if let Some(id) = ac.result.confident_meter_id {
@@ -1601,7 +1723,7 @@ impl App {
                 put(frame.buffer_mut(), pi, pi.x, y, &clip(&format!("Trozos OCR: {}", toks.join(" · ")), w), fg(t, t.muted));
                 y += 1;
             }
-            put(frame.buffer_mut(), pi, pi.x, y, &clip("Elige el medidor manualmente (pulsa o para abrir la foto).", w), fg(t, t.muted));
+            put(frame.buffer_mut(), pi, pi.x, y, &clip("Elige el medidor manualmente, o pulsa n para crear uno nuevo con esta serie (o abre la foto).", w), fg(t, t.muted));
             y += 1;
         }
 
@@ -1621,7 +1743,7 @@ impl App {
         } else if ac.auto_meter_id.is_some() {
             "Elegido manualmente. La serie detectada apuntaba a otro medidor."
         } else {
-            "⚠ Sin coincidencia segura: compara la foto y elige el medidor (o pulsa o para abrirla)."
+            "⚠ Sin coincidencia segura: elige el medidor, pulsa n para crear uno nuevo, o o para abrir la foto."
         };
         if sy < pi.y + pi.height {
             let color = if ac.auto_meter_id.is_some() && ac.auto_meter_id == meters.get(ac.meter_idx).map(|m| m.id) { t.ok } else { t.warn };
@@ -1632,7 +1754,7 @@ impl App {
             pi,
             pi.x,
             pi.y + pi.height.saturating_sub(1),
-            &clip("←→ medidor · Enter confirmar y siguiente · o abrir foto · Esc cancelar lote", w),
+            &clip("←→ medidor · Enter confirmar · n nuevo medidor · o abrir foto · Esc cancelar lote", w),
             fg(t, t.muted),
         );
     }
@@ -1785,6 +1907,8 @@ impl App {
             ("Historial", &[
                 "↑↓ / PgUp PgDn / Home End   mover selección",
                 "a / e / d               añadir / editar / borrar lectura",
+                "s                       abrir hoja de cálculo editable (medidor, serie, registro, fecha, valor, nota)",
+                "  Hoja: ↑↓←→ mover celda · Enter editar · a nueva fila · d borrar lectura · s/Esc volver",
             ]),
             ("Medidores", &[
                 "← →                     alternar panel Medidores ↔ Registros",

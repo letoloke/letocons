@@ -468,6 +468,22 @@ impl Db {
         )?)
     }
 
+    /// Update an existing reading's date, value and note in place (keeps id, source, photo and
+    /// creation time). A date collision with another reading of the same register is a DB error.
+    pub fn update_reading_fields(
+        &self,
+        id: i64,
+        date: NaiveDate,
+        value: f64,
+        note: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE readings SET reading_date=?1, value=?2, note=?3, updated_at=?4 WHERE id=?5",
+            params![date.format("%Y-%m-%d").to_string(), value, note, now_iso(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_reading(&self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM readings WHERE id = ?1", params![id])?;
         Ok(())

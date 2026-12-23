@@ -16,6 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,10 +59,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +75,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -115,11 +122,16 @@ fun LetoconsTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-fun Mono(text: String, color: Color = Fg, size: Int = 13, bold: Boolean = false, modifier: Modifier = Modifier, align: TextAlign? = null) {
+fun Mono(
+    text: String, color: Color = Fg, size: Int = 13, bold: Boolean = false,
+    modifier: Modifier = Modifier, align: TextAlign? = null,
+    maxLines: Int = Int.MAX_VALUE, overflow: TextOverflow = TextOverflow.Ellipsis,
+) {
     Text(
         text = text, color = color, fontSize = size.sp, fontFamily = FontFamily.Monospace,
         fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
         lineHeight = (size + 3).sp, modifier = modifier, textAlign = align,
+        maxLines = maxLines, overflow = overflow,
     )
 }
 
@@ -701,6 +713,7 @@ fun HistoryScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, o
     var selectedRegId by remember(meter.id) { mutableStateOf(Store.defaultRegister(meter)?.id ?: -1L) }
     val reg = meter.registers.firstOrNull { it.id == selectedRegId } ?: Store.defaultRegister(meter)
     var showAdd by remember { mutableStateOf(false) }
+    var showSheet by remember { mutableStateOf(false) }
     val unit = kindUnit(meter.kind)
     val today = LocalDate.now()
     val points = remember(reg?.readings?.size, reg?.id, today) { reg?.let { fullPoints(it, today) } ?: emptyList() }
@@ -711,6 +724,7 @@ fun HistoryScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, o
         RegisterChips(meter, reg?.id) { selectedRegId = it }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Mono("Historial · ${rows.size} lectura(s)", color = Accent, size = 13, bold = true, modifier = Modifier.weight(1f))
+            OutlinedButton(onClick = { showSheet = true }, modifier = Modifier.padding(end = 6.dp)) { Mono("▦ Hoja", color = Fg, size = 11) }
             Button(onClick = { showAdd = true }, colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("＋ Añadir", color = Bg, size = 11, bold = true) }
         }
         Spacer(Modifier.height(8.dp))
@@ -742,6 +756,9 @@ fun HistoryScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, o
             onDismiss = { showAdd = false },
             onSaved = { msg -> showAdd = false; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() },
         )
+    }
+    if (showSheet) {
+        EditSheetDialog(data, meter.id, reg?.id, onDismiss = { showSheet = false; onReload() })
     }
 }
 
@@ -837,6 +854,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var assigned by remember { mutableStateOf<Map<Int, Long>>(emptyMap()) }
     var ocrTexts by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrRotations by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
+    var ocrFocus by remember { mutableStateOf<Map<Int, PhotoFocus>>(emptyMap()) }
     var ocrErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var savedCount by remember { mutableIntStateOf(0) }
@@ -852,6 +870,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         assigned = emptyMap()
         ocrTexts = emptyMap()
         ocrRotations = emptyMap()
+        ocrFocus = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
         notice = null
@@ -876,10 +895,12 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
             val outcome = recognizeMeterText(ctx, uri, active)
             ocrTexts = ocrTexts + (index to outcome.text)
             ocrRotations = ocrRotations + (index to outcome.rotation)
+            ocrFocus = ocrFocus + (index to outcome.focus)
         } catch (e: Exception) {
             ocrErrors = ocrErrors + (index to (e.message ?: "error"))
             ocrTexts = ocrTexts + (index to "")
             ocrRotations = ocrRotations + (index to 0)
+            ocrFocus = ocrFocus + (index to PhotoFocus(0.5f, 0.62f, 2f))
         } finally {
             ocrLoading = false
         }
@@ -893,6 +914,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         assigned = emptyMap()
         ocrTexts = emptyMap()
         ocrRotations = emptyMap()
+        ocrFocus = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
         notice = if (done > 0) "Lote detenido: $done lectura(s) guardadas; el resto se canceló." else "Lote cancelado; no se guardó ninguna lectura."
@@ -924,6 +946,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 assigned = emptyMap()
                 ocrTexts = emptyMap()
                 ocrRotations = emptyMap()
+                ocrFocus = emptyMap()
                 ocrErrors = emptyMap()
                 savedCount = 0
                 notice = "Lote completado: $saved/$total lecturas guardadas y verificadas."
@@ -1017,6 +1040,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 ocrError = ocrErrors[index],
                                 rotation = ocrRotations[index] ?: 0,
                                 assignedMeterId = assigned[index],
+                                focus = ocrFocus[index] ?: PhotoFocus(0.5f, 0.62f, 2f),
                                 onSave = { m, r, d, v, note, topValue, topDigits -> saveCurrent(m, r, d, v, note, topValue, topDigits) },
                                 onCancel = { cancelBatch() },
                             )
@@ -1028,7 +1052,40 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     }
 }
 
-private data class OcrOutcome(val text: String, val rotation: Int)
+private data class PhotoFocus(val x: Float = 0.5f, val y: Float = 0.62f, val zoom: Float = 2f)
+
+private data class OcrOutcome(val text: String, val rotation: Int, val focus: PhotoFocus = PhotoFocus())
+
+/** Find the OCR line that most looks like the LCD reading digits and use its box to zoom the preview. */
+private fun readingFocus(result: com.google.mlkit.vision.text.Text?, imgW: Int, imgH: Int): PhotoFocus? {
+    if (result == null || imgW <= 0 || imgH <= 0) return null
+    var best: android.graphics.Rect? = null
+    var bestScore = -1
+    for (block in result.textBlocks) {
+        for (line in block.lines) {
+            val t = line.text
+            val digits = t.count { it.isDigit() }
+            if (digits < 4) continue
+            val letters = t.count { it.isLetter() }
+            // LCD reading lines are digits (optionally "kWh"); skip voltage/model/spec lines
+            // such as "120V 15(100)A 60Hz 2F 3H 2E" even though they also contain digits.
+            if (letters > maxOf(2, digits / 2)) continue
+            val box = line.boundingBox ?: continue
+            val cy = box.exactCenterY() / imgH
+            if (cy !in 0.28f..0.97f) continue
+            val widthFrac = box.width().toFloat() / imgW
+            if (widthFrac < 0.03f) continue
+            val score = digits * 10 - letters * 12 + if (widthFrac > 0.10f) 8 else 0
+            if (score > bestScore) { bestScore = score; best = box }
+        }
+    }
+    val b = best ?: return null
+    val fx = (b.exactCenterX() / imgW).coerceIn(0.10f, 0.90f)
+    val fy = (b.exactCenterY() / imgH).coerceIn(0.10f, 0.90f)
+    val widthFrac = (b.width().toFloat() / imgW).coerceAtLeast(0.12f)
+    val zoom = (1.15f / widthFrac).coerceIn(1.8f, 4.5f)
+    return PhotoFocus(fx, fy, zoom)
+}
 
 /** Decode a photo and normalize EXIF orientation so rotated camera files and previews are upright. */
 private fun loadNormalizedBitmap(ctx: Context, uri: Uri): android.graphics.Bitmap? {
@@ -1110,9 +1167,10 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
 
         val upright = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, bestRot) }
         val texts = ArrayList<String>()
-        val full = withContext(Dispatchers.IO) {
-            try { recognizer.process(InputImage.fromBitmap(upright, 0)).awaitResult().text } catch (_: Exception) { "" }
+        val fullResult = withContext(Dispatchers.IO) {
+            try { recognizer.process(InputImage.fromBitmap(upright, 0)).awaitResult() } catch (_: Exception) { null }
         }
+        val full = fullResult?.text ?: ""
         if (full.isNotBlank()) texts.add(full)
         val passes = listOf(
             Triple(0.00f, 0.66f, 2400),
@@ -1124,16 +1182,27 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
             if (t.isNotBlank()) texts.add(t)
         }
         if (texts.isEmpty() && bestText.isNotBlank()) texts.add(bestText)
-        return OcrOutcome(texts.joinToString("\n"), bestRot)
+        val focus = readingFocus(fullResult, upright.width, upright.height) ?: PhotoFocus(0.5f, 0.62f, 2f)
+        return OcrOutcome(texts.joinToString("\n"), bestRot, focus)
     } finally {
         try { recognizer.close() } catch (_: Exception) {}
     }
 }
 
 @Composable
-private fun PhotoPreview(uri: Uri, rotationDegrees: Int = 0, modifier: Modifier = Modifier) {
+private fun PhotoPreview(
+    uri: Uri,
+    rotationDegrees: Int = 0,
+    modifier: Modifier = Modifier,
+    focus: PhotoFocus = PhotoFocus(0.5f, 0.5f, 1f),
+) {
     val ctx = LocalContext.current
     var bmp by remember(uri, rotationDegrees) { mutableStateOf<ImageBitmap?>(null) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var scale by remember(uri, rotationDegrees, focus) { mutableStateOf(focus.zoom.coerceIn(1f, 6f)) }
+    var offset by remember(uri, rotationDegrees, focus) { mutableStateOf(Offset.Zero) }
+    var centered by remember(uri, rotationDegrees, focus) { mutableStateOf(false) }
+
     LaunchedEffect(uri, rotationDegrees) {
         bmp = withContext(Dispatchers.IO) {
             try {
@@ -1142,11 +1211,63 @@ private fun PhotoPreview(uri: Uri, rotationDegrees: Int = 0, modifier: Modifier 
             } catch (_: Exception) { null }
         }
     }
-    if (bmp != null) {
-        Image(bitmap = bmp!!, contentDescription = "Foto del medidor", contentScale = ContentScale.Fit, modifier = modifier.clip(RoundedCornerShape(8.dp)).background(Bg))
-    } else {
-        Box(modifier = modifier.clip(RoundedCornerShape(8.dp)).background(Bg), contentAlignment = Alignment.Center) {
-            Mono("Cargando vista previa…", color = Muted, size = 11)
+
+    fun fit(): Pair<Float, Float> {
+        val b = bmp ?: return 0f to 0f
+        if (boxSize.width <= 0 || boxSize.height <= 0) return 0f to 0f
+        val fit = minOf(boxSize.width.toFloat() / b.width, boxSize.height.toFloat() / b.height)
+        return b.width * fit to b.height * fit
+    }
+    fun clampOffset(o: Offset, s: Float): Offset {
+        val (fw, fh) = fit()
+        if (fw <= 0f || fh <= 0f) return Offset.Zero
+        val maxX = maxOf(0f, (fw * s - boxSize.width) / 2f)
+        val maxY = maxOf(0f, (fh * s - boxSize.height) / 2f)
+        return Offset(o.x.coerceIn(-maxX, maxX), o.y.coerceIn(-maxY, maxY))
+    }
+    fun focusOffset(s: Float): Offset {
+        val (fw, fh) = fit()
+        val raw = Offset(-(focus.x - 0.5f) * fw * s, -(focus.y - 0.5f) * fh * s)
+        return clampOffset(raw, s)
+    }
+
+    LaunchedEffect(bmp, boxSize, focus) {
+        if (bmp != null && boxSize.width > 0 && !centered) {
+            scale = focus.zoom.coerceIn(1f, 6f)
+            offset = focusOffset(scale)
+            centered = true
+        }
+    }
+
+    Box(
+        modifier = modifier.clip(RoundedCornerShape(8.dp)).background(Bg)
+            .onSizeChanged { boxSize = it }
+            .pointerInput(uri, rotationDegrees, boxSize, bmp) {
+                detectTransformGestures { centroid, pan, gestureZoom, _ ->
+                    val newScale = (scale * gestureZoom).coerceIn(1f, 6f)
+                    val center = Offset(boxSize.width / 2f, boxSize.height / 2f)
+                    val c = centroid - center
+                    val zoomed = (offset - c) * (newScale / scale) + c + pan
+                    scale = newScale
+                    offset = clampOffset(zoomed, newScale)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val b = bmp
+        if (b != null) {
+            Image(
+                bitmap = b, contentDescription = "Foto del medidor", contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().graphicsLayer(
+                    scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y,
+                ),
+            )
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                androidx.compose.material3.CircularProgressIndicator(color = Accent, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Mono("Cargando vista previa…", color = Muted, size = 11)
+            }
         }
     }
 }
@@ -1197,10 +1318,11 @@ private fun BatchAssignStep(
     var showNewMeter by remember(index) { mutableStateOf(false) }
     val selectedMeter = active.firstOrNull { it.id == selectedId }
     val confidentMeter = res.confidentMeterId?.let { id -> active.firstOrNull { it.id == id } }
+    val assignPreviewH = (LocalConfiguration.current.screenHeightDp * 0.36f).dp
     Column(Modifier.fillMaxWidth()) {
-        PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(160.dp))
-        Spacer(Modifier.height(6.dp))
-        Mono("Foto ${index + 1} de $total" + if (rotation != 0) " · corregida ${rotation}° para OCR" else "", color = Muted, size = 11)
+        PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(assignPreviewH), PhotoFocus(0.5f, 0.45f, 1f))
+        Spacer(Modifier.height(4.dp))
+        Mono("Foto ${index + 1} de $total" + (if (rotation != 0) " · corregida ${rotation}° para OCR" else "") + " · pellizca/arrastra para zoom", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Elige el medidor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(6.dp))
         Mono("Serie detectada por OCR", color = Accent, size = 12, bold = true)
@@ -1358,6 +1480,7 @@ private fun BatchVerifyStep(
     ocrError: String?,
     rotation: Int,
     assignedMeterId: Long?,
+    focus: PhotoFocus,
     onSave: (Meter, Register, LocalDate, Double, String, Double?, String?) -> String?,
     onCancel: () -> Unit,
 ) {
@@ -1387,10 +1510,11 @@ private fun BatchVerifyStep(
         }
     }
 
+    val reviewPreviewH = (LocalConfiguration.current.screenHeightDp * 0.47f).dp
     Column(Modifier.fillMaxWidth()) {
-        PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(150.dp))
-        Spacer(Modifier.height(6.dp))
-        Mono("Foto ${index + 1}/$total" + (if (rotation != 0) " · rotada ${rotation}°" else "") + " · ${formMeter?.name ?: "sin medidor"} · ${formReg?.name ?: "sin registro"}", color = Muted, size = 11)
+        PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(reviewPreviewH), focus)
+        Spacer(Modifier.height(4.dp))
+        Mono("Foto ${index + 1}/$total" + (if (rotation != 0) " · rotada ${rotation}°" else "") + " · ${formMeter?.name ?: "sin medidor"} · ${formReg?.name ?: "sin registro"} · zoom ${"%.1f".format(focus.zoom)}× (pellizca/arrastra)", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Captura el valor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(6.dp))
         val prev = previousBefore(formReg, parsedDate ?: today)
@@ -1458,6 +1582,7 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var showAddMeter by remember { mutableStateOf(false) }
     var showAddTarget by remember { mutableStateOf(false) }
+    var showSheet by remember { mutableStateOf(false) }
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -1473,6 +1598,19 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 ctx.contentResolver.openOutputStream(uri)?.use { it.write(Store.exportCsv(data).toByteArray(Charsets.UTF_8)) }
                 message = "CSV exportado."
             } catch (e: Exception) { message = "Error al exportar CSV: ${e.message}" }
+        }
+    }
+    val importCsvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                val text = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+                val rep = csvImport(data, text)
+                Store.save(ctx, data)
+                Store.purgeExpired(ctx, data)
+                onReload()
+                val detail = if (rep.errors.isEmpty()) "" else " · " + rep.errors.take(2).joinToString(" | ")
+                message = "CSV importado: ${rep.summary()}$detail"
+            } catch (e: Exception) { message = "Error al importar CSV: ${e.message}" }
         }
     }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1500,7 +1638,10 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             Spacer(Modifier.height(6.dp))
             OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) }, modifier = Modifier.fillMaxWidth()) { Mono("Importar paquete desde archivo", color = Fg, size = 12) }
             Spacer(Modifier.height(6.dp))
-            OutlinedButton(onClick = { exportCsvLauncher.launch("letocons-lecturas-${LocalDate.now()}.csv") }, modifier = Modifier.fillMaxWidth()) { Mono("Exportar lecturas a CSV", color = Fg, size = 12) }
+            OutlinedButton(onClick = { exportCsvLauncher.launch("letocons-lecturas-${LocalDate.now()}.csv") }, modifier = Modifier.fillMaxWidth()) { Mono("Exportar lecturas a CSV (Date + columnas)", color = Fg, size = 12) }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = { importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*")) }, modifier = Modifier.fillMaxWidth()) { Mono("Importar lecturas CSV (Date + columnas)", color = Fg, size = 12) }
+            Mono("Formato: Date,ABC123,DEF456,...,Agua 25-15209999 — una columna por medidor; la primera fila son encabezados.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
         }
         Panel("Medidores") {
             for (m in data.meters.filter { !it.archived }) {
@@ -1515,6 +1656,8 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             OutlinedButton(onClick = { showAddMeter = true }, modifier = Modifier.fillMaxWidth()) { Mono("＋ Nuevo medidor", color = Fg, size = 12) }
             Spacer(Modifier.height(6.dp))
             OutlinedButton(onClick = { showAddTarget = true }, modifier = Modifier.fillMaxWidth()) { Mono("＋ Nueva meta (consumo o costo)", color = Fg, size = 12) }
+            OutlinedButton(onClick = { showSheet = true }, modifier = Modifier.fillMaxWidth()) { Mono("▦ Hoja de cálculo (medidores y lecturas)", color = Fg, size = 12) }
+            Spacer(Modifier.height(6.dp))
             Mono("Para editar tarifas (bloques, IVA, DAP, precio de agua) y periodos facturados usa el escritorio; se sincronizan al importar el paquete.", color = Muted, size = 11, modifier = Modifier.padding(top = 6.dp))
         }
         Panel("Metas activas") {
@@ -1536,6 +1679,9 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     }
     if (showAddTarget) {
         AddTargetDialog(data, onDismiss = { showAddTarget = false }, onSaved = { msg -> showAddTarget = false; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() })
+    }
+    if (showSheet) {
+        EditSheetDialog(data, data.meters.firstOrNull { !it.archived }?.id, null, onDismiss = { showSheet = false; onReload() })
     }
 }
 

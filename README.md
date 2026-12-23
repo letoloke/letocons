@@ -73,7 +73,7 @@ Keys (also in `?` inside the app):
 | Global | `1`–`9` / `Tab` tabs · `[` `]` previous/next meter · `r` next register · `?` help · `q`/`Ctrl+C` quit · mouse: tabs, meters, wheel |
 | 1 Resumen | `↑`/`↓` or click meter · `a` add reading · `f` photos · `i` import · `g`/`Enter` charts · `c` costs · `t` targets |
 | 2 Gráficas | `g` Día → Semana → Mes · `m` braille line ↔ bars · `c` compare consumption registers of the same kind · `←`/`→` move window · `Inicio` today · `a` add reading |
-| 3 Historial | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` · `a` add · `e` edit · `d` delete · `r` register |
+| 3 Historial | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` · `a` add · `e` edit · `d` delete · `s` spreadsheet editor · `r` register |
 | 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `a` new meter · `n` new register · `e` edit · `d` delete |
 | 5 Costos | `↑`/`↓` meter · `t` edit tariff (blocks, IVA, fixed charge, flat price, export credit, cycle anchor/days) · `p` add/update a billed period |
 | 6 Metas | `↑`/`↓` choose · `a` new target, `e` edit, `d` delete · alerts at 90% and 100% |
@@ -108,6 +108,28 @@ Reading OCR on the desktop:
 - OCR proposals are suggestions only. A wrong proposal is rejected by the human (or can be overwritten), and confirming against the photo is mandatory.
 
 No real meter photos are distributed in this repository; the demo seed contains no photos.
+
+### Spreadsheet CSV export/import
+
+`Exportar CSV` on desktop/Android (`letocons export FILE.csv`) now writes the table-style layout:
+
+```csv
+Date,ABC123,DEF456,Agua 25-15209999
+2026-12-18,16191,20206,6262
+2026-12-19,16192,20221,6267
+```
+
+- `Date` column plus one column per enabled register, rows sorted by date, blank cells for missing readings.
+- Electricity columns use the meter serial with any optional `CFE` prefix removed; water columns use the meter name without its trailing brand parenthetical; meters with several registers append the register name (`DEMO-02 Importación`).
+- **The same CSV imports back** on desktop (`Importar`/`letocons import`) and Android (**Ajustes → Importar lecturas CSV**). Columns are matched to existing meters by serial/name (including `Agua <serial>`), model/register combinations; unmatched columns create new meters (`agua`/`water`/`m³` → water). Missing cells are skipped; existing reading on the same date is updated.
+- CSV still accepts quoted fields and numbers with `$`, thousands separators and units; generic wide CSV/Excel imports from other spreadsheets also work as before.
+
+### Spreadsheet-style editor (desktop and Android)
+
+Edit readings and meter data directly in a grid instead of one dialog per value:
+
+- **Desktop:** in **3 Historial** press **`s`**. The sheet shows the selected meter/register's readings (ascending) plus a blank new row. Columns: **Medidor | Serie | Registro | Fecha | Valor | Nota**. `↑↓←→`/`hjkl` move, `Enter` edits the cell, `Enter` commits, `Esc` cancels cell edit, `a` starts a new row (type the date, `→`, then the value), `d` deletes the row, `s`/`Esc` returns to the list. Changing Medidor/Serie updates the meter; Registro renames the register (duplicates rejected); Fecha moves the reading (date collisions rejected); Valor/Nota update the reading. Every commit is saved and backed up.
+- **Android:** **Historial → ▦ Hoja** (or **Ajustes → ▦ Hoja de cálculo**). Tap any cell to edit it; the same columns and rules apply (Medidor/Serie/Registro affect the selected meter/register, Fecha/Valor/Nota affect that reading). Horizontal scroll shows all columns; the last row button adds a reading with date/value/note; the trash cell deletes a reading with confirmation. Changes are saved immediately and refresh all screens on close.
 
 ### Import formats
 
@@ -165,7 +187,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.2.3.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.2.4.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -199,7 +221,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
   - **Inicio**: meter/register chips, last reading/status, cards (last day, last 7 days, current month + forecast + cost, current cycle cost), 30-day braille line chart, alerts/targets. Buttons for manual reading and photo OCR.
   - **Gráficas**: day/week/month, line/bars braille chart, window paging, compare consumption registers of the same kind, stats, projection, anomalies and a month calendar heatmap.
   - **Historial**: readings for the selected register, usage per day, edit/delete, add manual reading.
-  - **Foto (batches)**: camera (`TakePicture`) or multi-select gallery (`PickMultipleVisualMedia`, up to 50 per batch). On-device ML Kit OCR runs on the full image plus upscaled label crops (reused for both serial matching and reading candidates). **Step 1** assigns each photo to a meter one by one: it shows an upright preview (EXIF-normalized and rotated using the orientation chosen by OCR), detected serial/matches with ambiguity warnings, and meter chips; confirm or correct. **Step 2** verifies each reading as usual with the assigned meter preselected, OCR candidates, date/value/note and mandatory confirmation. Confirm advances to the next photo; cancelling stops the rest while keeping saved readings. First readings/analog have no prefilled value. Audit copy with 90-day purge.
+  - **Foto (batches)**: camera (`TakePicture`) or multi-select gallery (`PickMultipleVisualMedia`, up to 50 per batch). On-device ML Kit OCR runs on the full image plus upscaled label crops (reused for both serial matching and reading candidates). **Step 1** assigns each photo to a meter one by one: it shows a large upright preview (EXIF-normalized, rotated to the chosen orientation, pinch/pan zoom), detected serial/matches with ambiguity warnings, meter chips and the **Crear medidor nuevo** action; confirm or correct. **Step 2** verifies each reading as usual with the assigned meter preselected, OCR candidates, date/value/note and mandatory confirmation. The review preview takes about half the top of the screen and automatically zooms/focuses on the OCR box of the reading digits (fallback: lower-middle of the photo); pinch/pan adjusts zoom. Confirm advances to the next photo; cancelling stops the rest while keeping saved readings. First readings/analog have no prefilled value. Audit copy with 90-day purge.
   - **Ajustes**: export/import `.letocons.zip`, export CSV, meters list, new meter, new target, active targets, about. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
 - **Widget**: "letocons · lectura rápida" (3×2): shows the latest reading for the first active meter with readings, and one tap opens the app with the **Nueva lectura** dialog already open (`ACTION_QUICK_READING`).
 - **No network permission** is declared. Camera photos are taken through the system camera via `FileProvider`; no CAMERA permission is required.

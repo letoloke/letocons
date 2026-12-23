@@ -696,3 +696,206 @@ fun suggestSerialFromText(text: String): List<String> {
     }
     return out
 }
+
+// ------------------------------------------------------------------ spreadsheet-style CSV (Date + one column per meter)
+
+data class CsvImportReport(val readings: Int, val metersCreated: Int, val skipped: Int, val errors: List<String>) {
+    fun summary(): String = "$readings lectura(s) importadas, $metersCreated medidor(es) nuevo(s), $skipped omitida(s)"
+}
+
+fun stripBrandSuffix(name: String): String = name.trim().replace(Regex("\\s*\\([^()]*\\)\\s*$"), "").trim()
+
+fun exportSerialLabel(raw: String): String {
+    val t = raw.trim()
+    if (t.startsWith("CFE")) {
+        val rest = t.substring(3).trimStart(' ', '-', '_')
+        if (rest.length >= 4 && rest.length < t.length) return rest
+    }
+    return t
+}
+
+private fun csvColumnLabel(m: Meter, r: Register, multi: Boolean): String {
+    val rawSerial = m.serial?.trim().orEmpty()
+    val base = if (m.kind == "electricity" && rawSerial.isNotEmpty()) exportSerialLabel(rawSerial) else stripBrandSuffix(m.name)
+    return if (multi) "$base ${r.name}" else base
+}
+
+private fun csvNumber(v: Double): String {
+    val s = String.format(Locale.US, "%.6f", v).trimEnd('0').trimEnd('.')
+    return if (s.isEmpty() || s == "-0") "0" else s
+}
+
+private fun csvEsc(s: String): String =
+    if (s.contains(',') || s.contains('"') || s.contains('\n')) "\"" + s.replace("\"", "\"\"") + "\"" else s
+
+/** Export all enabled registers in the spreadsheet layout: Date + one column per meter/register. */
+fun csvExport(data: AppData): String {
+    data class Col(val reg: Register, val label: String)
+    val cols = ArrayList<Col>()
+    for (m in data.meters) {
+        val regs = m.registers.filter { it.enabled }
+        val multi = regs.size > 1
+        for (r in regs) {
+            var label = csvColumnLabel(m, r, multi)
+            if (cols.any { it.label == label }) label = "${stripBrandSuffix(m.name)} ${r.name}"
+            val root = label
+            var n = 2
+            while (cols.any { it.label == label }) { label = "$root $n"; n++ }
+            cols.add(Col(r, label))
+        }
+    }
+    val sb = StringBuilder()
+    sb.append((listOf("Date") + cols.map { it.label }).joinToString(",") { csvEsc(it) }).append('\n')
+    if (cols.isEmpty()) return sb.toString()
+    val maps = cols.map { c -> c.reg.readings.associate { it.date to it.value } }
+    val dates = sortedSetOf<String>()
+    for (map in maps) dates.addAll(map.keys)
+    for (d in dates) {
+        val row = ArrayList<String>(cols.size + 1)
+        row.add(d)
+        for (map in maps) {
+            val v = map[d]
+            row.add(if (v == null) "" else csvNumber(v))
+        }
+        sb.append(row.joinToString(",") { csvEsc(it) }).append('\n')
+    }
+    return sb.toString()
+}
+
+private fun parseCsvLine(line: String): List<String> {
+    val out = ArrayList<String>()
+    val cur = StringBuilder()
+    var inQuotes = false
+    var i = 0
+    while (i < line.length) {
+        val ch = line[i]
+        if (inQuotes) {
+            if (ch == '"') {
+                if (i + 1 < line.length && line[i + 1] == '"') { cur.append('"'); i++ } else inQuotes = false
+            } else cur.append(ch)
+        } else {
+            when (ch) {
+                '"' -> inQuotes = true
+                ',' -> { out.add(cur.toString()); cur.setLength(0) }
+                '\r' -> {}
+                else -> cur.append(ch)
+            }
+        }
+        i++
+    }
+    out.add(cur.toString())
+    return out
+}
+
+private fun parseCsvNumber(raw: String): Double? {
+    var t = raw.trim().replace("$", "").replace("kWh", "", ignoreCase = true)
+        .replace("m³", "").replace("m3", "", ignoreCase = true).replace(" ", "")
+    if (t.isEmpty()) return null
+    val negative = t.startsWith("-") || (t.startsWith("(") && t.endsWith(")"))
+    t = t.filter { it.isDigit() || it == '.' || it == ',' }
+    if (t.isEmpty()) return null
+    val cleaned = when {
+        t.contains('.') && t.contains(',') -> t.replace(",", "")
+        t.contains(',') && !t.contains('.') -> {
+            val parts = t.split(',')
+            if (parts.size == 2 && parts[1].length != 3) t.replace(',', '.') else t.replace(",", "")
+        }
+        else -> t
+    }
+    val v = cleaned.toDoubleOrNull() ?: return null
+    return if (negative) -abs(v) else v
+}
+
+private fun meterCsvKeys(m: Meter): List<String> {
+    val keys = LinkedHashSet<String>()
+    keys.add(normKey(m.name))
+    keys.add(normKey(stripBrandSuffix(m.name)))
+    val raw = m.serial?.trim().orEmpty()
+    if (raw.isNotEmpty()) {
+        keys.add(normKey(raw))
+        keys.add(normKey(serialCore(raw)))
+        if (m.kind == "water") {
+            keys.add(normKey("agua $raw"))
+            keys.add(normKey("agua ${serialCore(raw)}"))
+        }
+    }
+    return keys.toList()
+}
+
+private fun resolveCsvColumn(data: AppData, label: String): Pair<Meter, Register>? {
+    val k = normKey(label)
+    if (k.isEmpty()) return null
+    for (m in data.meters) {
+        if (k in meterCsvKeys(m)) {
+            val reg = Store.defaultRegister(m) ?: Store.addRegister(data, m, "Consumo", "consumption")
+            return m to reg
+        }
+    }
+    for (m in data.meters) {
+        for (r in m.registers) {
+            val rk = normKey(r.name)
+            for (mk in meterCsvKeys(m)) {
+                if (k == "$mk $rk".trim()) return m to r
+            }
+        }
+    }
+    return null
+}
+
+/** Import a spreadsheet-style CSV (Date column + one column per meter/register) into `data`. */
+fun csvImport(data: AppData, text: String): CsvImportReport {
+    val lines = text.split(Regex("\\r?\\n")).filter { it.isNotBlank() }
+    val errors = ArrayList<String>()
+    var readings = 0
+    var metersCreated = 0
+    var skipped = 0
+    if (lines.isEmpty()) return CsvImportReport(0, 0, 0, listOf("Archivo vacío"))
+    val rows = lines.map { parseCsvLine(it) }
+    val header = rows[0]
+    if (header.size < 2) return CsvImportReport(0, 0, 0, listOf("Se esperaba: Date, medidor1, medidor2, ..."))
+    val dateCol = header.indexOfFirst { normKey(it) in setOf("date", "fecha", "dia") }.let { if (it >= 0) it else 0 }
+    data class Col(val reg: Register, val index: Int, val label: String)
+    val cols = ArrayList<Col>()
+    for ((ci, raw) in header.withIndex()) {
+        if (ci == dateCol) continue
+        val label = raw.trim()
+        if (label.isEmpty()) continue
+        var found = resolveCsvColumn(data, label)
+        if (found == null) {
+            val nk = normKey(label)
+            val isWater = nk.contains("agua") || nk.contains("water") || nk.contains("m3")
+            val m = Store.addMeter(
+                data = data, name = label, kind = if (isWater) "water" else "electricity",
+                serial = null, location = null, meterType = if (isWater) "mechanical" else "digital",
+                readingDecimals = if (isWater) 3 else 0, notes = "Creado al importar CSV",
+            )
+            metersCreated++
+            val reg = Store.defaultRegister(m) ?: Store.addRegister(data, m, "Consumo", "consumption")
+            found = m to reg
+        }
+        cols.add(Col(found.second, ci, label))
+    }
+    for (ri in 1 until rows.size) {
+        val row = rows[ri]
+        val ds = row.getOrNull(dateCol)?.trim().orEmpty()
+        val date = parseDateLoose(ds)
+        if (date == null) {
+            skipped++
+            if (errors.size < 8) errors.add("Fila ${ri + 1}: fecha inválida '$ds'")
+            continue
+        }
+        for (c in cols) {
+            val raw = row.getOrNull(c.index)?.trim().orEmpty()
+            if (raw.isEmpty()) continue
+            val v = parseCsvNumber(raw)
+            if (v == null || v < 0.0) {
+                skipped++
+                if (errors.size < 8) errors.add("Fila ${ri + 1}, ${c.label}: valor inválido '$raw'")
+                continue
+            }
+            Store.upsertReading(data, c.reg, date.toString(), v, "import", null, null)
+            readings++
+        }
+    }
+    return CsvImportReport(readings, metersCreated, skipped, errors)
+}

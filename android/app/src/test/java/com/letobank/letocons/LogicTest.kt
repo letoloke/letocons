@@ -133,4 +133,32 @@ class LogicTest {
         assertTrue(water.contains("12345678"))
         assertTrue(suggestSerialFromText("KVARH MEDIDOR 120V 60Hz EXAC").isEmpty())
     }
+
+    @Test fun spreadsheetCsvExportsAttachmentLayoutAndImportsBack() {
+        val data = AppData()
+        val e = Store.addMeter(data, "Casa Electricidad", "electricity", "CFE ABC123", null, "digital", 0, null)
+        val w = Store.addMeter(data, "Agua 25-15209999 (ARAD)", "water", "25-15209999", null, "mechanical", 3, null)
+        val er = Store.defaultRegister(e)!!
+        val wr = Store.defaultRegister(w)!!
+        Store.upsertReading(data, er, "2026-12-18", 16191.0, "manual", null, null)
+        Store.upsertReading(data, er, "2026-12-19", 16192.0, "manual", null, null)
+        Store.upsertReading(data, wr, "2026-12-18", 6262.0, "manual", null, null)
+        val csv = csvExport(data)
+        assertEquals("Date,ABC123,Agua 25-15209999\n2026-12-18,16191,6262\n2026-12-19,16192,\n", csv)
+
+        val imported = csvImport(data, "Date,ABC123,Agua 25-15209999\n2026-12-20,16195,6271\n2026-12-21,16197,\n")
+        assertEquals(3, imported.readings)
+        assertEquals(0, imported.metersCreated)
+        assertEquals(0, imported.skipped)
+        assertEquals(2, data.meters.size)
+        assertEquals(16195.0, er.readings.first { it.date == "2026-12-20" }.value, 0.001)
+        assertEquals(6271.0, wr.readings.first { it.date == "2026-12-20" }.value, 0.001)
+        assertEquals(4, er.readings.size)
+
+        val fresh = AppData()
+        val created = csvImport(fresh, csv)
+        assertEquals(2, created.metersCreated)
+        assertEquals(3, created.readings)
+        assertEquals(2, fresh.meters.size)
+    }
 }

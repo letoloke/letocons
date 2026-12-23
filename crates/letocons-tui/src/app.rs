@@ -173,6 +173,7 @@ pub enum FormAction {
     AddReading,
     EditReading { id: i64, register_id: i64, date: NaiveDate },
     AddMeter,
+    AddMeterFromBatch { batch_index: usize },
     EditMeter { id: i64 },
     AddRegister { meter_id: i64 },
     EditRegister { id: i64 },
@@ -297,6 +298,46 @@ pub struct BatchState {
     pub saved: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct SheetEdit {
+    pub buffer: String,
+    pub cursor: usize,
+}
+
+impl SheetEdit {
+    pub fn new(value: &str) -> Self {
+        Self { buffer: value.to_string(), cursor: value.chars().count() }
+    }
+    pub fn insert(&mut self, text: &str) {
+        let mut out: Vec<char> = self.buffer.chars().collect();
+        let pos = self.cursor.min(out.len());
+        let ins: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+        out.splice(pos..pos, ins.iter().copied());
+        self.buffer = out.into_iter().collect();
+        self.cursor = (pos + ins.len()).min(self.buffer.chars().count());
+    }
+    pub fn backspace(&mut self) {
+        let mut out: Vec<char> = self.buffer.chars().collect();
+        let pos = self.cursor.min(out.len());
+        if pos > 0 {
+            out.remove(pos - 1);
+            self.cursor = pos - 1;
+            self.buffer = out.into_iter().collect();
+        }
+    }
+    pub fn delete(&mut self) {
+        let mut out: Vec<char> = self.buffer.chars().collect();
+        let pos = self.cursor.min(out.len());
+        if pos < out.len() {
+            out.remove(pos);
+            self.buffer = out.into_iter().collect();
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.buffer.chars().count()
+    }
+}
+
 pub struct App {
     pub db: Db,
     pub paths: Paths,
@@ -319,6 +360,16 @@ pub struct App {
     pub period_sel: usize,
     pub photo_input: String,
     pub batch: Option<BatchState>,
+    /// Assignment dialog saved while the "new meter from this photo" form is open.
+    pub pending_assign: Option<AssignConfirm>,
+    /// Spreadsheet-style editor inside 3 Historial.
+    pub history_sheet: bool,
+    pub sheet_row: usize,
+    pub sheet_col: usize,
+    pub sheet_edit: Option<SheetEdit>,
+    pub sheet_new_date: Option<NaiveDate>,
+    pub sheet_new_value: Option<f64>,
+    pub sheet_new_note: String,
     pub import_input: String,
     pub toast: Option<Toast>,
     pub should_quit: bool,
@@ -352,6 +403,14 @@ impl App {
             period_sel: 0,
             photo_input: String::new(),
             batch: None,
+            pending_assign: None,
+            history_sheet: false,
+            sheet_row: 0,
+            sheet_col: 0,
+            sheet_edit: None,
+            sheet_new_date: None,
+            sheet_new_value: None,
+            sheet_new_note: String::new(),
             import_input: String::new(),
             toast: None,
             should_quit: false,
@@ -442,6 +501,16 @@ impl App {
         self.chart_offset = 0;
         self.registers_sel = 0;
         self.period_sel = 0;
+        self.reset_sheet_state();
+    }
+
+    pub fn reset_sheet_state(&mut self) {
+        self.sheet_row = 0;
+        self.sheet_col = 0;
+        self.sheet_edit = None;
+        self.sheet_new_date = None;
+        self.sheet_new_value = None;
+        self.sheet_new_note.clear();
     }
 
     pub fn cycle_meter(&mut self, delta: isize) {
@@ -463,6 +532,7 @@ impl App {
         let next = (cur + delta).rem_euclid(regs.len() as isize) as usize;
         self.register_idx = next;
         self.history_sel = 0;
+        self.reset_sheet_state();
     }
 
     pub fn register_choices(&self) -> Vec<(Meter, Register, String)> {
@@ -732,6 +802,10 @@ impl App {
             self.handle_overlay_key(key);
             return;
         }
+        if self.screen == Screen::History && self.history_sheet && self.sheet_edit.is_some() {
+            self.handle_sheet_edit_key(key);
+            return;
+        }
         match self.screen {
             Screen::Photos => {
                 self.handle_photos_key(key);
@@ -758,7 +832,10 @@ impl App {
                 return;
             }
             KeyCode::Esc => {
-                if self.screen == Screen::Dashboard {
+                if self.screen == Screen::History && self.history_sheet {
+                    self.history_sheet = false;
+                    self.reset_sheet_state();
+                } else if self.screen == Screen::Dashboard {
                     self.should_quit = true;
                 } else {
                     self.screen = Screen::Dashboard;
@@ -830,18 +907,29 @@ impl App {
                 KeyCode::Char('a') => self.open_add_reading_form(),
                 _ => {}
             },
-            Screen::History => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => self.history_sel = self.history_sel.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => self.history_sel = self.history_sel.saturating_add(1),
-                KeyCode::PageUp => self.history_sel = self.history_sel.saturating_sub(10),
-                KeyCode::PageDown => self.history_sel = self.history_sel.saturating_add(10),
-                KeyCode::Home => self.history_sel = 0,
-                KeyCode::End => self.history_sel = usize::MAX / 2,
-                KeyCode::Char('a') => self.open_add_reading_form(),
-                KeyCode::Char('e') => self.open_edit_selected_reading(),
-                KeyCode::Char('d') => self.confirm_delete_selected_reading(),
-                _ => {}
-            },
+            Screen::History => {
+                if self.history_sheet {
+                    self.handle_sheet_key(key);
+                } else {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => self.history_sel = self.history_sel.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') => self.history_sel = self.history_sel.saturating_add(1),
+                        KeyCode::PageUp => self.history_sel = self.history_sel.saturating_sub(10),
+                        KeyCode::PageDown => self.history_sel = self.history_sel.saturating_add(10),
+                        KeyCode::Home => self.history_sel = 0,
+                        KeyCode::End => self.history_sel = usize::MAX / 2,
+                        KeyCode::Char('a') => self.open_add_reading_form(),
+                        KeyCode::Char('e') => self.open_edit_selected_reading(),
+                        KeyCode::Char('d') => self.confirm_delete_selected_reading(),
+                        KeyCode::Char('s') => {
+                            self.history_sheet = true;
+                            self.reset_sheet_state();
+                            self.sheet_row = self.history_sel;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Screen::Meters => match key.code {
                 KeyCode::Left | KeyCode::Char('h') => self.meters_focus_meters = true,
                 KeyCode::Right | KeyCode::Char('l') => self.meters_focus_meters = false,
@@ -937,7 +1025,13 @@ impl App {
             MouseEventKind::ScrollUp => match self.screen {
                 Screen::Dashboard | Screen::Costs => self.cycle_meter(-1),
                 Screen::Charts => self.chart_offset = (self.chart_offset - 1).max(0),
-                Screen::History => self.history_sel = self.history_sel.saturating_sub(1),
+                Screen::History => {
+                    if self.history_sheet {
+                        self.sheet_row = self.sheet_row.saturating_sub(1);
+                    } else {
+                        self.history_sel = self.history_sel.saturating_sub(1);
+                    }
+                }
                 Screen::Meters => {
                     if self.meters_focus_meters {
                         self.cycle_meter(-1);
@@ -951,7 +1045,14 @@ impl App {
             MouseEventKind::ScrollDown => match self.screen {
                 Screen::Dashboard | Screen::Costs => self.cycle_meter(1),
                 Screen::Charts => self.chart_offset = self.chart_offset.saturating_add(1).min(1200),
-                Screen::History => self.history_sel = self.history_sel.saturating_add(1),
+                Screen::History => {
+                    if self.history_sheet {
+                        let rows = self.sheet_readings().map(|(_, _, r)| r.len() + 1).unwrap_or(1);
+                        self.sheet_row = (self.sheet_row + 1).min(rows - 1);
+                    } else {
+                        self.history_sel = self.history_sel.saturating_add(1);
+                    }
+                }
                 Screen::Meters => {
                     if self.meters_focus_meters {
                         self.cycle_meter(1);
@@ -1135,6 +1236,10 @@ impl App {
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 open_in_viewer(&ac.path);
             }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.open_new_meter_from_assign(ac);
+                return;
+            }
             KeyCode::Enter => {
                 let meters = self.meters();
                 let Some(m) = meters.get(ac.meter_idx) else {
@@ -1177,6 +1282,46 @@ impl App {
                 self.overlay = Some(Overlay::Assign(ac));
             }
         }
+    }
+
+    /// Open the standard form preconfigured to create a new meter from the serial/context of the
+    /// current batch photo. `pending_assign` keeps the assignment dialog so cancelling returns to
+    /// it, and the serial suggestion is prefilled from the CFE label / OCR tokens.
+    fn open_new_meter_from_assign(&mut self, ac: AssignConfirm) {
+        let suggestions = suggest_serial_from_text(&ac.serial_text);
+        let candidate = suggestions.first().cloned().unwrap_or_default();
+        // Numeric-only 8+ digit candidate defaults to water/mechanical; CFE-style defaults to
+        // electricity/digital. Everything stays editable in the form.
+        let water_guess = !candidate.is_empty()
+            && candidate.chars().all(|c| c.is_ascii_digit())
+            && candidate.len() >= 8;
+        let kind_idx = if water_guess { 1 } else { 0 };
+        let type_idx = if water_guess { 3 } else { 0 };
+        let dec_idx = if water_guess { 3 } else { 0 };
+        let name = if candidate.is_empty() { String::new() } else { candidate.clone() };
+        let serial = candidate.clone();
+        let title = format!("Nuevo medidor desde la foto {}/{}", ac.batch_index + 1, ac.total);
+        let hint_serial = if serial.is_empty() {
+            "Serie impresa del medidor (se recomienda capturarla; CFE es opcional)"
+        } else {
+            "Serie detectada por OCR; revísala/corrígela antes de crear"
+        };
+        let form = Form {
+            title,
+            fields: vec![
+                Field::text("Nombre", &name, "Nombre visible (ej. CFE ABC123)"),
+                Field::select("Tipo", &["Electricidad", "Agua"], kind_idx, "Electricidad = kWh, Agua = m³"),
+                Field::text("Serie", &serial, hint_serial),
+                Field::select("Medidor", &["digital", "bidirectional", "analog", "mechanical"], type_idx, "Tipo de medidor"),
+                Field::select("Decimales", &["0", "1", "2", "3"], dec_idx, "Decimales al mostrar la lectura"),
+                Field::text("Notas", "Creado desde lote de fotos", "Opcional"),
+            ],
+            focus: 0,
+            action: FormAction::AddMeterFromBatch { batch_index: ac.batch_index },
+            error: None,
+        };
+        self.pending_assign = Some(ac);
+        self.overlay = Some(Overlay::Form(form));
     }
 
     /// Build the reading confirmation for the current batch photo (assigned meter preselected).
@@ -1608,7 +1753,11 @@ impl App {
             }
             Overlay::Form(mut form) => match key.code {
                 KeyCode::Esc => {
-                    self.close_overlay();
+                    if let Some(ac) = self.pending_assign.take() {
+                        self.overlay = Some(Overlay::Assign(ac));
+                    } else {
+                        self.close_overlay();
+                    }
                 }
                 KeyCode::Enter => {
                     self.submit_form(form);
@@ -1720,6 +1869,8 @@ impl App {
                 } else {
                     self.backup_after_change();
                     self.history_sel = self.history_sel.saturating_sub(1);
+                    let rows = self.sheet_readings().map(|(_, _, r)| r.len()).unwrap_or(0);
+                    self.sheet_row = self.sheet_row.min(rows);
                     self.toast("Lectura eliminada", ToastKind::Ok);
                 }
             }
@@ -2138,10 +2289,15 @@ impl App {
     }
 
     fn submit_form(&mut self, form: Form) {
+        let keep_next_overlay = matches!(form.action, FormAction::AddMeterFromBatch { .. });
         let result = self.apply_form(&form);
         match result {
             Ok(msg) => {
-                self.overlay = None;
+                // Batch meter creation already opened the next assignment/verification dialog.
+                if !keep_next_overlay {
+                    self.overlay = None;
+                }
+                self.pending_assign = None;
                 self.toast(msg, ToastKind::Ok);
             }
             Err(e) => self.form_error(form, e.to_string()),
@@ -2229,6 +2385,55 @@ impl App {
                 self.set_meter(id);
                 self.selected_meter_id = Some(id);
                 Ok(format!("Medidor '{name}' creado"))
+            }
+            FormAction::AddMeterFromBatch { batch_index } => {
+                let name = trimmed(0);
+                if name.is_empty() {
+                    return Err(anyhow::anyhow!("el nombre es obligatorio"));
+                }
+                let kind = if form.fields[1].selected == 1 { MeterKind::Water } else { MeterKind::Electricity };
+                let serial = trimmed(2);
+                if serial.is_empty() {
+                    return Err(anyhow::anyhow!("escribe la serie del medidor para poder reconocerlo en próximas fotos"));
+                }
+                let mtype = val(3);
+                let decimals: i64 = val(4).parse().map_err(|_| anyhow::anyhow!("decimales inválidos"))?;
+                let notes = trimmed(5);
+                let id = self.db.add_meter(
+                    &name,
+                    kind,
+                    Some(serial.as_str()),
+                    None,
+                    &mtype,
+                    decimals,
+                    if notes.is_empty() { None } else { Some(notes.as_str()) },
+                )?;
+                self.db.add_register(id, "Consumo", RegisterRole::Consumption)?;
+                self.db.save_tariff(&seed::default_tariff(id, kind))?;
+                self.backup_after_change();
+                self.selected_meter_id = Some(id);
+                self.register_idx = 0;
+                let Some(ac) = self.pending_assign.take() else {
+                    return Err(anyhow::anyhow!("no hay una asignación de lote activa"));
+                };
+                let Some(mut batch) = self.batch.take() else {
+                    return Err(anyhow::anyhow!("el lote ya no está activo"));
+                };
+                if *batch_index < batch.assigned_meter_ids.len() {
+                    batch.assigned_meter_ids[*batch_index] = Some(id);
+                }
+                batch.index = *batch_index + 1;
+                if batch.index < batch.paths.len() {
+                    batch.stage = BatchStage::Assign;
+                    self.batch = Some(batch);
+                    self.begin_batch_assignment();
+                } else {
+                    batch.stage = BatchStage::Verify;
+                    batch.index = 0;
+                    self.batch = Some(batch);
+                    self.begin_batch_verification();
+                }
+                Ok(format!("Medidor '{}' creado con serie {} y asignado a la foto {}", name, serial, ac.batch_index + 1))
             }
             FormAction::EditMeter { id } => {
                 let Some(mut m) = self.db.get_meter(*id)? else { return Err(anyhow::anyhow!("medidor no encontrado")) };
@@ -2463,6 +2668,260 @@ impl App {
         } else {
             p
         }
+    }
+
+    // ------------------------------------------------------------ spreadsheet editor (Historial → s)
+
+    pub fn sheet_readings(&self) -> Option<(Meter, Register, Vec<Reading>)> {
+        let meter = self.selected_meter()?;
+        let reg = self.selected_register()?;
+        let readings = self.db.list_readings(reg.id).ok()?;
+        Some((meter, reg, readings))
+    }
+
+    fn start_sheet_edit(&mut self) {
+        let Some((meter, reg, readings)) = self.sheet_readings() else { return };
+        let row = self.sheet_row.min(readings.len());
+        let col = self.sheet_col.min(5);
+        let blank = row >= readings.len();
+        let initial = match col {
+            0 => meter.name.clone(),
+            1 => meter.serial.clone().unwrap_or_default(),
+            2 => reg.name.clone(),
+            3 => {
+                if blank {
+                    self.sheet_new_date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
+                } else {
+                    readings[row].reading_date.format("%Y-%m-%d").to_string()
+                }
+            }
+            4 => {
+                if blank {
+                    self.sheet_new_value.map(|v| fmt_num(v, 3)).unwrap_or_default()
+                } else {
+                    fmt_num(readings[row].value, 3)
+                }
+            }
+            5 => {
+                if blank {
+                    self.sheet_new_note.clone()
+                } else {
+                    readings[row].note.clone().unwrap_or_default()
+                }
+            }
+            _ => String::new(),
+        };
+        self.sheet_edit = Some(SheetEdit::new(&initial));
+    }
+
+    fn handle_sheet_key(&mut self, key: KeyEvent) {
+        let row_count = self.sheet_readings().map(|(_, _, r)| r.len() + 1).unwrap_or(1);
+        self.sheet_row = self.sheet_row.min(row_count.saturating_sub(1));
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => self.sheet_col = self.sheet_col.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => self.sheet_col = (self.sheet_col + 1).min(5),
+            KeyCode::Up | KeyCode::Char('k') => self.sheet_row = self.sheet_row.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.sheet_row = (self.sheet_row + 1).min(row_count.saturating_sub(1)),
+            KeyCode::Enter | KeyCode::F(2) => self.start_sheet_edit(),
+            KeyCode::Char('a') => {
+                let readings_len = self.sheet_readings().map(|(_, _, r)| r.len()).unwrap_or(0);
+                self.sheet_row = readings_len;
+                self.sheet_col = 3;
+                self.sheet_new_date = None;
+                self.sheet_new_value = None;
+                self.sheet_new_note.clear();
+                self.start_sheet_edit();
+            }
+            KeyCode::Char('d') | KeyCode::Delete => self.confirm_delete_sheet_reading(),
+            KeyCode::Char('s') => {
+                self.history_sheet = false;
+                self.reset_sheet_state();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_sheet_edit_key(&mut self, key: KeyEvent) {
+        let Some(edit) = self.sheet_edit.as_mut() else { return };
+        match key.code {
+            KeyCode::Esc => self.sheet_edit = None,
+            KeyCode::Enter => self.commit_sheet_edit(),
+            KeyCode::Backspace => edit.backspace(),
+            KeyCode::Delete => edit.delete(),
+            KeyCode::Left => edit.cursor = edit.cursor.saturating_sub(1),
+            KeyCode::Right => edit.cursor = (edit.cursor + 1).min(edit.len()),
+            KeyCode::Home => edit.cursor = 0,
+            KeyCode::End => edit.cursor = edit.len(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                edit.buffer.clear();
+                edit.cursor = 0;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
+                edit.insert(&c.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_sheet_edit(&mut self) {
+        let Some(edit) = self.sheet_edit.clone() else { return };
+        let Some((meter, reg, readings)) = self.sheet_readings() else { return };
+        let text = edit.buffer.trim().to_string();
+        let row = self.sheet_row.min(readings.len());
+        let col = self.sheet_col.min(5);
+        let blank = row >= readings.len();
+        let mut new_row_idx: Option<usize> = None;
+        let mut saved_msg: Option<String> = None;
+
+        let res: anyhow::Result<()> = (|| {
+            if blank {
+                match col {
+                    0 => {
+                        if text.is_empty() { anyhow::bail!("El nombre del medidor no puede estar vacío"); }
+                        let mut m = meter.clone();
+                        m.name = text.clone();
+                        self.db.update_meter(&m)?;
+                        saved_msg = Some("Medidor renombrado".into());
+                    }
+                    1 => {
+                        let mut m = meter.clone();
+                        m.serial = if text.is_empty() { None } else { Some(text.clone()) };
+                        self.db.update_meter(&m)?;
+                        saved_msg = Some("Serie del medidor actualizada".into());
+                    }
+                    2 => {
+                        if text.is_empty() { anyhow::bail!("El nombre del registro no puede estar vacío"); }
+                        if self.db.list_registers(meter.id)?.iter().any(|r| r.id != reg.id && r.name.eq_ignore_ascii_case(&text)) {
+                            anyhow::bail!("Ya existe un registro con ese nombre");
+                        }
+                        let mut r = reg.clone();
+                        r.name = text.clone();
+                        self.db.update_register(&r)?;
+                        saved_msg = Some("Registro renombrado".into());
+                    }
+                    3 => {
+                        let d = parse_date(&text).ok_or_else(|| anyhow::anyhow!("Fecha inválida (usa AAAA-MM-DD)"))?;
+                        if readings.iter().any(|r| r.reading_date == d) {
+                            anyhow::bail!("Ya existe una lectura en esa fecha para este registro");
+                        }
+                        self.sheet_new_date = Some(d);
+                    }
+                    4 => {
+                        if text.is_empty() {
+                            self.sheet_new_value = None;
+                        } else {
+                            let v = parse_user_value(&text).ok_or_else(|| anyhow::anyhow!("Valor inválido"))?;
+                            if v < 0.0 { anyhow::bail!("El valor no puede ser negativo"); }
+                            self.sheet_new_value = Some(v);
+                        }
+                    }
+                    5 => self.sheet_new_note = text.clone(),
+                    _ => {}
+                }
+                if matches!(col, 3 | 4 | 5) {
+                    if let (Some(d), Some(v)) = (self.sheet_new_date, self.sheet_new_value) {
+                        if readings.iter().any(|r| r.reading_date == d) {
+                            anyhow::bail!("Ya existe una lectura en esa fecha para este registro");
+                        }
+                        let note = if self.sheet_new_note.trim().is_empty() { None } else { Some(self.sheet_new_note.trim().to_string()) };
+                        let id = self.db.upsert_reading(reg.id, d, v, ReadingSource::Manual, None, None, note.as_deref())?;
+                        self.sheet_new_date = None;
+                        self.sheet_new_value = None;
+                        self.sheet_new_note.clear();
+                        let after = self.db.list_readings(reg.id)?;
+                        new_row_idx = after.iter().position(|r| r.id == id);
+                        saved_msg = Some(format!("Lectura creada: {} = {}", d.format("%d %b %Y"), fmt_num(v, 3)));
+                    }
+                }
+            } else {
+                let rd = &readings[row];
+                match col {
+                    0 => {
+                        if text.is_empty() { anyhow::bail!("El nombre del medidor no puede estar vacío"); }
+                        let mut m = meter.clone();
+                        m.name = text.clone();
+                        self.db.update_meter(&m)?;
+                        saved_msg = Some("Medidor renombrado".into());
+                    }
+                    1 => {
+                        let mut m = meter.clone();
+                        m.serial = if text.is_empty() { None } else { Some(text.clone()) };
+                        self.db.update_meter(&m)?;
+                        saved_msg = Some("Serie del medidor actualizada".into());
+                    }
+                    2 => {
+                        if text.is_empty() { anyhow::bail!("El nombre del registro no puede estar vacío"); }
+                        if self.db.list_registers(meter.id)?.iter().any(|r| r.id != reg.id && r.name.eq_ignore_ascii_case(&text)) {
+                            anyhow::bail!("Ya existe un registro con ese nombre");
+                        }
+                        let mut r = reg.clone();
+                        r.name = text.clone();
+                        self.db.update_register(&r)?;
+                        saved_msg = Some("Registro renombrado".into());
+                    }
+                    3 => {
+                        let d = parse_date(&text).ok_or_else(|| anyhow::anyhow!("Fecha inválida (usa AAAA-MM-DD)"))?;
+                        if readings.iter().any(|r| r.id != rd.id && r.reading_date == d) {
+                            anyhow::bail!("Ya existe una lectura en esa fecha para este registro");
+                        }
+                        self.db.update_reading_fields(rd.id, d, rd.value, rd.note.as_deref())?;
+                        let after = self.db.list_readings(reg.id)?;
+                        new_row_idx = after.iter().position(|r| r.id == rd.id);
+                    }
+                    4 => {
+                        if text.is_empty() { anyhow::bail!("El valor no puede quedar vacío"); }
+                        let v = parse_user_value(&text).ok_or_else(|| anyhow::anyhow!("Valor inválido"))?;
+                        if v < 0.0 { anyhow::bail!("El valor no puede ser negativo"); }
+                        self.db.update_reading_fields(rd.id, rd.reading_date, v, rd.note.as_deref())?;
+                    }
+                    5 => {
+                        let note = if text.is_empty() { None } else { Some(text.as_str()) };
+                        self.db.update_reading_fields(rd.id, rd.reading_date, rd.value, note)?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.sheet_edit = None;
+                self.backup_after_change();
+                let readings_now = self.db.list_readings(reg.id).map(|v| v.len()).unwrap_or(0);
+                if let Some(idx) = new_row_idx {
+                    self.sheet_row = idx.min(readings_now);
+                } else {
+                    self.sheet_row = self.sheet_row.min(readings_now);
+                }
+                if let Some(m) = saved_msg {
+                    self.toast(m, ToastKind::Ok);
+                }
+            }
+            Err(e) => {
+                self.toast(format!("✖ {e}"), ToastKind::Err);
+            }
+        }
+    }
+
+    fn confirm_delete_sheet_reading(&mut self) {
+        let Some(reg) = self.selected_register() else { return };
+        let readings = self.db.list_readings(reg.id).unwrap_or_default();
+        if self.sheet_row >= readings.len() {
+            self.toast("Fila vacía: escribe fecha y valor para crear una lectura", ToastKind::Info);
+            return;
+        }
+        let r = &readings[self.sheet_row];
+        self.overlay = Some(Overlay::Confirm {
+            title: "Borrar lectura de la hoja".into(),
+            message: format!(
+                "¿Borrar la lectura de {} del {} ({})?",
+                reg.name,
+                r.reading_date.format("%d %b %Y"),
+                fmt_num(r.value, 3)
+            ),
+            action: ConfirmAction::DeleteReading { id: r.id, label: format!("{} {}", reg.name, r.reading_date) },
+        });
     }
 
     pub fn readings_desc(&self, register_id: i64) -> Vec<Reading> {

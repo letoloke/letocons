@@ -3,11 +3,12 @@
 use crate::db::{now_iso, Db};
 use crate::model::*;
 use crate::seed::default_tariff;
+use crate::serial::serial_core;
 use calamine::{open_workbook_auto, Reader};
 use chrono::{NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -76,6 +77,66 @@ pub fn parse_number(s: &str) -> Option<f64> {
     Some(if negative { -v } else { v })
 }
 
+/// Meter name without a trailing brand parenthetical, e.g. "Agua 25-15209999 (ARAD)" →
+/// "Agua 25-15209999". Used for spreadsheet-style CSV column labels and matching.
+pub fn strip_brand_suffix(name: &str) -> String {
+    let t = name.trim();
+    if t.ends_with(')') {
+        if let Some(pos) = t.rfind(" (") {
+            let base = t[..pos].trim();
+            if !base.is_empty() {
+                return base.to_string();
+            }
+        }
+    }
+    t.to_string()
+}
+
+/// Serial label for CSV columns: drop an optional leading CFE prefix, keep other punctuation.
+pub fn export_serial_label(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("CFE") {
+        let rest = rest.trim_start_matches([' ', '-', '_']);
+        if rest.len() >= 4 && rest.len() < t.len() {
+            return rest.to_string();
+        }
+    }
+    t.to_string()
+}
+
+fn csv_number(v: f64) -> String {
+    let s = format!("{:.6}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" { "0".into() } else { s.to_string() }
+}
+
+fn meter_label_keys(m: &Meter) -> Vec<String> {
+    let mut keys = vec![norm_key(&m.name)];
+    let base = norm_key(&strip_brand_suffix(&m.name));
+    if !base.is_empty() && !keys.contains(&base) {
+        keys.push(base);
+    }
+    if let Some(raw) = m.serial.as_deref().filter(|s| !s.trim().is_empty()) {
+        let n = norm_key(raw);
+        for cand in [n, norm_key(&serial_core(raw))] {
+            if !cand.is_empty() && !keys.contains(&cand) {
+                keys.push(cand);
+            }
+        }
+        if m.kind == MeterKind::Water {
+            let alias = norm_key(&format!("agua {raw}"));
+            if !alias.is_empty() && !keys.contains(&alias) {
+                keys.push(alias);
+            }
+            let alias_core = norm_key(&format!("agua {}", serial_core(raw)));
+            if !alias_core.is_empty() && !keys.contains(&alias_core) {
+                keys.push(alias_core);
+            }
+        }
+    }
+    keys
+}
+
 fn resolve_register(db: &Db, key: &str) -> Result<Option<(Meter, Register)>> {
     let k = norm_key(key);
     if k.is_empty() {
@@ -88,25 +149,19 @@ fn resolve_register(db: &Db, key: &str) -> Result<Option<(Meter, Register)>> {
             all_regs.push((m.clone(), r));
         }
     }
-    // 1) exact meter name / serial → that meter's default consumption register
+    // 1) exact meter name / name without brand / serial / "Agua <serial>" → default register
     for m in &meters {
-        let name = norm_key(&m.name);
-        let serial = m.serial.as_deref().map(norm_key).unwrap_or_default();
-        if k == name || (!serial.is_empty() && k == serial) {
+        if meter_label_keys(m).iter().any(|key| *key == k) {
             if let Some(r) = db.default_register(m.id)? {
                 return Ok(Some((m.clone(), r)));
             }
         }
     }
-    // 2) combined "meter - register", "serial register", "meter register"
+    // 2) combined "meter register", "serial register", "base name register", etc.
     for (m, r) in &all_regs {
-        let name = norm_key(&m.name);
-        let serial = m.serial.as_deref().map(norm_key).unwrap_or_default();
         let reg = norm_key(&r.name);
-        for combo in [
-            format!("{name} {reg}"),
-            format!("{serial} {reg}"),
-        ] {
+        for mk in meter_label_keys(m) {
+            let combo = format!("{mk} {reg}");
             if !combo.trim().is_empty() && k == combo {
                 return Ok(Some((m.clone(), r.clone())));
             }
@@ -444,7 +499,18 @@ pub fn import_file(db: &Db, path: &Path, default_meter: Option<&str>, dry_run: b
     Ok(imp.report)
 }
 
-/// Export all readings in a long CSV format that `import_file` understands again.
+/// Export all readings in the spreadsheet-style wide CSV format:
+///
+/// ```csv
+/// Date,ABC123,DEF456,Agua 25-15209999
+/// 2026-12-18,16191,26450,6262
+/// ```
+///
+/// One column per enabled register. Electricity columns use the serial (without an optional
+/// `CFE` prefix); water columns use the meter name without its trailing brand parenthetical;
+/// meters with several registers append the register name (`DEMO-02 Importación`).
+/// The same file imports back with `import_file`. Returns the number of non-empty readings
+/// written (not the number of date rows).
 pub fn export_csv(db: &Db, path: &Path) -> Result<usize> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -452,31 +518,70 @@ pub fn export_csv(db: &Db, path: &Path) -> Result<usize> {
         }
     }
     let mut wtr = csv::Writer::from_path(path)?;
-    wtr.write_record([
-        "meter", "serial", "kind", "register", "role", "unit", "date", "value", "source", "note",
-    ])?;
-    let mut n = 0;
-    for meter in db.list_meters(true)? {
-        for reg in db.list_registers(meter.id)? {
-            for r in db.list_readings(reg.id)? {
-                wtr.write_record([
-                    meter.name.as_str(),
-                    meter.serial.as_deref().unwrap_or(""),
-                    meter.kind.as_str(),
-                    reg.name.as_str(),
-                    reg.role.as_str(),
-                    meter.kind.default_unit(),
-                    &r.reading_date.format("%Y-%m-%d").to_string(),
-                    &format!("{:.6}", r.value).trim_end_matches('0').trim_end_matches('.').to_string(),
-                    r.source.as_str(),
-                    r.note.as_deref().unwrap_or(""),
-                ])?;
+
+    // (meter, register, column label)
+    let mut cols: Vec<(Meter, Register, String)> = Vec::new();
+    for m in db.list_meters(true)? {
+        let regs: Vec<Register> = db.list_registers(m.id)?.into_iter().filter(|r| r.enabled).collect();
+        let multi = regs.len() > 1;
+        for r in regs {
+            let base = match (m.kind, m.serial.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+                (MeterKind::Electricity, Some(serial)) => export_serial_label(serial),
+                _ => strip_brand_suffix(&m.name),
+            };
+            let mut label = if multi { format!("{base} {}", r.name) } else { base };
+            if cols.iter().any(|(_, _, l)| *l == label) {
+                label = format!("{} {}", strip_brand_suffix(&m.name), r.name);
+            }
+            let root = label.clone();
+            let mut n = 2;
+            while cols.iter().any(|(_, _, l)| *l == label) {
+                label = format!("{root} {n}");
                 n += 1;
             }
+            cols.push((m.clone(), r, label));
         }
     }
+    if cols.is_empty() {
+        wtr.write_record(["Date"])?;
+        wtr.flush()?;
+        return Ok(0);
+    }
+
+    let mut header: Vec<String> = Vec::with_capacity(cols.len() + 1);
+    header.push("Date".into());
+    for (_, _, label) in &cols {
+        header.push(label.clone());
+    }
+    wtr.write_record(&header)?;
+
+    let mut maps: Vec<BTreeMap<NaiveDate, f64>> = Vec::with_capacity(cols.len());
+    let mut dates: BTreeSet<NaiveDate> = BTreeSet::new();
+    for (_, reg, _) in &cols {
+        let mut map = BTreeMap::new();
+        for r in db.list_readings(reg.id)? {
+            dates.insert(r.reading_date);
+            map.insert(r.reading_date, r.value);
+        }
+        maps.push(map);
+    }
+    let mut written = 0usize;
+    for date in dates {
+        let mut row: Vec<String> = Vec::with_capacity(cols.len() + 1);
+        row.push(date.format("%Y-%m-%d").to_string());
+        for map in &maps {
+            match map.get(&date) {
+                Some(v) => {
+                    row.push(csv_number(*v));
+                    written += 1;
+                }
+                None => row.push(String::new()),
+            }
+        }
+        wtr.write_record(&row)?;
+    }
     wtr.flush()?;
-    Ok(n)
+    Ok(written)
 }
 
 // ------------------------------------------------------------ device bundle
@@ -1183,5 +1288,64 @@ mod tests {
     fn norm() {
         assert_eq!(norm_key("  Agua  Núm. 1 "), "agua num 1");
         assert_eq!(norm_key("m³"), "m3");
+    }
+
+    fn seed_two_meter_db() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        let e = db.add_meter("CFE ABC123", MeterKind::Electricity, Some("CFE ABC123"), None, "digital", 0, None).unwrap();
+        let er = db.add_register(e, "Consumo", RegisterRole::Consumption).unwrap();
+        db.save_tariff(&default_tariff(e, MeterKind::Electricity)).unwrap();
+        let w = db.add_meter("Agua 25-15209999 (ARAD)", MeterKind::Water, Some("25-15209999"), None, "mechanical", 3, None).unwrap();
+        let wr = db.add_register(w, "Consumo", RegisterRole::Consumption).unwrap();
+        db.save_tariff(&default_tariff(w, MeterKind::Water)).unwrap();
+        db.upsert_reading(er, d(2026, 12, 18), 16191.0, ReadingSource::Manual, None, None, None).unwrap();
+        db.upsert_reading(er, d(2026, 12, 19), 16192.0, ReadingSource::Manual, None, None, None).unwrap();
+        db.upsert_reading(wr, d(2026, 12, 18), 6262.0, ReadingSource::Manual, None, None, None).unwrap();
+        db.upsert_reading(wr, d(2026, 12, 19), 6267.0, ReadingSource::Manual, None, None, None).unwrap();
+        db
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn exports_spreadsheet_wide_layout_like_attachment() {
+        let db = seed_two_meter_db();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("formarcfeagua.csv");
+        let n = export_csv(&db, &out).unwrap();
+        assert_eq!(n, 4);
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            text,
+            "Date,ABC123,Agua 25-15209999\n2026-12-18,16191,6262\n2026-12-19,16192,6267\n"
+        );
+    }
+
+    #[test]
+    fn imports_attachment_style_wide_csv_into_existing_meters() {
+        let db = seed_two_meter_db();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("formarcfeagua.md.csv");
+        std::fs::write(
+            &file,
+            "Date,ABC123,Agua 25-15209999\n2026-12-20,16195,6271\n2026-12-21,16197,\n",
+        )
+        .unwrap();
+        let rep = import_file(&db, &file, None, false).unwrap();
+        assert_eq!(rep.layout, "Formato ancho (fecha + una columna por medidor/registro)");
+        assert_eq!(rep.readings, 3);
+        assert_eq!(rep.meters_created, 0);
+        assert_eq!(rep.skipped, 0);
+        let meters = db.list_meters(false).unwrap();
+        assert_eq!(meters.len(), 2);
+        let e = meters.iter().find(|m| m.kind == MeterKind::Electricity).unwrap();
+        let er = db.default_register(e.id).unwrap().unwrap();
+        assert_eq!(db.get_reading(er.id, d(2026, 12, 20)).unwrap().unwrap().value, 16195.0);
+        let w = meters.iter().find(|m| m.kind == MeterKind::Water).unwrap();
+        let wr = db.default_register(w.id).unwrap().unwrap();
+        assert_eq!(db.get_reading(wr.id, d(2026, 12, 20)).unwrap().unwrap().value, 6271.0);
+        assert!(db.get_reading(wr.id, d(2026, 12, 21)).unwrap().is_none());
     }
 }

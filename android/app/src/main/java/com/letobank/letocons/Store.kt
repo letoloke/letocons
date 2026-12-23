@@ -591,20 +591,7 @@ object Store {
         }
     }
 
-    fun exportCsv(data: AppData): String {
-        val sb = StringBuilder("meter,serial,kind,register,role,unit,date,value,source,note\n")
-        fun esc(s: String?): String {
-            val v = s ?: ""
-            return if (v.contains(',') || v.contains('"') || v.contains('\n')) "\"" + v.replace("\"", "\"\"") + "\"" else v
-        }
-        for (m in data.meters) for (r in m.registers) for (rd in r.readings) {
-            sb.append(listOf(
-                esc(m.name), esc(m.serial), m.kind, esc(r.name), r.role, if (m.kind == "water") "m³" else "kWh",
-                rd.date, rd.value.toString(), rd.source, esc(rd.note),
-            ).joinToString(",")).append('\n')
-        }
-        return sb.toString()
-    }
+    fun exportCsv(data: AppData): String = csvExport(data)
 
     /** Import/merge a `.letocons.zip` stream into `data` (seed and Android/desktop exchange use the same format). */
     fun importBundle(ctx: Context, data: AppData, input: InputStream, sourceName: String = ""): ImportReport {
