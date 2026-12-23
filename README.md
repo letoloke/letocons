@@ -70,11 +70,11 @@ Keys (also in `?` inside the app):
 
 | Section | Keys |
 |---|---|
-| Global | `1`–`9` / `Tab` tabs · `[` `]` previous/next meter · `r` next register · `?` help · `q`/`Ctrl+C` quit · mouse: tabs, meters, wheel |
+| Global | `1`–`9` / `Tab` tabs · `[` `]` previous/next meter · `G` cycle meter group · `r` next register · `?` help · `q`/`Ctrl+C` quit · mouse: tabs, meters, wheel |
 | 1 Resumen | `↑`/`↓` or click meter · `a` add reading · `f` photos · `i` import · `g`/`Enter` charts · `c` costs · `t` targets |
 | 2 Gráficas | `g` Día → Semana → Mes · `m` braille line ↔ bars · `c` compare consumption registers of the same kind · `←`/`→` move window · `Inicio` today · `a` add reading |
-| 3 Historial | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` · `a` add · `e` edit · `d` delete · `s` spreadsheet editor · `r` register |
-| 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `a` new meter · `n` new register · `e` edit · `d` delete |
+| 3 Historial | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` · `a` add · `e` edit · `d` delete · `s` spreadsheet editor (includes Grupo column) · `r` register |
+| 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `G` cycle group · `a` new meter · `n` new register · `e` edit (including Grupo) · `d` delete |
 | 5 Costos | `↑`/`↓` meter · `t` edit tariff (blocks, IVA, fixed charge, flat price, export credit, cycle anchor/days) · `p` add/update a billed period |
 | 6 Metas | `↑`/`↓` choose · `a` new target, `e` edit, `d` delete · alerts at 90% and 100% |
 | 7 Fotos | drag one or more photos/folder into the terminal or paste paths → `Enter` starts the batch · per photo: verify serial/meter (`←`/`→`, `Enter`) · then verify each reading as usual · `Alt+Enter` new input line · `o`/`Ctrl+O` opens the photo |
@@ -128,8 +128,17 @@ Date,ABC123,DEF456,Agua 25-15209999
 
 Edit readings and meter data directly in a grid instead of one dialog per value:
 
-- **Desktop:** in **3 Historial** press **`s`**. The sheet shows the selected meter/register's readings (ascending) plus a blank new row. Columns: **Medidor | Serie | Registro | Fecha | Valor | Nota**. `↑↓←→`/`hjkl` move, `Enter` edits the cell, `Enter` commits, `Esc` cancels cell edit, `a` starts a new row (type the date, `→`, then the value), `d` deletes the row, `s`/`Esc` returns to the list. Changing Medidor/Serie updates the meter; Registro renames the register (duplicates rejected); Fecha moves the reading (date collisions rejected); Valor/Nota update the reading. Every commit is saved and backed up.
-- **Android:** **Historial → ▦ Hoja** (or **Ajustes → ▦ Hoja de cálculo**). Tap any cell to edit it; the same columns and rules apply (Medidor/Serie/Registro affect the selected meter/register, Fecha/Valor/Nota affect that reading). Horizontal scroll shows all columns; the last row button adds a reading with date/value/note; the trash cell deletes a reading with confirmation. Changes are saved immediately and refresh all screens on close.
+- **Desktop:** in **3 Historial** press **`s`**. The sheet shows the selected meter/register's readings (ascending) plus a blank new row. Columns: **Medidor | Grupo | Serie | Registro | Fecha | Valor | Nota**. `↑↓←→`/`hjkl` move, `Enter` edits the cell, `Enter` commits, `Esc` cancels cell edit, `a` starts a new row (type the date, `→`, then the value), `d` deletes the row, `s`/`Esc` returns to the list. Changing Medidor/Grupo/Serie updates the meter; Registro renames the register (duplicates rejected); Fecha moves the reading (date collisions rejected); Valor/Nota update the reading. Every commit is saved and backed up.
+- **Android:** **Historial → ▦ Hoja** (or **Ajustes → ▦ Hoja de cálculo**). Tap any cell to edit it; the same columns and rules apply (Medidor/Grupo/Serie/Registro affect the selected meter/register, Fecha/Valor/Nota affect that reading). Horizontal scroll shows all columns; the last row button adds a reading with date/value/note; the trash cell deletes a reading with confirmation. Changes are saved immediately and refresh all screens on close.
+
+### Meter groups (locations)
+
+Meters can be assigned to a **grupo / ubicación**. This demo build ships with neutral preset groups: **Casa, Oficina, Local, Jardín** (plus **Sin grupo**); real presets or custom values travel with imported bundles.
+
+- **Data model:** the group is stored on each meter's `location` field (SQLite on desktop, `meters[].location` in Android's JSON store, and `location` in `.letocons.zip` bundles), so groups survive backup, export, Android↔desktop bundle sync and CSV-independent round-trips.
+- **Desktop TUI:** press **`G`** on any main screen to cycle the visible group: **Todos → preset/custom groups that have meters → Sin grupo**. The dashboard/meter list filters to that group. Create/edit a meter (`4 Medidores` → `a`/`e`) to pick its group, or edit the **Grupo** cell in the spreadsheet editor (`3 Historial` → `s`). The group also appears in the meter detail, history header and the help overlay.
+- **Android:** **Inicio/Gráficas/Historial/Foto** show a **Grupo** chip row with counts for non-empty groups (preset order, `Sin grupo` last) above the meters of the selected group. **Ajustes → Medidores y grupos** lists every preset/custom group with its meter count, including empty groups, and **Añadir medidor** / **Crear medidor desde la foto** include a group selector. The sheet editor (`▦ Hoja`) has a **Grupo** column; tapping it opens a chip picker with `Sin grupo`, presets and existing custom groups.
+- Custom group names already present on meters are preserved in every selector; unknown imported locations become selectable groups automatically.
 
 ### Import formats
 
@@ -187,7 +196,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.2.4.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.2.5.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -218,11 +227,11 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 - **Offline only**: `filesDir/letocons.json` + `filesDir/photos/`. No server, no account, no network permission requested.
 - **Demo seed**: on first launch the app imports the bundled `assets/seed.letocons.zip` (4 demo meters, 28 readings, no photos). Import a package from the desktop to replace/extend it with your own data.
 - **Tabs**:
-  - **Inicio**: meter/register chips, last reading/status, cards (last day, last 7 days, current month + forecast + cost, current cycle cost), 30-day braille line chart, alerts/targets. Buttons for manual reading and photo OCR.
+  - **Inicio**: group chips (count per location) + meter/register chips for the selected group, last reading/status, cards (last day, last 7 days, current month + forecast + cost, current cycle cost), 30-day braille line chart, alerts/targets. Buttons for manual reading and photo OCR.
   - **Gráficas**: day/week/month, line/bars braille chart, window paging, compare consumption registers of the same kind, stats, projection, anomalies and a month calendar heatmap.
   - **Historial**: readings for the selected register, usage per day, edit/delete, add manual reading.
   - **Foto (batches)**: camera (`TakePicture`) or multi-select gallery (`PickMultipleVisualMedia`, up to 50 per batch). On-device ML Kit OCR runs on the full image plus upscaled label crops (reused for both serial matching and reading candidates). **Step 1** assigns each photo to a meter one by one: it shows a large upright preview (EXIF-normalized, rotated to the chosen orientation, pinch/pan zoom), detected serial/matches with ambiguity warnings, meter chips and the **Crear medidor nuevo** action; confirm or correct. **Step 2** verifies each reading as usual with the assigned meter preselected, OCR candidates, date/value/note and mandatory confirmation. The review preview takes about half the top of the screen and automatically zooms/focuses on the OCR box of the reading digits (fallback: lower-middle of the photo); pinch/pan adjusts zoom. Confirm advances to the next photo; cancelling stops the rest while keeping saved readings. First readings/analog have no prefilled value. Audit copy with 90-day purge.
-  - **Ajustes**: export/import `.letocons.zip`, export CSV, meters list, new meter, new target, active targets, about. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
+  - **Ajustes**: export/import `.letocons.zip`, export CSV, meters grouped by location (including empty preset groups), new meter, new target, active targets, about. Each meter can be assigned to a group from the new/edit dialogs and from the **Grupo** column of the spreadsheet editor. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
 - **Widget**: "letocons · lectura rápida" (3×2): shows the latest reading for the first active meter with readings, and one tap opens the app with the **Nueva lectura** dialog already open (`ACTION_QUICK_READING`).
 - **No network permission** is declared. Camera photos are taken through the system camera via `FileProvider`; no CAMERA permission is required.
 
@@ -233,7 +242,7 @@ Both directions use `letocons-YYYYMMDD.letocons.zip` containing `bundle.json` an
 1. **Android → desktop**: Ajustes → *Exportar paquete .letocons.zip* → save to Downloads → copy to the PC. On the desktop: `letocons bundle import FILE.zip` or `Ajustes (9) → i`. It previews counts, then applies.
 2. **Desktop → Android**: `letocons bundle export FILE.letocons.zip` or `Ajustes (9) → z`; transfer the file to the phone; Android Ajustes → *Importar paquete desde archivo*.
 3. Merge rules: meters match by serial (preferred) or normalized name; registers by normalized name; readings by (register, date) and only overwrite when the incoming `updated_at` is newer; tariffs when newer; billing periods by start date; targets by (register, metric, period); photos by SHA-256 (file extracted/added once and linked to the reading). Both apps implement the same rules.
-4. CSV export works on both sides; CSV import is desktop-only.
+4. CSV export and import work on both sides (desktop `Importar` / Android **Ajustes → Importar lecturas CSV**); columns match existing meters first and unmatched columns create new meters.
 
 The bundle format is verified round-trip between the Android app and the desktop core in both directions.
 

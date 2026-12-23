@@ -169,9 +169,30 @@ fun Panel(title: String? = null, modifier: Modifier = Modifier, content: @Compos
 
 @Composable
 fun MeterChips(meters: List<Meter>, selectedId: Long?, onSelect: (Long) -> Unit) {
-    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        for (m in meters.filter { !it.archived }) {
-            Chip(m.name, m.id == selectedId) { onSelect(m.id) }
+    val active = meters.filter { !it.archived }
+    if (active.isEmpty()) return
+    val groups = orderedActiveGroups(active)
+    val current = active.firstOrNull { it.id == selectedId }?.let { groupName(it) } ?: groups.firstOrNull() ?: UNGROUPED
+    val curCanon = groups.firstOrNull { it.equals(current, ignoreCase = true) } ?: current
+    Column(modifier = Modifier.padding(bottom = 2.dp)) {
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Mono("Grupo ", color = Muted, size = 10)
+            for (g in groups) {
+                val count = active.count { groupName(it).equals(g, ignoreCase = true) }
+                val selected = g.equals(curCanon, ignoreCase = true)
+                Chip("$g ($count)", selected) {
+                    val first = active.firstOrNull { groupName(it).equals(g, ignoreCase = true) }
+                    if (first != null && first.id != selectedId) onSelect(first.id)
+                }
+            }
+        }
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            for (m in active.filter { groupName(it).equals(curCanon, ignoreCase = true) }) {
+                Chip(m.name, m.id == selectedId) { onSelect(m.id) }
+            }
         }
     }
 }
@@ -418,7 +439,7 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
         MeterChips(active, meter.id, onSelectMeter)
         RegisterChips(meter, reg?.id) { selectedRegId = it }
         Panel("Medidor") {
-            Mono("${meter.name} · ${if (meter.kind == "water") "Agua" else "Electricidad"} · ${meter.meterType}", color = Accent, size = 14, bold = true)
+            Mono("${meter.name} · ${groupName(meter)} · ${if (meter.kind == "water") "Agua" else "Electricidad"} · ${meter.meterType}", color = Accent, size = 14, bold = true)
             Mono(
                 if (last != null) "Registro ${reg?.name ?: "—"} · última lectura ${fmtQty(last.value, meter.readingDecimals)} $unit el ${lastDate?.let { fmtDateEs(it) } ?: last.date}"
                 else "Registro ${reg?.name ?: "—"} · sin lecturas todavía",
@@ -1403,6 +1424,7 @@ private fun AddMeterFromBatchDialog(
     var kind by remember { mutableStateOf("electricity") }
     var meterType by remember { mutableStateOf("digital") }
     var decimals by remember { mutableStateOf("0") }
+    var group by remember { mutableStateOf(UNGROUPED) }
     var notes by remember { mutableStateOf("Creado desde lote de fotos") }
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
@@ -1440,6 +1462,10 @@ private fun AddMeterFromBatchDialog(
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     for (dc in listOf("0", "1", "2", "3")) Chip(dc, decimals == dc) { decimals = dc }
                 }
+                Mono("Grupo / ubicación", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (g in meterGroupOptions(data.meters)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
+                }
                 OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notas (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
             }
@@ -1454,7 +1480,7 @@ private fun AddMeterFromBatchDialog(
                         name = name.trim(),
                         kind = kind,
                         serial = serial.trim(),
-                        location = null,
+                        location = if (group.equals(UNGROUPED, ignoreCase = true)) null else group,
                         meterType = meterType,
                         readingDecimals = decimals.toIntOrNull() ?: 0,
                         notes = notes.trim().ifEmpty { null },
@@ -1643,13 +1669,18 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             OutlinedButton(onClick = { importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*")) }, modifier = Modifier.fillMaxWidth()) { Mono("Importar lecturas CSV (Date + columnas)", color = Fg, size = 12) }
             Mono("Formato: Date,ABC123,DEF456,...,Agua 25-15209999 — una columna por medidor; la primera fila son encabezados.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
         }
-        Panel("Medidores") {
-            for (m in data.meters.filter { !it.archived }) {
-                Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
-                    Mono("● ${m.name}", color = Fg, size = 13, bold = true)
-                    val t = m.tariff
-                    Mono("${if (m.kind == "water") "Agua" else "Electricidad"} · ${m.meterType} · serie ${m.serial ?: "—"} · ${m.registers.size} registro(s)", color = Muted, size = 11)
-                    Mono("Tarifa: ${t?.name ?: "sin tarifa"} · ${if (t?.kind == "flat") "plana ${t.flatPrice?.let { fmtMoney(it) } ?: "—"} /${kindUnit(m.kind)}" else "bloques CFE · IVA ${t?.taxPct ?: 0.0}% · fijo ${fmtMoney(t?.fixedCharge ?: 0.0)}"}", color = Muted, size = 11)
+        Panel("Medidores y grupos") {
+            val activeMeters = data.meters.filter { !it.archived }
+            for (g in meterGroupOptions(data.meters)) {
+                val ms = activeMeters.filter { groupName(it).equals(g, ignoreCase = true) }
+                Mono("▸ $g (${ms.size})", color = if (ms.isEmpty()) Muted else Accent, size = 12, bold = true, modifier = Modifier.padding(top = 4.dp))
+                for (m in ms) {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        Mono("● ${m.name}", color = Fg, size = 13, bold = true)
+                        val t = m.tariff
+                        Mono("${if (m.kind == "water") "Agua" else "Electricidad"} · ${m.meterType} · serie ${m.serial ?: "—"} · ${m.registers.size} registro(s)", color = Muted, size = 11)
+                        Mono("Tarifa: ${t?.name ?: "sin tarifa"} · ${if (t?.kind == "flat") "plana ${t.flatPrice?.let { fmtMoney(it) } ?: "—"} /${kindUnit(m.kind)}" else "bloques CFE · IVA ${t?.taxPct ?: 0.0}% · fijo ${fmtMoney(t?.fixedCharge ?: 0.0)}"}", color = Muted, size = 11)
+                    }
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -1690,6 +1721,7 @@ fun AddMeterDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Un
     var name by remember { mutableStateOf("") }
     var kind by remember { mutableStateOf("electricity") }
     var serial by remember { mutableStateOf("") }
+    var group by remember { mutableStateOf(UNGROUPED) }
     var meterType by remember { mutableStateOf("digital") }
     var decimals by remember { mutableStateOf("0") }
     var notes by remember { mutableStateOf("") }
@@ -1707,6 +1739,10 @@ fun AddMeterDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Un
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(value = serial, onValueChange = { serial = it }, label = { Text("Serie (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
+                Mono("Grupo / ubicación", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (g in meterGroupOptions(data.meters)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
+                }
                 Mono("Tipo de medidor", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     for (t in listOf("digital", "bidirectional", "analog", "mechanical")) Chip(t, meterType == t) { meterType = t }
@@ -1722,7 +1758,7 @@ fun AddMeterDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Un
         confirmButton = {
             TextButton(onClick = {
                 if (name.trim().isEmpty()) { error = "El nombre es obligatorio"; return@TextButton }
-                Store.addMeter(data, name, kind, serial, null, meterType, decimals.toIntOrNull() ?: 0, notes)
+                Store.addMeter(data, name, kind, serial, if (group.equals(UNGROUPED, ignoreCase = true)) null else group, meterType, decimals.toIntOrNull() ?: 0, notes)
                 onSaved("Medidor '${name.trim()}' creado")
             }) { Mono("Crear", color = Accent, size = 13, bold = true) }
         },

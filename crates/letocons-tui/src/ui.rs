@@ -361,7 +361,7 @@ impl App {
         let t = self.theme();
         let _ = t;
         match self.screen {
-            Screen::Dashboard => " ↑↓/[ ] medidor · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · ? ayuda · q salir".into(),
+            Screen::Dashboard => " ↑↓/[ ] medidor · G grupo · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · ? ayuda · q salir".into(),
             Screen::Charts => " g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · [ ] medidor · a lectura · ? ayuda".into(),
             Screen::History => {
                 if self.history_sheet {
@@ -370,7 +370,7 @@ impl App {
                     " ↑↓ mover · a añadir · e editar · d borrar · s hoja de cálculo · r registro · [ ] medidor · ? ayuda".into()
                 }
             }
-            Screen::Meters => " ←→ panel · ↑↓ elegir · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
+            Screen::Meters => " ←→ panel · ↑↓ elegir · G grupo · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
             Screen::Costs => " ↑↓/[ ] medidor · t editar tarifa · p periodo facturado · 6 metas · ? ayuda".into(),
             Screen::Targets => " ↑↓ elegir · a nueva meta · e editar · d borrar · ? ayuda".into(),
             Screen::Photos => " Arrastra varias fotos o una carpeta · Alt+Enter otra línea · Enter analizar lote · Esc volver · Ctrl+U limpiar".into(),
@@ -383,13 +383,13 @@ impl App {
 
     fn draw_dashboard(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
-        let meters = self.meters();
+        let meters = self.visible_meters();
         let sel_idx = self.selected_meter_index();
         let left_w = if area.width >= 120 { 36 } else { 30 };
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
         // Meter list.
         let list_area = cols[0];
-        let block = panel(format!("Medidores · {}", meters.len()), &t, true);
+        let block = panel(format!("Medidores · {} · {}", self.group_filter_label(), meters.len()), &t, true);
         let li = inner(list_area);
         frame.render_widget(block, list_area);
         self.meter_hits.clear();
@@ -407,7 +407,11 @@ impl App {
                 frame.buffer_mut().set_string(li.x, y, " ".repeat(li.width as usize), base);
                 let dot_color = if m.kind == MeterKind::Water { t.series[1] } else { t.series[0] };
                 put(frame.buffer_mut(), li, li.x, y, "●", Style::default().fg(dot_color).bg(if selected { t.sel_bg } else { t.bg }));
-                let name = clip(&m.name, (li.width as usize).saturating_sub(3));
+                let shown_name = match m.location.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                    Some(g) => format!("[{g}] {}", m.name),
+                    None => m.name.clone(),
+                };
+                let name = clip(&shown_name, (li.width as usize).saturating_sub(3));
                 put(frame.buffer_mut(), li, li.x + 2, y, &name, style);
                 // Latest value on the right if room.
                 if li.width >= 28 {
@@ -444,7 +448,13 @@ impl App {
         let info = panel("Medidor seleccionado", &t, true);
         let ii = inner(rows[0]);
         frame.render_widget(info, rows[0]);
-        let title = format!("{}  ·  {}  ·  {}", meter.name, meter.kind.label(), meter_type_label(&meter.meter_type));
+        let title = format!(
+            "{}  ·  {}  ·  {}  ·  {}",
+            meter.name,
+            meter.location.as_deref().filter(|g| !g.trim().is_empty()).unwrap_or("Sin grupo"),
+            meter.kind.label(),
+            meter_type_label(&meter.meter_type)
+        );
         put(frame.buffer_mut(), ii, ii.x, ii.y, &clip(&title, ii.width as usize), bold(&t, t.accent));
         let readings = self.db.list_readings(reg.id).unwrap_or_default();
         let last = readings.last();
@@ -939,7 +949,7 @@ impl App {
             rows[0],
             rows[0].x,
             rows[0].y,
-            &clip(&format!("Medidor: {} [ ]   ·   Registro: {} (r)   ·   {} lectura(s)", meter.name, reg.name, readings.len()), rows[0].width as usize),
+            &clip(&format!("Medidor: {} ({}) [ ]   ·   Registro: {} (r)   ·   {} lectura(s)", meter.name, meter.location.as_deref().filter(|g| !g.trim().is_empty()).unwrap_or("Sin grupo"), reg.name, readings.len()), rows[0].width as usize),
             fg(&t, t.fg),
         );
         let table_area = rows[1];
@@ -1022,7 +1032,7 @@ impl App {
         let Some((meter, reg, readings)) = self.sheet_readings() else { return };
         let total_rows = readings.len() + 1;
         self.sheet_row = self.sheet_row.min(total_rows - 1);
-        self.sheet_col = self.sheet_col.min(5);
+        self.sheet_col = self.sheet_col.min(6);
         let title = format!(
             "Hoja de cálculo · {} · {} · {} lectura(s) + fila nueva",
             meter.name, reg.name, readings.len()
@@ -1033,22 +1043,23 @@ impl App {
             return;
         }
         let widths = {
-            let avail = (inner.width as usize).saturating_sub(5);
-            let name_w = (avail * 22 / 100).clamp(12, 30);
-            let serial_w = (avail * 14 / 100).clamp(9, 16);
-            let reg_w = (avail * 14 / 100).clamp(8, 16);
+            let avail = (inner.width as usize).saturating_sub(6);
+            let name_w = (avail * 20 / 100).clamp(12, 28);
+            let group_w = (avail * 12 / 100).clamp(8, 15);
+            let serial_w = (avail * 12 / 100).clamp(8, 15);
+            let reg_w = (avail * 12 / 100).clamp(8, 15);
             let date_w = 10usize;
-            let value_w = 10usize;
-            let note_w = avail.saturating_sub(name_w + serial_w + reg_w + date_w + value_w).max(6);
-            [name_w, serial_w, reg_w, date_w, value_w, note_w]
+            let value_w = 9usize;
+            let note_w = avail.saturating_sub(name_w + group_w + serial_w + reg_w + date_w + value_w).max(6);
+            [name_w, group_w, serial_w, reg_w, date_w, value_w, note_w]
         };
-        let headers = ["Medidor", "Serie", "Registro", "Fecha", "Valor", "Nota"];
+        let headers = ["Medidor", "Grupo", "Serie", "Registro", "Fecha", "Valor", "Nota"];
         let mut x = inner.x;
         for (c, h) in headers.iter().enumerate() {
             let style = if self.sheet_col == c { bold(t, t.accent) } else { bold(t, t.highlight) };
             put(frame.buffer_mut(), inner, x, inner.y, &pad(h, widths[c]), style);
             x += widths[c] as u16;
-            if c < 5 {
+            if c < 6 {
                 put(frame.buffer_mut(), inner, x, inner.y, "│", fg(t, t.border));
                 x += 1;
             }
@@ -1059,9 +1070,10 @@ impl App {
         for (vis_i, row_i) in (offset..total_rows).take(visible).enumerate() {
             let y = inner.y + 1 + vis_i as u16;
             let blank = row_i >= readings.len();
-            let cells: [String; 6] = if blank {
+            let cells: [String; 7] = if blank {
                 [
                     meter.name.clone(),
+                    meter.location.clone().unwrap_or_default(),
                     meter.serial.clone().unwrap_or_default(),
                     reg.name.clone(),
                     self.sheet_new_date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
@@ -1072,6 +1084,7 @@ impl App {
                 let r = &readings[row_i];
                 [
                     meter.name.clone(),
+                    meter.location.clone().unwrap_or_default(),
                     meter.serial.clone().unwrap_or_default(),
                     reg.name.clone(),
                     r.reading_date.format("%Y-%m-%d").to_string(),
@@ -1080,7 +1093,7 @@ impl App {
                 ]
             };
             let mut x = inner.x;
-            for c in 0..6 {
+            for c in 0..7 {
                 let selected = self.sheet_row == row_i && self.sheet_col == c;
                 let editing = selected && self.sheet_edit.is_some();
                 let width = widths[c];
@@ -1096,11 +1109,12 @@ impl App {
                     put(frame.buffer_mut(), inner, x, y, &pad(&shown, width), sel_style(t));
                     let cx = x + ((cur - start) as u16).min(width.saturating_sub(1) as u16);
                     cursor = Some((cx, y));
-                } else if blank && c >= 3 && cells[c].is_empty() {
-                    let ph = match c { 3 => "(AAAA-MM-DD)", 4 => "valor", 5 => "nota", _ => "" };
+                } else if blank && c >= 4 && cells[c].is_empty() {
+                    let ph = match c { 4 => "(AAAA-MM-DD)", 5 => "valor", 6 => "nota", _ => "" };
                     put(frame.buffer_mut(), inner, x, y, &pad(if selected { ph } else { "" }, width), if selected { sel_style(t) } else { fg(t, t.muted) });
-                } else if blank && c == 1 && cells[c].is_empty() {
-                    put(frame.buffer_mut(), inner, x, y, &pad("—", width), if selected { sel_style(t) } else { fg(t, t.muted) });
+                } else if cells[c].is_empty() && matches!(c, 1 | 2) {
+                    let ph = if c == 1 { "Sin grupo" } else { "—" };
+                    put(frame.buffer_mut(), inner, x, y, &pad(ph, width), if selected { sel_style(t) } else { fg(t, t.muted) });
                 } else {
                     let style = if selected {
                         sel_style(t)
@@ -1112,7 +1126,7 @@ impl App {
                     put(frame.buffer_mut(), inner, x, y, &pad(&cells[c], width), style);
                 }
                 x += width as u16;
-                if c < 5 {
+                if c < 6 {
                     put(
                         frame.buffer_mut(),
                         inner,
@@ -1134,11 +1148,11 @@ impl App {
 
     fn draw_meters(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
-        let meters = self.meters();
+        let meters = self.visible_meters();
         let sel_idx = self.selected_meter_index();
         let left_w = if area.width >= 120 { 40 } else { 34 };
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(36)]).split(area);
-        frame.render_widget(panel("Medidores (← para editar esta lista)", &t, self.meters_focus_meters), cols[0]);
+        frame.render_widget(panel(&format!("Medidores · {} (← editar)", self.group_filter_label()), &t, self.meters_focus_meters), cols[0]);
         let li = inner(cols[0]);
         if meters.is_empty() {
             put(frame.buffer_mut(), li, li.x, li.y, "Sin medidores. Pulsa a para crear uno.", fg(&t, t.muted));
@@ -1154,7 +1168,8 @@ impl App {
                 let style = if selected && self.meters_focus_meters { sel_style(&t) } else { fg(&t, t.fg) };
                 let dot = if m.kind == MeterKind::Water { t.series[1] } else { t.series[0] };
                 put(frame.buffer_mut(), li, li.x, y, "●", Style::default().fg(dot).bg(if selected && self.meters_focus_meters { t.sel_bg } else { t.bg }));
-                let text = format!("{}  ·  {}", m.name, m.kind.label());
+                let group = m.location.as_deref().map(str::trim).filter(|g| !g.is_empty()).unwrap_or("Sin grupo");
+                let text = format!("[{}] {}  ·  {}", group, m.name, m.kind.label());
                 put(frame.buffer_mut(), li, li.x + 2, y, &clip(&text, (li.width as usize).saturating_sub(2)), style);
             }
         }
@@ -1167,7 +1182,7 @@ impl App {
         let lines = vec![
             format!("Nombre: {}", meter.name),
             format!("Tipo: {} · {} · decimales {}", meter.kind.label(), meter_type_label(&meter.meter_type), meter.reading_decimals),
-            format!("Serie: {} · Ubicación: {}", meter.serial.as_deref().unwrap_or("—"), meter.location.as_deref().unwrap_or("—")),
+            format!("Grupo: {} · Serie: {}", meter.location.as_deref().unwrap_or("Sin grupo"), meter.serial.as_deref().unwrap_or("—")),
             format!("Unidad: {} · Registros: {}", meter.kind.default_unit(), regs.len()),
             format!("Notas: {}", meter.notes.as_deref().unwrap_or("—")),
         ];
@@ -1907,13 +1922,14 @@ impl App {
             ("Historial", &[
                 "↑↓ / PgUp PgDn / Home End   mover selección",
                 "a / e / d               añadir / editar / borrar lectura",
-                "s                       abrir hoja de cálculo editable (medidor, serie, registro, fecha, valor, nota)",
+                "s                       abrir hoja de cálculo editable (medidor, grupo, serie, registro, fecha, valor, nota)",
                 "  Hoja: ↑↓←→ mover celda · Enter editar · a nueva fila · d borrar lectura · s/Esc volver",
             ]),
             ("Medidores", &[
                 "← →                     alternar panel Medidores ↔ Registros",
                 "↑↓                     elegir medidor o registro",
                 "a                       nuevo medidor (crea registro Consumo y tarifa por defecto)",
+                "G                       cambiar grupo/ubicación visible (Todos → grupos → Sin grupo)",
                 "n                       nuevo registro en el medidor (p. ej. exportación)",
                 "e / d                   editar / borrar el elemento del panel activo",
             ]),

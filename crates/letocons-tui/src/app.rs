@@ -362,6 +362,8 @@ pub struct App {
     pub batch: Option<BatchState>,
     /// Assignment dialog saved while the "new meter from this photo" form is open.
     pub pending_assign: Option<AssignConfirm>,
+    /// Meter group/location filter (`None` = all, `Some("")` = ungrouped).
+    pub group_filter: Option<String>,
     /// Spreadsheet-style editor inside 3 Historial.
     pub history_sheet: bool,
     pub sheet_row: usize,
@@ -404,6 +406,7 @@ impl App {
             photo_input: String::new(),
             batch: None,
             pending_assign: None,
+            group_filter: None,
             history_sheet: false,
             sheet_row: 0,
             sheet_col: 0,
@@ -449,8 +452,59 @@ impl App {
         self.db.list_meters(false).unwrap_or_default()
     }
 
+    /// Active meters filtered by the current group/location selection.
+    pub fn visible_meters(&self) -> Vec<Meter> {
+        let all = self.meters();
+        match self.group_filter.as_deref() {
+            None => all,
+            Some("") => all
+                .into_iter()
+                .filter(|m| m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true))
+                .collect(),
+            Some(g) => all
+                .into_iter()
+                .filter(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false))
+                .collect(),
+        }
+    }
+
+    pub fn group_filter_label(&self) -> String {
+        match self.group_filter.as_deref() {
+            None => "Todos".into(),
+            Some("") => "Sin grupo".into(),
+            Some(g) => g.to_string(),
+        }
+    }
+
+    /// Options for a group selector: "Sin grupo", preset groups, any custom groups already on
+    /// meters, and the current value if it is not already listed. Returns (labels, current index).
+    pub fn group_options(&self, current: Option<&str>) -> (Vec<String>, usize) {
+        let mut out: Vec<String> = vec!["Sin grupo".into()];
+        for g in seed::METER_GROUPS {
+            out.push((*g).to_string());
+        }
+        for m in self.db.list_meters(true).unwrap_or_default() {
+            if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(loc)) {
+                    out.push(loc.to_string());
+                }
+            }
+        }
+        let cur = current.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(cur) = cur {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(cur)) {
+                out.push(cur.to_string());
+            }
+        }
+        let idx = match cur {
+            None => 0,
+            Some(cur) => out.iter().position(|x| x.eq_ignore_ascii_case(cur)).unwrap_or(0),
+        };
+        (out, idx)
+    }
+
     pub fn selected_meter(&self) -> Option<Meter> {
-        let meters = self.meters();
+        let meters = self.visible_meters();
         if let Some(id) = self.selected_meter_id {
             if let Some(m) = meters.iter().find(|m| m.id == id) {
                 return Some(m.clone());
@@ -460,7 +514,7 @@ impl App {
     }
 
     pub fn selected_meter_index(&self) -> usize {
-        let meters = self.meters();
+        let meters = self.visible_meters();
         let id = self.selected_meter().map(|m| m.id);
         meters.iter().position(|m| Some(m.id) == id).unwrap_or(0)
     }
@@ -514,13 +568,47 @@ impl App {
     }
 
     pub fn cycle_meter(&mut self, delta: isize) {
-        let meters = self.meters();
+        let meters = self.visible_meters();
         if meters.is_empty() {
             return;
         }
         let cur = self.selected_meter_index() as isize;
         let next = (cur + delta).rem_euclid(meters.len() as isize) as usize;
         self.set_meter(meters[next].id);
+    }
+
+    /// Cycle the visible meter group: Todos → non-empty preset/custom groups → Sin grupo.
+    pub fn cycle_group_filter(&mut self) {
+        let all = self.meters();
+        let mut choices: Vec<Option<String>> = vec![None];
+        for g in seed::METER_GROUPS {
+            if all.iter().any(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false)) {
+                choices.push(Some((*g).to_string()));
+            }
+        }
+        for m in &all {
+            if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !choices.iter().any(|c| c.as_deref().map(|x| x.eq_ignore_ascii_case(loc)).unwrap_or(false)) {
+                    choices.push(Some(loc.to_string()));
+                }
+            }
+        }
+        if all.iter().any(|m| m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)) {
+            choices.push(Some(String::new()));
+        }
+        let cur = choices.iter().position(|c| c == &self.group_filter).unwrap_or(0);
+        let next = (cur + 1) % choices.len();
+        self.group_filter = choices[next].clone();
+        let visible = self.visible_meters();
+        if let Some(id) = visible.first().map(|m| m.id) {
+            if !visible.iter().any(|m| Some(m.id) == self.selected_meter_id) {
+                self.set_meter(id);
+            }
+        } else {
+            self.selected_meter_id = None;
+        }
+        let label = self.group_filter_label();
+        self.toast(format!("Grupo: {label}"), ToastKind::Info);
     }
 
     pub fn cycle_register(&mut self, delta: isize) {
@@ -819,6 +907,10 @@ impl App {
         }
         // Global keys.
         match key.code {
+            KeyCode::Char('G') => {
+                self.cycle_group_filter();
+                return;
+            }
             KeyCode::Char('q') => {
                 self.should_quit = true;
                 return;
@@ -1301,6 +1393,8 @@ impl App {
         let name = if candidate.is_empty() { String::new() } else { candidate.clone() };
         let serial = candidate.clone();
         let title = format!("Nuevo medidor desde la foto {}/{}", ac.batch_index + 1, ac.total);
+        let (group_opts, group_idx) = self.group_options(None);
+        let group_refs: Vec<&str> = group_opts.iter().map(|s| s.as_str()).collect();
         let hint_serial = if serial.is_empty() {
             "Serie impresa del medidor (se recomienda capturarla; CFE es opcional)"
         } else {
@@ -1314,6 +1408,7 @@ impl App {
                 Field::text("Serie", &serial, hint_serial),
                 Field::select("Medidor", &["digital", "bidirectional", "analog", "mechanical"], type_idx, "Tipo de medidor"),
                 Field::select("Decimales", &["0", "1", "2", "3"], dec_idx, "Decimales al mostrar la lectura"),
+                Field::select("Grupo", &group_refs, group_idx, "Grupo / ubicación del medidor"),
                 Field::text("Notas", "Creado desde lote de fotos", "Opcional"),
             ],
             focus: 0,
@@ -1987,13 +2082,15 @@ impl App {
     }
 
     fn open_add_meter_form(&mut self) {
+        let (group_opts, group_idx) = self.group_options(None);
+        let group_refs: Vec<&str> = group_opts.iter().map(|s| s.as_str()).collect();
         let form = Form {
             title: "Nuevo medidor".into(),
             fields: vec![
                 Field::text("Nombre", "", "Ej. CFE Casa, Agua patio"),
                 Field::select("Tipo", &["Electricidad", "Agua"], 0, "Electricidad = kWh, Agua = m³"),
                 Field::text("Serie", "", "Serial del medidor (opcional)"),
-                Field::text("Ubicación", "", "Opcional"),
+                Field::select("Grupo", &group_refs, group_idx, "Grupo / ubicación del medidor (G filtra por grupo)"),
                 Field::select(
                     "Medidor",
                     &["digital", "bidirectional", "analog", "mechanical"],
@@ -2016,13 +2113,15 @@ impl App {
             let type_opts = ["digital", "bidirectional", "analog", "mechanical"];
             let type_idx = type_opts.iter().position(|t| *t == m.meter_type).unwrap_or(0);
             let kind_idx = if m.kind == MeterKind::Water { 1 } else { 0 };
+            let (group_opts, group_idx) = self.group_options(m.location.as_deref());
+            let group_refs: Vec<&str> = group_opts.iter().map(|s| s.as_str()).collect();
             let form = Form {
                 title: format!("Editar medidor · {}", m.name),
                 fields: vec![
                     Field::text("Nombre", &m.name, "Nombre visible"),
                     Field::select("Tipo", &["Electricidad", "Agua"], kind_idx, "Electricidad = kWh, Agua = m³"),
                     Field::text("Serie", m.serial.as_deref().unwrap_or(""), "Serial del medidor"),
-                    Field::text("Ubicación", m.location.as_deref().unwrap_or(""), "Opcional"),
+                    Field::select("Grupo", &group_refs, group_idx, "Grupo / ubicación del medidor"),
                     Field::select("Medidor", &type_opts, type_idx, "Tipo de medidor"),
                     Field::select("Decimales", &["0", "1", "2", "3"], m.reading_decimals.clamp(0, 3) as usize, "Decimales al mostrar"),
                     Field::text("Notas", m.notes.as_deref().unwrap_or(""), "Opcional"),
@@ -2366,7 +2465,8 @@ impl App {
                 }
                 let kind = if form.fields[1].selected == 1 { MeterKind::Water } else { MeterKind::Electricity };
                 let serial = trimmed(2);
-                let location = trimmed(3);
+                let group_val = trimmed(3);
+                let location = if group_val.is_empty() || group_val.eq_ignore_ascii_case("Sin grupo") { None } else { Some(group_val) };
                 let mtype = val(4);
                 let decimals: i64 = val(5).parse().unwrap_or(0);
                 let notes = trimmed(6);
@@ -2374,7 +2474,7 @@ impl App {
                     &name,
                     kind,
                     if serial.is_empty() { None } else { Some(serial.as_str()) },
-                    if location.is_empty() { None } else { Some(location.as_str()) },
+                    location.as_deref(),
                     &mtype,
                     decimals,
                     if notes.is_empty() { None } else { Some(notes.as_str()) },
@@ -2382,6 +2482,7 @@ impl App {
                 self.db.add_register(id, "Consumo", RegisterRole::Consumption)?;
                 self.db.save_tariff(&seed::default_tariff(id, kind))?;
                 self.backup_after_change();
+                self.group_filter = None;
                 self.set_meter(id);
                 self.selected_meter_id = Some(id);
                 Ok(format!("Medidor '{name}' creado"))
@@ -2398,12 +2499,14 @@ impl App {
                 }
                 let mtype = val(3);
                 let decimals: i64 = val(4).parse().map_err(|_| anyhow::anyhow!("decimales inválidos"))?;
-                let notes = trimmed(5);
+                let group_val = trimmed(5);
+                let location = if group_val.is_empty() || group_val.eq_ignore_ascii_case("Sin grupo") { None } else { Some(group_val) };
+                let notes = trimmed(6);
                 let id = self.db.add_meter(
                     &name,
                     kind,
                     Some(serial.as_str()),
-                    None,
+                    location.as_deref(),
                     &mtype,
                     decimals,
                     if notes.is_empty() { None } else { Some(notes.as_str()) },
@@ -2411,6 +2514,7 @@ impl App {
                 self.db.add_register(id, "Consumo", RegisterRole::Consumption)?;
                 self.db.save_tariff(&seed::default_tariff(id, kind))?;
                 self.backup_after_change();
+                self.group_filter = None;
                 self.selected_meter_id = Some(id);
                 self.register_idx = 0;
                 let Some(ac) = self.pending_assign.take() else {
@@ -2444,14 +2548,20 @@ impl App {
                 m.name = name;
                 m.kind = if form.fields[1].selected == 1 { MeterKind::Water } else { MeterKind::Electricity };
                 let serial = trimmed(2);
-                let location = trimmed(3);
+                let group_val = trimmed(3);
                 m.serial = if serial.is_empty() { None } else { Some(serial) };
-                m.location = if location.is_empty() { None } else { Some(location) };
+                m.location = if group_val.is_empty() || group_val.eq_ignore_ascii_case("Sin grupo") { None } else { Some(group_val) };
                 m.meter_type = val(4);
                 m.reading_decimals = val(5).parse().unwrap_or(0);
                 let notes = trimmed(6);
                 m.notes = if notes.is_empty() { None } else { Some(notes) };
                 self.db.update_meter(&m)?;
+                let still_visible = match self.group_filter.as_deref() {
+                    None => true,
+                    Some("") => m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
+                    Some(g) => m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
+                };
+                if !still_visible { self.group_filter = None; }
                 self.backup_after_change();
                 Ok(format!("Medidor '{}' actualizado", m.name))
             }
@@ -2682,27 +2792,28 @@ impl App {
     fn start_sheet_edit(&mut self) {
         let Some((meter, reg, readings)) = self.sheet_readings() else { return };
         let row = self.sheet_row.min(readings.len());
-        let col = self.sheet_col.min(5);
+        let col = self.sheet_col.min(6);
         let blank = row >= readings.len();
         let initial = match col {
             0 => meter.name.clone(),
-            1 => meter.serial.clone().unwrap_or_default(),
-            2 => reg.name.clone(),
-            3 => {
+            1 => meter.location.clone().unwrap_or_default(),
+            2 => meter.serial.clone().unwrap_or_default(),
+            3 => reg.name.clone(),
+            4 => {
                 if blank {
                     self.sheet_new_date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
                 } else {
                     readings[row].reading_date.format("%Y-%m-%d").to_string()
                 }
             }
-            4 => {
+            5 => {
                 if blank {
                     self.sheet_new_value.map(|v| fmt_num(v, 3)).unwrap_or_default()
                 } else {
                     fmt_num(readings[row].value, 3)
                 }
             }
-            5 => {
+            6 => {
                 if blank {
                     self.sheet_new_note.clone()
                 } else {
@@ -2719,14 +2830,14 @@ impl App {
         self.sheet_row = self.sheet_row.min(row_count.saturating_sub(1));
         match key.code {
             KeyCode::Left | KeyCode::Char('h') => self.sheet_col = self.sheet_col.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') => self.sheet_col = (self.sheet_col + 1).min(5),
+            KeyCode::Right | KeyCode::Char('l') => self.sheet_col = (self.sheet_col + 1).min(6),
             KeyCode::Up | KeyCode::Char('k') => self.sheet_row = self.sheet_row.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.sheet_row = (self.sheet_row + 1).min(row_count.saturating_sub(1)),
             KeyCode::Enter | KeyCode::F(2) => self.start_sheet_edit(),
             KeyCode::Char('a') => {
                 let readings_len = self.sheet_readings().map(|(_, _, r)| r.len()).unwrap_or(0);
                 self.sheet_row = readings_len;
-                self.sheet_col = 3;
+                self.sheet_col = 4;
                 self.sheet_new_date = None;
                 self.sheet_new_value = None;
                 self.sheet_new_note.clear();
@@ -2768,7 +2879,7 @@ impl App {
         let Some((meter, reg, readings)) = self.sheet_readings() else { return };
         let text = edit.buffer.trim().to_string();
         let row = self.sheet_row.min(readings.len());
-        let col = self.sheet_col.min(5);
+        let col = self.sheet_col.min(6);
         let blank = row >= readings.len();
         let mut new_row_idx: Option<usize> = None;
         let mut saved_msg: Option<String> = None;
@@ -2785,11 +2896,17 @@ impl App {
                     }
                     1 => {
                         let mut m = meter.clone();
+                        m.location = if text.is_empty() || text.eq_ignore_ascii_case("Sin grupo") { None } else { Some(text.clone()) };
+                        self.db.update_meter(&m)?;
+                        saved_msg = Some("Grupo del medidor actualizado".into());
+                    }
+                    2 => {
+                        let mut m = meter.clone();
                         m.serial = if text.is_empty() { None } else { Some(text.clone()) };
                         self.db.update_meter(&m)?;
                         saved_msg = Some("Serie del medidor actualizada".into());
                     }
-                    2 => {
+                    3 => {
                         if text.is_empty() { anyhow::bail!("El nombre del registro no puede estar vacío"); }
                         if self.db.list_registers(meter.id)?.iter().any(|r| r.id != reg.id && r.name.eq_ignore_ascii_case(&text)) {
                             anyhow::bail!("Ya existe un registro con ese nombre");
@@ -2799,14 +2916,14 @@ impl App {
                         self.db.update_register(&r)?;
                         saved_msg = Some("Registro renombrado".into());
                     }
-                    3 => {
+                    4 => {
                         let d = parse_date(&text).ok_or_else(|| anyhow::anyhow!("Fecha inválida (usa AAAA-MM-DD)"))?;
                         if readings.iter().any(|r| r.reading_date == d) {
                             anyhow::bail!("Ya existe una lectura en esa fecha para este registro");
                         }
                         self.sheet_new_date = Some(d);
                     }
-                    4 => {
+                    5 => {
                         if text.is_empty() {
                             self.sheet_new_value = None;
                         } else {
@@ -2815,10 +2932,10 @@ impl App {
                             self.sheet_new_value = Some(v);
                         }
                     }
-                    5 => self.sheet_new_note = text.clone(),
+                    6 => self.sheet_new_note = text.clone(),
                     _ => {}
                 }
-                if matches!(col, 3 | 4 | 5) {
+                if matches!(col, 4 | 5 | 6) {
                     if let (Some(d), Some(v)) = (self.sheet_new_date, self.sheet_new_value) {
                         if readings.iter().any(|r| r.reading_date == d) {
                             anyhow::bail!("Ya existe una lectura en esa fecha para este registro");
@@ -2845,11 +2962,17 @@ impl App {
                     }
                     1 => {
                         let mut m = meter.clone();
+                        m.location = if text.is_empty() || text.eq_ignore_ascii_case("Sin grupo") { None } else { Some(text.clone()) };
+                        self.db.update_meter(&m)?;
+                        saved_msg = Some("Grupo del medidor actualizado".into());
+                    }
+                    2 => {
+                        let mut m = meter.clone();
                         m.serial = if text.is_empty() { None } else { Some(text.clone()) };
                         self.db.update_meter(&m)?;
                         saved_msg = Some("Serie del medidor actualizada".into());
                     }
-                    2 => {
+                    3 => {
                         if text.is_empty() { anyhow::bail!("El nombre del registro no puede estar vacío"); }
                         if self.db.list_registers(meter.id)?.iter().any(|r| r.id != reg.id && r.name.eq_ignore_ascii_case(&text)) {
                             anyhow::bail!("Ya existe un registro con ese nombre");
@@ -2859,7 +2982,7 @@ impl App {
                         self.db.update_register(&r)?;
                         saved_msg = Some("Registro renombrado".into());
                     }
-                    3 => {
+                    4 => {
                         let d = parse_date(&text).ok_or_else(|| anyhow::anyhow!("Fecha inválida (usa AAAA-MM-DD)"))?;
                         if readings.iter().any(|r| r.id != rd.id && r.reading_date == d) {
                             anyhow::bail!("Ya existe una lectura en esa fecha para este registro");
@@ -2868,13 +2991,13 @@ impl App {
                         let after = self.db.list_readings(reg.id)?;
                         new_row_idx = after.iter().position(|r| r.id == rd.id);
                     }
-                    4 => {
+                    5 => {
                         if text.is_empty() { anyhow::bail!("El valor no puede quedar vacío"); }
                         let v = parse_user_value(&text).ok_or_else(|| anyhow::anyhow!("Valor inválido"))?;
                         if v < 0.0 { anyhow::bail!("El valor no puede ser negativo"); }
                         self.db.update_reading_fields(rd.id, rd.reading_date, v, rd.note.as_deref())?;
                     }
-                    5 => {
+                    6 => {
                         let note = if text.is_empty() { None } else { Some(text.as_str()) };
                         self.db.update_reading_fields(rd.id, rd.reading_date, rd.value, note)?;
                     }
@@ -2887,6 +3010,16 @@ impl App {
         match res {
             Ok(()) => {
                 self.sheet_edit = None;
+                if col == 1 {
+                    if let Some(now_m) = self.db.get_meter(meter.id).ok().flatten() {
+                        let still_visible = match self.group_filter.as_deref() {
+                            None => true,
+                            Some("") => now_m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
+                            Some(g) => now_m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
+                        };
+                        if !still_visible { self.group_filter = None; }
+                    }
+                }
                 self.backup_after_change();
                 let readings_now = self.db.list_readings(reg.id).map(|v| v.len()).unwrap_or(0);
                 if let Some(idx) = new_row_idx {

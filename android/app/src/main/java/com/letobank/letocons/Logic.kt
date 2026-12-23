@@ -899,3 +899,36 @@ fun csvImport(data: AppData, text: String): CsvImportReport {
     }
     return CsvImportReport(readings, metersCreated, skipped, errors)
 }
+
+
+// ------------------------------------------------------------------ meter groups / locations
+
+const val UNGROUPED = "Sin grupo"
+val METER_GROUPS = listOf("Casa", "Oficina", "Local", "Jardín")
+
+fun groupName(m: Meter): String = m.location?.trim()?.takeIf { it.isNotEmpty() } ?: UNGROUPED
+
+/** Group selector options: "Sin grupo", preset groups, custom groups already on meters. */
+fun meterGroupOptions(meters: List<Meter> = emptyList()): List<String> {
+    val out = ArrayList<String>()
+    fun add(raw: String) {
+        val t = raw.trim()
+        if (t.isNotEmpty() && out.none { it.equals(t, ignoreCase = true) }) out.add(t)
+    }
+    add(UNGROUPED)
+    for (g in METER_GROUPS) add(g)
+    for (m in meters) m.location?.let { add(it) }
+    return out
+}
+
+/** Non-empty groups present on active meters, in preset order; "Sin grupo" last. */
+fun orderedActiveGroups(meters: List<Meter>): List<String> {
+    val active = meters.filter { !it.archived }
+    val present = active.map { groupName(it) }.distinct()
+    val opts = meterGroupOptions(active)
+    val named = opts.filter { !it.equals(UNGROUPED, ignoreCase = true) }.mapNotNull { g ->
+        present.firstOrNull { it.equals(g, ignoreCase = true) }
+    }
+    val ungrouped = if (present.any { it == UNGROUPED }) listOf(UNGROUPED) else emptyList()
+    return (named + ungrouped).distinct()
+}

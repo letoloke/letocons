@@ -42,7 +42,7 @@ import androidx.compose.ui.window.DialogProperties
 
 /**
  * Spreadsheet-style editor for meter and reading data. Each existing reading is a row with
- * clickable cells: Medidor (name), Serie, Registro, Fecha, Valor, Nota. Editing meter/register
+ * clickable cells: Medidor (name), Grupo, Serie, Registro, Fecha, Valor, Nota. Editing meter/register
  * cells updates the selected meter/register; date/value/note update the reading. Add/delete rows
  * are available at the bottom / row end. Every committed edit is saved immediately.
  */
@@ -77,7 +77,7 @@ fun EditSheetDialog(
                     Mono("▦ Hoja de cálculo", color = Accent, size = 18, bold = true, modifier = Modifier.weight(1f))
                     TextButton(onClick = onDismiss) { Mono("Cerrar ✓", color = Accent, size = 13, bold = true) }
                 }
-                Mono("Toca una celda para editarla. Medidor/Serie/Registro afectan al medidor o registro actual; Fecha/Valor/Nota a esa lectura. Desliza horizontalmente para ver todas las columnas.", color = Muted, size = 11)
+                Mono("Toca una celda para editarla. Medidor/Grupo/Serie/Registro afectan al medidor o registro actual; Fecha/Valor/Nota a esa lectura. Desliza horizontalmente para ver todas las columnas.", color = Muted, size = 11)
                 Spacer(Modifier.height(6.dp))
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     for (m in active) Chip(m.name, m.id == meter?.id) {
@@ -98,11 +98,12 @@ fun EditSheetDialog(
                     Column {
                         Row(Modifier.background(Surface2)) {
                             SheetCellBox("Medidor", 150.dp, true) {}
-                            SheetCellBox("Serie", 125.dp, true) {}
+                            SheetCellBox("Grupo", 115.dp, true) {}
+                            SheetCellBox("Serie", 120.dp, true) {}
                             SheetCellBox("Registro", 105.dp, true) {}
                             SheetCellBox("Fecha", 105.dp, true) {}
                             SheetCellBox("Valor", 85.dp, true) {}
-                            SheetCellBox("Nota", 160.dp, true) {}
+                            SheetCellBox("Nota", 150.dp, true) {}
                             SheetCellBox("", 52.dp, true) {}
                         }
                         if (meter == null || reg == null) {
@@ -112,11 +113,12 @@ fun EditSheetDialog(
                             key(r.id, tick) {
                                 Row {
                                     SheetCellBox(meter?.name ?: "", 150.dp) { cell = SheetCellRef(0, r.id) }
-                                    SheetCellBox(meter?.serial ?: "—", 125.dp) { cell = SheetCellRef(1, r.id) }
-                                    SheetCellBox(reg?.name ?: "", 105.dp) { cell = SheetCellRef(2, r.id) }
-                                    SheetCellBox(r.date, 105.dp) { cell = SheetCellRef(3, r.id) }
-                                    SheetCellBox(fmtQty(r.value, meter?.readingDecimals ?: 0), 85.dp) { cell = SheetCellRef(4, r.id) }
-                                    SheetCellBox(r.note ?: "", 160.dp) { cell = SheetCellRef(5, r.id) }
+                                    SheetCellBox(meter?.let { groupName(it) } ?: "", 115.dp) { cell = SheetCellRef(1, r.id) }
+                                    SheetCellBox(meter?.serial ?: "—", 120.dp) { cell = SheetCellRef(2, r.id) }
+                                    SheetCellBox(reg?.name ?: "", 105.dp) { cell = SheetCellRef(3, r.id) }
+                                    SheetCellBox(r.date, 105.dp) { cell = SheetCellRef(4, r.id) }
+                                    SheetCellBox(fmtQty(r.value, meter?.readingDecimals ?: 0), 85.dp) { cell = SheetCellRef(5, r.id) }
+                                    SheetCellBox(r.note ?: "", 150.dp) { cell = SheetCellRef(6, r.id) }
                                     SheetCellBox("🗑", 52.dp) { deleting = r }
                                 }
                             }
@@ -135,13 +137,23 @@ fun EditSheetDialog(
 
     val c = cell
     val reading = c?.readingId?.let { id -> reg?.readings?.firstOrNull { it.id == id } }
-    if (c != null && meter != null && reg != null && reading != null) {
+    if (c != null && c.col == 1 && meter != null) {
+        SheetGroupDialog(
+            current = groupName(meter), options = meterGroupOptions(data.meters),
+            onDismiss = { cell = null },
+            onSave = { value ->
+                val err = applySheetGroupEdit(ctx, data, meter, value)
+                if (err == null) { tick++; cell = null }
+                err
+            },
+        )
+    } else if (c != null && meter != null && reg != null && reading != null) {
         val (title, label, initial) = when (c.col) {
             0 -> Triple("Nombre del medidor", "Nombre", meter.name)
-            1 -> Triple("Serie del medidor", "Serie (con o sin CFE)", meter.serial ?: "")
-            2 -> Triple("Nombre del registro", "Registro", reg.name)
-            3 -> Triple("Fecha de la lectura", "Fecha (AAAA-MM-DD)", reading.date)
-            4 -> Triple("Valor de la lectura", if (meter.kind == "water") "Valor (m³)" else "Valor (kWh)", reading.value.toString())
+            2 -> Triple("Serie del medidor", "Serie (con o sin CFE)", meter.serial ?: "")
+            3 -> Triple("Nombre del registro", "Registro", reg.name)
+            4 -> Triple("Fecha de la lectura", "Fecha (AAAA-MM-DD)", reading.date)
+            5 -> Triple("Valor de la lectura", if (meter.kind == "water") "Valor (m³)" else "Valor (kWh)", reading.value.toString())
             else -> Triple("Nota de la lectura", "Nota (vacío = sin nota)", reading.note ?: "")
         }
         SheetCellDialog(title, label, initial, onDismiss = { cell = null }, onSave = { value ->
@@ -224,6 +236,54 @@ private fun SheetCellDialog(
     )
 }
 
+@Composable
+private fun SheetGroupDialog(
+    current: String,
+    options: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (String) -> String?,
+) {
+    var selected by remember(current, options) { mutableStateOf(current) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = SurfaceCol,
+        title = { Mono("Grupo del medidor", color = Accent, size = 16, bold = true) },
+        text = {
+            Column {
+                Mono("Elige el grupo / ubicación del medidor.", color = Muted, size = 11, modifier = Modifier.padding(bottom = 6.dp))
+                for (g in options) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { selected = g; error = null }.padding(vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Chip(g, selected.equals(g, ignoreCase = true)) { selected = g; error = null }
+                    }
+                }
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val err = onSave(selected)
+                if (err != null) error = err
+            }) { Mono("Guardar", color = Accent, size = 13, bold = true) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Mono("Cancelar", color = Muted, size = 13) } },
+    )
+}
+
+private fun applySheetGroupEdit(ctx: android.content.Context, data: AppData, meter: Meter, raw: String): String? {
+    val text = raw.trim()
+    meter.location = if (text.isEmpty() || text.equals(UNGROUPED, ignoreCase = true)) null else text
+    meter.updatedAt = nowIso()
+    return try {
+        Store.save(ctx, data)
+        null
+    } catch (e: Exception) {
+        "No se pudo guardar: ${e.message ?: "error"}"
+    }
+}
+
 /** Apply one spreadsheet cell edit (mutates data and saves the JSON store). Returns an error string or null. */
 private fun applySheetCellEdit(
     ctx: android.content.Context,
@@ -242,10 +302,14 @@ private fun applySheetCellEdit(
             meter.updatedAt = nowIso()
         }
         1 -> {
-            meter.serial = text.ifEmpty { null }
+            meter.location = text.ifEmpty { null }
             meter.updatedAt = nowIso()
         }
         2 -> {
+            meter.serial = text.ifEmpty { null }
+            meter.updatedAt = nowIso()
+        }
+        3 -> {
             if (text.isEmpty()) return "El nombre del registro no puede estar vacío"
             if (meter.registers.any { it.id != reg.id && normKey(it.name) == normKey(text) }) {
                 return "Ya existe un registro con ese nombre"
@@ -253,7 +317,7 @@ private fun applySheetCellEdit(
             reg.name = text
             meter.updatedAt = nowIso()
         }
-        3 -> {
+        4 -> {
             val d = parseDateLoose(text) ?: return "Fecha inválida (usa AAAA-MM-DD)"
             val ds = d.toString()
             if (reg.readings.any { it.id != reading.id && it.date == ds }) return "Ya existe una lectura en esa fecha para este registro"
@@ -261,7 +325,7 @@ private fun applySheetCellEdit(
             reading.updatedAt = nowIso()
             reg.readings.sortBy { it.date }
         }
-        4 -> {
+        5 -> {
             val v = text.replace(',', '.').toDoubleOrNull() ?: return "Valor inválido"
             if (v < 0.0) return "El valor no puede ser negativo"
             reading.value = v

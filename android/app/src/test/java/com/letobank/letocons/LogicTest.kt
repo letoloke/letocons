@@ -161,4 +161,21 @@ class LogicTest {
         assertEquals(3, created.readings)
         assertEquals(2, fresh.meters.size)
     }
+
+    @Test fun meterGroupsPreservePresetsAndCustomValues() {
+        val data = AppData()
+        val firstPreset = METER_GROUPS.first()
+        val m1 = Store.addMeter(data, "Medidor A", "electricity", null, null, "digital", 0, null)
+        val m2 = Store.addMeter(data, "Medidor B", "water", null, firstPreset, "mechanical", 3, null)
+        val m3 = Store.addMeter(data, "Medidor C", "electricity", null, "Grupo propio", "digital", 0, null)
+        val opts = meterGroupOptions(data.meters)
+        assertEquals(UNGROUPED, opts.first())
+        assertTrue(opts.contains(firstPreset))
+        assertTrue(opts.contains("Grupo propio"))
+        val activeGroups = orderedActiveGroups(data.meters)
+        assertEquals(listOf(firstPreset, "Grupo propio", UNGROUPED), activeGroups)
+        assertEquals(firstPreset, groupName(m2))
+        assertEquals(UNGROUPED, groupName(m1))
+        assertEquals("Grupo propio", groupName(m3))
+    }
 }

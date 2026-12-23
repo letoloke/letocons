@@ -10,6 +10,10 @@ use std::path::Path;
 
 /// Default billing-cycle anchor for new tariffs (editable per meter).
 pub const CFE_ANCHOR: &str = "2026-01-01";
+
+/// Preset meter groups / locations shown in the forms and group navigation.
+/// Additional custom values already stored on meters are preserved alongside these.
+pub const METER_GROUPS: &[&str] = &["Casa", "Oficina", "Local", "Jardín"];
 pub const CFE_CYCLE_DAYS: i64 = 60;
 
 /// Default block limits: 350 kWh @ 1.010, next 450 @ 1.171, next 400 @ 1.505, remainder @ 4.016.
