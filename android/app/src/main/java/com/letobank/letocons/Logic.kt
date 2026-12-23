@@ -932,3 +932,15 @@ fun orderedActiveGroups(meters: List<Meter>): List<String> {
     val ungrouped = if (present.any { it == UNGROUPED }) listOf(UNGROUPED) else emptyList()
     return (named + ungrouped).distinct()
 }
+
+
+/** Remove a meter (its registers/readings/targets live inside it) and unlink audit photos. */
+fun deleteMeter(data: AppData, meter: Meter) {
+    val regIds = meter.registers.map { it.id }.toSet()
+    data.meters.removeAll { it.id == meter.id }
+    for (p in data.photos) {
+        if (p.meterId == meter.id) p.meterId = null
+        if (p.registerId != null && p.registerId in regIds) p.registerId = null
+        if (p.meterId == null) p.readingDate = null
+    }
+}

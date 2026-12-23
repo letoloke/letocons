@@ -1661,6 +1661,8 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var showAddMeter by remember { mutableStateOf(false) }
     var showAddTarget by remember { mutableStateOf(false) }
     var showSheet by remember { mutableStateOf(false) }
+    var editingMeter by remember { mutableStateOf<Meter?>(null) }
+    var deletingMeter by remember { mutableStateOf<Meter?>(null) }
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -1744,7 +1746,11 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 Mono("▸ $g (${ms.size})", color = if (ms.isEmpty()) Muted else Accent, size = 12, bold = true, modifier = Modifier.padding(top = 4.dp))
                 for (m in ms) {
                     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        Mono("● ${m.name}", color = Fg, size = 13, bold = true)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Mono("● ${m.name}", color = Fg, size = 13, bold = true, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { editingMeter = m }) { Mono("Editar", color = Accent, size = 11, bold = true) }
+                            TextButton(onClick = { deletingMeter = m }) { Mono("Borrar", color = Red, size = 11, bold = true) }
+                        }
                         val t = m.tariff
                         Mono("${if (m.kind == "water") "Agua" else "Electricidad"} · ${m.meterType} · serie ${m.serial ?: "—"} · ${m.registers.size} registro(s)", color = Muted, size = 11)
                         Mono("Tarifa: ${t?.name ?: "sin tarifa"} · ${if (t?.kind == "flat") "plana ${t.flatPrice?.let { fmtMoney(it) } ?: "—"} /${kindUnit(m.kind)}" else "bloques CFE · IVA ${t?.taxPct ?: 0.0}% · fijo ${fmtMoney(t?.fixedCharge ?: 0.0)}"}", color = Muted, size = 11)
@@ -1782,6 +1788,104 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     if (showSheet) {
         EditSheetDialog(data, data.meters.firstOrNull { !it.archived }?.id, null, onDismiss = { showSheet = false; onReload() })
     }
+    editingMeter?.let { m ->
+        EditMeterDialog(
+            data = data, meter = m,
+            onDismiss = { editingMeter = null },
+            onSaved = { msg -> editingMeter = null; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() },
+        )
+    }
+    deletingMeter?.let { m ->
+        AlertDialog(
+            onDismissRequest = { deletingMeter = null }, containerColor = SurfaceCol,
+            title = { Mono("Borrar medidor", color = Accent, size = 16, bold = true) },
+            text = {
+                Column {
+                    Mono("¿Borrar '${m.name}' con todos sus registros, lecturas y metas?", color = Fg, size = 12)
+                    Spacer(Modifier.height(6.dp))
+                    Mono("Las fotos de auditoría se conservan sin vínculo. Esta acción no se puede deshacer; exporta un paquete .letocons.zip antes si quieres un respaldo.", color = Muted, size = 11)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteMeter(data, m)
+                    Store.save(ctx, data)
+                    deletingMeter = null
+                    onReload()
+                    Toast.makeText(ctx, "Medidor eliminado", Toast.LENGTH_SHORT).show()
+                }) { Mono("Borrar", color = Red, size = 13, bold = true) }
+            },
+            dismissButton = { TextButton(onClick = { deletingMeter = null }) { Mono("Cancelar", color = Muted, size = 13) } },
+        )
+    }
+}
+
+@Composable
+fun EditMeterDialog(
+    data: AppData,
+    meter: Meter,
+    onDismiss: () -> Unit,
+    onSaved: (String) -> Unit,
+) {
+    val ctx = LocalContext.current
+    var name by remember(meter.id) { mutableStateOf(meter.name) }
+    var kind by remember(meter.id) { mutableStateOf(meter.kind) }
+    var serial by remember(meter.id) { mutableStateOf(meter.serial ?: "") }
+    var group by remember(meter.id) { mutableStateOf(groupName(meter)) }
+    var meterType by remember(meter.id) { mutableStateOf(meter.meterType) }
+    var decimals by remember(meter.id) { mutableStateOf(meter.readingDecimals.toString()) }
+    var notes by remember(meter.id) { mutableStateOf(meter.notes ?: "") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = SurfaceCol,
+        title = { Mono("Editar medidor", color = Accent, size = 16, bold = true) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    Chip("Electricidad", kind == "electricity") { kind = "electricity"; if (meterType == "mechanical") meterType = "digital"; if (decimals == "3") decimals = "0" }
+                    Chip("Agua", kind == "water") { kind = "water"; if (meterType == "digital" || meterType == "bidirectional") meterType = "mechanical"; if (decimals == "0") decimals = "3" }
+                }
+                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text(tr("Nombre")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = serial, onValueChange = { serial = it }, label = { Text(tr("Serie (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                Mono("Grupo / ubicación", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (g in meterGroupOptions(data.meters)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
+                }
+                Mono("Tipo de medidor", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (t in listOf("digital", "bidirectional", "analog", "mechanical")) Chip(t, meterType == t) { meterType = t }
+                }
+                Mono("Decimales de la lectura", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (d in listOf("0", "1", "2", "3")) Chip(d, decimals == d) { decimals = d }
+                }
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text(tr("Notas (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (name.trim().isEmpty()) { error = "El nombre es obligatorio"; return@TextButton }
+                meter.name = name.trim()
+                meter.kind = kind
+                meter.serial = serial.trim().ifEmpty { null }
+                meter.location = if (group.equals(UNGROUPED, ignoreCase = true)) null else group.trim().ifEmpty { null }
+                meter.meterType = meterType
+                meter.readingDecimals = decimals.toIntOrNull() ?: meter.readingDecimals
+                meter.notes = notes.trim().ifEmpty { null }
+                meter.updatedAt = nowIso()
+                try {
+                    Store.save(ctx, data)
+                    onSaved("Medidor actualizado")
+                } catch (e: Exception) {
+                    error = "No se pudo guardar: ${e.message ?: "error"}"
+                }
+            }) { Mono("Guardar", color = Accent, size = 13, bold = true) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Mono("Cancelar", color = Muted, size = 13) } },
+    )
 }
 
 @Composable

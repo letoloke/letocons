@@ -178,4 +178,18 @@ class LogicTest {
         assertEquals(UNGROUPED, groupName(m1))
         assertEquals("Grupo propio", groupName(m3))
     }
+
+    @Test fun deleteMeterUnlinksPhotosAndReadings() {
+        val data = AppData()
+        val m = Store.addMeter(data, "Medidor temporal", "electricity", "ABC123", "Casa", "digital", 0, null)
+        val reg = Store.defaultRegister(m)!!
+        Store.upsertReading(data, reg, "2026-12-20", 100.0, "manual", null, null)
+        val photo = PhotoAsset(1, "foto.jpg", "x.jpg", "sha", importedAt = nowIso(), byteSize = 1, meterId = m.id, registerId = reg.id, readingDate = "2026-12-20")
+        data.photos.add(photo)
+        deleteMeter(data, m)
+        assertEquals(0, data.meters.size)
+        assertEquals(null, photo.meterId)
+        assertEquals(null, photo.registerId)
+        assertEquals(null, photo.readingDate)
+    }
 }
