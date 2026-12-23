@@ -271,6 +271,8 @@ pub struct AssignConfirm {
     /// Raw label text read by the serial OCR pass (also used for computer vision debugging).
     pub serial_text: String,
     pub serial_error: Option<String>,
+    /// Clockwise rotation used for OCR and reading passes (0/90/180/270).
+    pub rotation: u32,
     pub result: SerialMatchResult,
     /// Index into the active meters list.
     pub meter_idx: usize,
@@ -290,6 +292,8 @@ pub struct BatchState {
     pub stage: BatchStage,
     pub index: usize,
     pub assigned_meter_ids: Vec<Option<i64>>,
+    /// Clockwise rotation chosen for each photo's upright OCR (0/90/180/270).
+    pub rotations: Vec<u32>,
     pub saved: usize,
 }
 
@@ -1044,6 +1048,7 @@ impl App {
             stage: BatchStage::Assign,
             index: 0,
             assigned_meter_ids: vec![None; n],
+            rotations: vec![0; n],
             saved: 0,
         });
         self.photo_input.clear();
@@ -1066,11 +1071,40 @@ impl App {
             self.toast("Primero crea un medidor", ToastKind::Warn);
             return;
         }
-        let (serial_text, serial_error) = match ocr::ocr_serial_text(Path::new(&path)) {
-            Ok(t) => (t, None),
-            Err(e) => (String::new(), Some(e.to_string())),
+        // Screen orientations 0/90/180/270 with a quick label pass. If the upright photo
+        // yields a confident serial match, stop right away; otherwise rotate until it does.
+        let mut scans: Vec<(u32, String)> = Vec::new();
+        let mut scan_error: Option<String> = None;
+        for rotation in [0u32, 90, 180, 270] {
+            match ocr::ocr_serial_text_at(Path::new(&path), rotation, true) {
+                Ok(text) => {
+                    let quick_match = match_serial_text(&text, &meters);
+                    scans.push((rotation, text));
+                    if quick_match.confident_meter_id.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    scan_error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        let (rotation, serial_text, serial_error) = if scans.is_empty() {
+            (0u32, String::new(), scan_error)
+        } else {
+            let (rot, _, _) = choose_serial_rotation(&scans, &meters);
+            let quick_text = scans.iter().find(|(r, _)| *r == rot).map(|(_, t)| t.clone()).unwrap_or_default();
+            // Full multi-variant label pass at the chosen orientation (fallback to quick text).
+            let full_text = ocr::ocr_serial_text_at(Path::new(&path), rot, false).unwrap_or_else(|_| quick_text.clone());
+            (rot, full_text, None)
         };
         let result = match_serial_text(&serial_text, &meters);
+        if let Some(batch) = self.batch.as_mut() {
+            if index < batch.rotations.len() {
+                batch.rotations[index] = rotation;
+            }
+        }
         let auto_meter_id = result.confident_meter_id;
         let fallback_idx = self.selected_meter_index().min(meters.len() - 1);
         let meter_idx = auto_meter_id
@@ -1082,6 +1116,7 @@ impl App {
             path,
             serial_text,
             serial_error,
+            rotation,
             result,
             meter_idx,
             auto_meter_id,
@@ -1155,6 +1190,7 @@ impl App {
         let total = batch.paths.len();
         let path = batch.paths[index].clone();
         let assigned_id = batch.assigned_meter_ids.get(index).copied().flatten();
+        let rotation = batch.rotations.get(index).copied().unwrap_or(0);
         let meters = self.meters();
         if meters.is_empty() {
             self.batch = None;
@@ -1164,7 +1200,7 @@ impl App {
         let meter_idx = assigned_id
             .and_then(|id| meters.iter().position(|m| m.id == id))
             .unwrap_or_else(|| self.selected_meter_index().min(meters.len() - 1));
-        let ocr = match ocr::ocr_photo(Path::new(&path)) {
+        let ocr = match ocr::ocr_photo_rotated(Path::new(&path), rotation) {
             Ok(r) => r,
             Err(e) => {
                 self.toast(format!("OCR de lectura no disponible ({}); captura el valor manualmente", e), ToastKind::Warn);
@@ -2479,6 +2515,45 @@ pub fn date_from_filename(name: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(d[0..4].parse().ok()?, d[4..6].parse().ok()?, d[6..8].parse().ok()?)
 }
 
+/// Rough "how much real text does this OCR pass contain" score, used to pick an orientation
+/// when no configured serial matches (e.g. water meters with unreadable serials).
+fn serial_text_quality(text: &str) -> usize {
+    let mut score = 0usize;
+    for raw in text.split_whitespace() {
+        let norm = normalize_serial(raw);
+        if (4..=24).contains(&norm.len()) {
+            score += norm.len() + 2;
+        }
+    }
+    score
+}
+
+/// Pick the orientation whose OCR text gives the best serial evidence (confident match first,
+/// then best partial serial guess), breaking ties by text quality and then earliest scan
+/// (so an upright photo stays at 0°).
+fn choose_serial_rotation(scans: &[(u32, String)], meters: &[Meter]) -> (u32, SerialMatchResult, String) {
+    let mut best: Option<(u32, SerialMatchResult, String, (u8, u32, usize))> = None;
+    for (rotation, text) in scans {
+        let result = match_serial_text(text, meters);
+        let top = result.guesses.first().map(|g| g.score).unwrap_or(0);
+        let tier = if result.confident_meter_id.is_some() {
+            2
+        } else if !result.guesses.is_empty() {
+            1
+        } else {
+            0
+        };
+        let key = (tier, top, serial_text_quality(text));
+        if best.as_ref().map(|(_, _, _, k)| key > *k).unwrap_or(true) {
+            best = Some((*rotation, result, text.clone(), key));
+        }
+    }
+    match best {
+        Some((rotation, result, text, _)) => (rotation, result, text),
+        None => (0, SerialMatchResult::default(), String::new()),
+    }
+}
+
 fn is_image_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
@@ -2758,5 +2833,65 @@ mod tests {
         append_batch_paste(&mut buf, &format!("{}\r{}", a.display(), c.display()));
         assert_eq!(buf.lines().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_meter(id: i64, name: &str, serial: &str) -> Meter {
+        Meter {
+            id,
+            name: name.into(),
+            kind: MeterKind::Electricity,
+            serial: Some(serial.into()),
+            location: None,
+            meter_type: "digital".into(),
+            reading_decimals: 0,
+            notes: None,
+            color: None,
+            sort_order: 0,
+            archived: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn rotation_pick_prefers_confident_serial_over_upright_noise() {
+        let meters = vec![test_meter(1, "Casa A", "DEMO852"), test_meter(2, "Casa B", "DEMO853")];
+        let scans = vec![
+            (0u32, "MEDIDOR DE kWh 120V 60Hz KVARH".to_string()),
+            (90, "MIAL CFE DEMO852 CL 22NU".to_string()),
+            (180, String::new()),
+            (270, String::new()),
+        ];
+        let (rot, res, _) = choose_serial_rotation(&scans, &meters);
+        assert_eq!(rot, 90);
+        assert_eq!(res.confident_meter_id, Some(1));
+    }
+
+    #[test]
+    fn rotation_pick_keeps_upright_when_serials_do_not_match() {
+        let meters = vec![test_meter(1, "Casa A", "DEMO852")];
+        let scans = vec![
+            (0u32, "MEDIDOR DE kWh 120V 60Hz AUTOCONTENIDO KILOWATTHORAS".to_string()),
+            (90, "XQ 12".to_string()),
+            (180, String::new()),
+            (270, "12 34".to_string()),
+        ];
+        let (rot, res, _) = choose_serial_rotation(&scans, &meters);
+        assert_eq!(rot, 0);
+        assert!(res.confident_meter_id.is_none());
+    }
+
+    #[test]
+    fn rotation_pick_picks_rotated_confusable_match() {
+        let meters = vec![test_meter(1, "Casa A", "DEMO852"), test_meter(2, "Casa B", "DEMO853")];
+        let scans = vec![
+            (0u32, "KVARH MEDIDOR 120V".to_string()),
+            (90, String::new()),
+            (180, "CFE DEMOB53 F623 22NU".to_string()),
+            (270, String::new()),
+        ];
+        let (rot, res, _) = choose_serial_rotation(&scans, &meters);
+        assert_eq!(rot, 180);
+        assert_eq!(res.confident_meter_id, Some(2));
     }
 }

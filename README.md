@@ -88,6 +88,8 @@ Keys (also in `?` inside the app):
 3. **Step 2 — verify the readings as usual.** Once every photo has a meter, the app opens the reading confirmation for each photo with that meter preselected: OCR candidates, date from the filename (`AAAAMMDD_hora`) or today, value and note. Candidates that go backwards or are implausible for the elapsed days are discarded as proposals; first readings and analog meters start empty on purpose. Confirm or correct, then `Enter` saves and advances to the next photo.
 4. **Nothing is saved without confirmation.** Confirming copies the original into the audit store and links it to the reading. Photos are purged after 90 days in both the data folder and the backup mirror; readings remain. `Esc` cancels the rest of the batch (readings already saved are kept) and reports how many were saved.
 
+**Rotated photos are handled automatically.** Phone EXIF orientation is applied first; then the app tries 0°/90°/180°/270° with label OCR and chooses the orientation that gives the best serial evidence (falling back to the orientation with the most readable text). The chosen rotation is reported in the assignment dialog (e.g. "rotada 270° para OCR" / "corregida 270° para OCR"), the preview is shown upright, and the same upright orientation is reused for the reading-OCR pass. If a photo is tilted at an arbitrary angle rather than a multiple of 90°, it may still need manual help.
+
 Matching details (`crates/letocons-core/src/serial.rs`):
 
 - Serials are normalized to uppercase alphanumerics and matched against OCR tokens, concatenations of 2–4 adjacent tokens, and flattened text for serials of 6+ characters.
@@ -160,7 +162,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.2.0.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.2.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -194,7 +196,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
   - **Inicio**: meter/register chips, last reading/status, cards (last day, last 7 days, current month + forecast + cost, current cycle cost), 30-day braille line chart, alerts/targets. Buttons for manual reading and photo OCR.
   - **Gráficas**: day/week/month, line/bars braille chart, window paging, compare consumption registers of the same kind, stats, projection, anomalies and a month calendar heatmap.
   - **Historial**: readings for the selected register, usage per day, edit/delete, add manual reading.
-  - **Foto (batches)**: camera (`TakePicture`) or multi-select gallery (`PickMultipleVisualMedia`, up to 50 per batch). On-device ML Kit OCR runs on the full image plus upscaled label crops (reused for both serial matching and reading candidates). **Step 1** assigns each photo to a meter one by one: it shows a preview, detected serial/matches with ambiguity warnings, and meter chips; confirm or correct. **Step 2** verifies each reading as usual with the assigned meter preselected, OCR candidates, date/value/note and mandatory confirmation. Confirm advances to the next photo; cancelling stops the rest while keeping saved readings. First readings/analog have no prefilled value. Audit copy with 90-day purge.
+  - **Foto (batches)**: camera (`TakePicture`) or multi-select gallery (`PickMultipleVisualMedia`, up to 50 per batch). On-device ML Kit OCR runs on the full image plus upscaled label crops (reused for both serial matching and reading candidates). **Step 1** assigns each photo to a meter one by one: it shows an upright preview (EXIF-normalized and rotated using the orientation chosen by OCR), detected serial/matches with ambiguity warnings, and meter chips; confirm or correct. **Step 2** verifies each reading as usual with the assigned meter preselected, OCR candidates, date/value/note and mandatory confirmation. Confirm advances to the next photo; cancelling stops the rest while keeping saved readings. First readings/analog have no prefilled value. Audit copy with 90-day purge.
   - **Ajustes**: export/import `.letocons.zip`, export CSV, meters list, new meter, new target, active targets, about. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
 - **Widget**: "letocons · lectura rápida" (3×2): shows the latest reading for the first active meter with readings, and one tap opens the app with the **Nueva lectura** dialog already open (`ACTION_QUICK_READING`).
 - **No network permission** is declared. Camera photos are taken through the system camera via `FileProvider`; no CAMERA permission is required.
@@ -264,7 +266,7 @@ scripts/install.sh       User installer
 
 ## Known limitations / next steps
 
-- **OCR is best-effort**, never authoritative: clear seven-segment LCDs can be read automatically; blurry/glared LCDs, mechanical water registers and analog dials often need manual input. Confirmation is mandatory and first readings are never prefilled.
+- **OCR is best-effort**, never authoritative: clear seven-segment LCDs can be read automatically; blurry/glared LCDs, mechanical water registers and analog dials often need manual input. Photos rotated by multiples of 90° are detected automatically (EXIF + rotation-aware OCR); arbitrary tilt/perspective still needs manual help. Confirmation is mandatory and first readings are never prefilled.
 - **No live sync**: Android and desktop share data only through `.letocons.zip`. A local `letocons serve` API + Tailscale + systemd service is the planned next phase; the Rust core was kept separate for that.
 - **Android parity**: tariff and billed-period editing, a photo crop UI and in-app registration editing are desktop-first in v1.
 - **Rust core on Android** is currently not linked via UniFFI; the Android app reimplements the same formulas and bundle format in Kotlin (`Logic.kt`, `Store.kt`), checked by JVM tests plus the desktop round-trip. Shared Rust via UniFFI is the planned cleanup when the server phase lands.

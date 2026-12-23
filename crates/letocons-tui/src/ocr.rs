@@ -7,8 +7,8 @@
 //! high are not offered as the default value.
 
 use anyhow::{anyhow, Context, Result};
-use image::imageops::{crop_imm, resize, FilterType};
-use image::{DynamicImage, GrayImage};
+use image::imageops::{crop_imm, resize, rotate180, rotate270, rotate90, FilterType};
+use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
@@ -39,9 +39,27 @@ fn load_image(path: &Path) -> Result<DynamicImage> {
     if ["heic", "heif", "avif"].contains(&ext.as_str()) {
         return heic_with_imagemagick(path);
     }
-    match image::open(path) {
+    // image 0.25's plain `open` ignores EXIF orientation; decode through the decoder so phone
+    // JPEGs/WebPs are normalized upright before any OCR or rotation trials.
+    match (|| -> Result<DynamicImage> {
+        let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+        let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(orientation);
+        Ok(img)
+    })() {
         Ok(img) => Ok(img),
         Err(_) => heic_with_imagemagick(path).with_context(|| format!("no se pudo abrir la imagen {}", path.display())),
+    }
+}
+
+/// Rotate a grayscale photo clockwise by 0/90/180/270 degrees. Other values are normalized.
+fn rotate_gray(gray: &GrayImage, rotation: u32) -> GrayImage {
+    match rotation % 360 {
+        90 => rotate90(gray),
+        180 => rotate180(gray),
+        270 => rotate270(gray),
+        _ => gray.clone(),
     }
 }
 
@@ -502,18 +520,16 @@ fn run_tesseract_text(png: &Path, psm: u32) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// OCR the printed label text of a meter photo (serial number, brand, barcode text).
+/// OCR the printed label text of a meter photo at a given clockwise rotation.
 ///
-/// This is deliberately separate from the seven-segment reading pipeline: serials are
-/// ordinary printed text, which Tesseract can often read from the top label area. The
-/// returned text is matched against configured meter serials by the core matcher, and a
-/// human still confirms every assignment.
-pub fn ocr_serial_text(path: &Path) -> Result<String> {
+/// `quick = true` runs a single whole-image pass (used to screen the four orientations);
+/// `quick = false` runs the fuller ensemble for the chosen orientation.
+pub fn ocr_serial_text_at(path: &Path, rotation: u32, quick: bool) -> Result<String> {
     if !path.exists() {
         return Err(anyhow!("la foto no existe: {}", path.display()));
     }
     let img = load_image(path)?;
-    let gray = fit_max_dim(&img.to_luma8(), 1800);
+    let gray = rotate_gray(&fit_max_dim(&img.to_luma8(), 1800), rotation);
     let (w, h) = gray.dimensions();
     let tmp = tempfile::tempdir().context("no se pudo crear un directorio temporal")?;
 
@@ -524,12 +540,15 @@ pub fn ocr_serial_text(path: &Path) -> Result<String> {
     let top_h = ((h as f32 * 0.70) as u32).max(1);
     let top = auto_level(&crop_imm(&gray, 0, 0, w, top_h).to_image());
 
-    let variants: [(&str, &GrayImage, u32); 4] = [
-        ("label-full-11", &full, 11),
-        ("label-full-6", &full, 6),
-        ("label-bin-11", &full_bin, 11),
-        ("label-top-6", &top, 6),
-    ];
+    let mut variants: Vec<(&str, &GrayImage, u32)> = Vec::new();
+    if quick {
+        variants.push(("label-quick-11", &full, 11));
+    } else {
+        variants.push(("label-full-11", &full, 11));
+        variants.push(("label-full-6", &full, 6));
+        variants.push(("label-bin-11", &full_bin, 11));
+        variants.push(("label-top-6", &top, 6));
+    }
     let mut texts: Vec<String> = Vec::new();
     for (i, (_, image, psm)) in variants.iter().enumerate() {
         let png = save_png(image, tmp.path(), &format!("label{i}"))?;
@@ -547,6 +566,11 @@ pub fn ocr_serial_text(path: &Path) -> Result<String> {
         let _ = run_tesseract_text(&png, 11)?;
     }
     Ok(texts.join("\n"))
+}
+
+/// OCR the upright orientation's label text (wrapper kept for CLI/tests).
+pub fn ocr_serial_text(path: &Path) -> Result<String> {
+    ocr_serial_text_at(path, 0, false)
 }
 
 /// Convert a token like `O12345`, `l2O`, `S60` into digits. Returns `None` when the token contains
@@ -629,13 +653,18 @@ fn score_word(
     Some((digits, score))
 }
 
-/// Run OCR over a photo and return ranked digit candidates.
+/// Run reading OCR over an upright photo and return ranked digit candidates.
 pub fn ocr_photo(path: &Path) -> Result<OcrResult> {
+    ocr_photo_rotated(path, 0)
+}
+
+/// Run reading OCR after rotating the (EXIF-normalized) photo clockwise by `rotation` degrees.
+pub fn ocr_photo_rotated(path: &Path, rotation: u32) -> Result<OcrResult> {
     if !path.exists() {
         return Err(anyhow!("la foto no existe: {}", path.display()));
     }
     let img = load_image(path)?;
-    let gray = fit_max_dim(&img.to_luma8(), 1600);
+    let gray = rotate_gray(&fit_max_dim(&img.to_luma8(), 1600), rotation);
     let (w, h) = gray.dimensions();
 
     // Fast, specialized pass for seven-segment LCD meters.
@@ -792,5 +821,15 @@ mod tests {
             excerpts: vec![],
         };
         assert!(best_valid_candidate(&res, 6, Some(10000.0), 9).is_none());
+    }
+
+    #[test]
+    fn rotate_gray_swaps_dimensions() {
+        let img = GrayImage::from_pixel(6, 2, image::Luma([200u8]));
+        assert_eq!(rotate_gray(&img, 0).dimensions(), (6, 2));
+        assert_eq!(rotate_gray(&img, 90).dimensions(), (2, 6));
+        assert_eq!(rotate_gray(&img, 180).dimensions(), (6, 2));
+        assert_eq!(rotate_gray(&img, 270).dimensions(), (2, 6));
+        assert_eq!(rotate_gray(&img, 360).dimensions(), (6, 2));
     }
 }

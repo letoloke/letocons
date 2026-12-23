@@ -3,6 +3,7 @@ package com.letobank.letocons
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import androidx.exifinterface.media.ExifInterface
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -835,6 +836,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var index by remember { mutableIntStateOf(0) }
     var assigned by remember { mutableStateOf<Map<Int, Long>>(emptyMap()) }
     var ocrTexts by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var ocrRotations by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
     var ocrErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var savedCount by remember { mutableIntStateOf(0) }
@@ -849,6 +851,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         index = 0
         assigned = emptyMap()
         ocrTexts = emptyMap()
+        ocrRotations = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
         notice = null
@@ -870,11 +873,13 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         if (stage == "idle" || ocrTexts.containsKey(index)) return@LaunchedEffect
         ocrLoading = true
         try {
-            val text = recognizeMeterText(ctx, uri)
-            ocrTexts = ocrTexts + (index to text)
+            val outcome = recognizeMeterText(ctx, uri, active)
+            ocrTexts = ocrTexts + (index to outcome.text)
+            ocrRotations = ocrRotations + (index to outcome.rotation)
         } catch (e: Exception) {
             ocrErrors = ocrErrors + (index to (e.message ?: "error"))
             ocrTexts = ocrTexts + (index to "")
+            ocrRotations = ocrRotations + (index to 0)
         } finally {
             ocrLoading = false
         }
@@ -887,6 +892,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         index = 0
         assigned = emptyMap()
         ocrTexts = emptyMap()
+        ocrRotations = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
         notice = if (done > 0) "Lote detenido: $done lectura(s) guardadas; el resto se canceló." else "Lote cancelado; no se guardó ninguna lectura."
@@ -917,6 +923,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 index = 0
                 assigned = emptyMap()
                 ocrTexts = emptyMap()
+                ocrRotations = emptyMap()
                 ocrErrors = emptyMap()
                 savedCount = 0
                 notice = "Lote completado: $saved/$total lecturas guardadas y verificadas."
@@ -981,6 +988,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 total = total,
                                 ocrText = text,
                                 ocrError = ocrErrors[index],
+                                rotation = ocrRotations[index] ?: 0,
                                 defaultMeterId = meter?.id,
                                 onConfirm = { mid ->
                                     assigned = assigned + (index to mid)
@@ -1006,6 +1014,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 total = total,
                                 ocrText = text,
                                 ocrError = ocrErrors[index],
+                                rotation = ocrRotations[index] ?: 0,
                                 assignedMeterId = assigned[index],
                                 onSave = { m, r, d, v, note, topValue, topDigits -> saveCurrent(m, r, d, v, note, topValue, topDigits) },
                                 onCancel = { cancelBatch() },
@@ -1018,61 +1027,117 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     }
 }
 
+private data class OcrOutcome(val text: String, val rotation: Int)
+
+/** Decode a photo and normalize EXIF orientation so rotated camera files and previews are upright. */
+private fun loadNormalizedBitmap(ctx: Context, uri: Uri): android.graphics.Bitmap? {
+    val raw = try {
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+    } catch (_: Exception) { null } ?: return null
+    val orientation = try {
+        ctx.contentResolver.openInputStream(uri)?.use {
+            ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    } catch (_: Exception) { ExifInterface.ORIENTATION_NORMAL }
+    val m = android.graphics.Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.postScale(-1f, 1f) }
+        ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(270f); m.postScale(-1f, 1f) }
+        else -> return raw
+    }
+    return try {
+        android.graphics.Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+    } catch (_: Exception) { raw }
+}
+
+private fun rotateBitmapClockwise(bmp: android.graphics.Bitmap, degrees: Int): android.graphics.Bitmap {
+    val d = ((degrees % 360) + 360) % 360
+    if (d == 0) return bmp
+    val m = android.graphics.Matrix().apply { postRotate(d.toFloat()) }
+    return try {
+        android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+    } catch (_: Exception) { bmp }
+}
+
 /**
- * OCR for a meter photo: full image plus upscaled crops of the printed label band, where the
- * serial lives. All texts are combined for serial matching and reading candidates.
+ * OCR for one meter photo, rotation-aware:
+ *  1. Try orientations 0/90/180/270 with a quick label-band pass until a serial matches a known
+ *     meter (or evaluate all and keep the best text/quality orientation for unreadable serials).
+ *  2. Run the fuller pass (full image + upscaled label bands) at the chosen upright orientation.
+ * The combined text is reused for serial assignment and reading candidates.
  */
-private suspend fun recognizeMeterText(ctx: Context, uri: Uri): String {
+private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Meter>): OcrOutcome {
     val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     try {
-        val texts = ArrayList<String>()
-        val full = withContext(Dispatchers.IO) {
-            try {
-                val img = InputImage.fromFilePath(ctx, uri)
-                recognizer.process(img).awaitResult().text
-            } catch (_: Exception) { "" }
-        }
-        if (full.isNotBlank()) texts.add(full)
-        val bmp = withContext(Dispatchers.IO) {
-            try { ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } } catch (_: Exception) { null }
-        }
-        if (bmp != null && bmp.width > 50 && bmp.height > 50) {
-            // (top fraction, bottom fraction, target width) passes over the label area.
-            val passes = listOf(
-                Triple(0.00f, 0.66f, 2400),
-                Triple(0.06f, 0.42f, 2800),
-                Triple(0.20f, 0.55f, 2800),
-            )
-            for ((y0f, y1f, targetW) in passes) {
-                val text = withContext(Dispatchers.IO) {
-                    try {
-                        val y0 = (bmp.height * y0f).toInt().coerceIn(0, bmp.height - 1)
-                        val y1 = (bmp.height * y1f).toInt().coerceIn(y0 + 1, bmp.height)
-                        val crop = android.graphics.Bitmap.createBitmap(bmp, 0, y0, bmp.width, y1 - y0)
-                        val scale = (targetW.toFloat() / crop.width).coerceIn(1f, 3f)
-                        val scaled = if (scale > 1.01f) android.graphics.Bitmap.createScaledBitmap(
-                            crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
-                        ) else crop
-                        recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult().text
-                    } catch (_: Exception) { "" }
-                }
-                if (text.isNotBlank()) texts.add(text)
+        val base = withContext(Dispatchers.IO) { loadNormalizedBitmap(ctx, uri) } ?: return OcrOutcome("", 0)
+        if (base.width <= 50 || base.height <= 50) return OcrOutcome("", 0)
+
+        suspend fun bandText(bmp: android.graphics.Bitmap, y0f: Float, y1f: Float, targetW: Int): String {
+            return withContext(Dispatchers.IO) {
+                try {
+                    val y0 = (bmp.height * y0f).toInt().coerceIn(0, bmp.height - 1)
+                    val y1 = (bmp.height * y1f).toInt().coerceIn(y0 + 1, bmp.height)
+                    val crop = android.graphics.Bitmap.createBitmap(bmp, 0, y0, bmp.width, y1 - y0)
+                    val scale = (targetW.toFloat() / crop.width).coerceIn(1f, 3f)
+                    val scaled = if (scale > 1.01f) android.graphics.Bitmap.createScaledBitmap(
+                        crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
+                    ) else crop
+                    recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult().text
+                } catch (_: Exception) { "" }
             }
         }
-        return texts.joinToString("\n")
+
+        var bestRot = 0
+        var bestText = ""
+        var bestKey = Long.MIN_VALUE
+        for (rot in listOf(0, 90, 180, 270)) {
+            val rb = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, rot) }
+            val qt = bandText(rb, 0.05f, 0.44f, 2400)
+            val qm = matchSerialText(qt, meters)
+            val top = qm.guesses.firstOrNull()?.score ?: 0
+            val tier = if (qm.confidentMeterId != null) 2 else if (qm.guesses.isNotEmpty()) 1 else 0
+            val quality = serialTokens(qt).sumOf { it.length + 2 }.coerceAtMost(999_999)
+            val key = tier * 1_000_000_000L + top * 1_000_000L + quality.toLong()
+            if (key > bestKey) { bestKey = key; bestRot = rot; bestText = qt }
+            if (qm.confidentMeterId != null) break
+        }
+
+        val upright = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, bestRot) }
+        val texts = ArrayList<String>()
+        val full = withContext(Dispatchers.IO) {
+            try { recognizer.process(InputImage.fromBitmap(upright, 0)).awaitResult().text } catch (_: Exception) { "" }
+        }
+        if (full.isNotBlank()) texts.add(full)
+        val passes = listOf(
+            Triple(0.00f, 0.66f, 2400),
+            Triple(0.06f, 0.42f, 2800),
+            Triple(0.20f, 0.55f, 2800),
+        )
+        for ((y0, y1, w) in passes) {
+            val t = bandText(upright, y0, y1, w)
+            if (t.isNotBlank()) texts.add(t)
+        }
+        if (texts.isEmpty() && bestText.isNotBlank()) texts.add(bestText)
+        return OcrOutcome(texts.joinToString("\n"), bestRot)
     } finally {
         try { recognizer.close() } catch (_: Exception) {}
     }
 }
 
 @Composable
-private fun PhotoPreview(uri: Uri, modifier: Modifier = Modifier) {
+private fun PhotoPreview(uri: Uri, rotationDegrees: Int = 0, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
-    var bmp by remember(uri) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(uri) {
+    var bmp by remember(uri, rotationDegrees) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uri, rotationDegrees) {
         bmp = withContext(Dispatchers.IO) {
             try {
-                ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
+                val base = loadNormalizedBitmap(ctx, uri) ?: return@withContext null
+                rotateBitmapClockwise(base, rotationDegrees).asImageBitmap()
             } catch (_: Exception) { null }
         }
     }
@@ -1118,6 +1183,7 @@ private fun BatchAssignStep(
     total: Int,
     ocrText: String,
     ocrError: String?,
+    rotation: Int,
     defaultMeterId: Long?,
     onConfirm: (Long) -> Unit,
     onCancel: () -> Unit,
@@ -1129,9 +1195,9 @@ private fun BatchAssignStep(
     val selectedMeter = active.firstOrNull { it.id == selectedId }
     val confidentMeter = res.confidentMeterId?.let { id -> active.firstOrNull { it.id == id } }
     Column(Modifier.fillMaxWidth()) {
-        PhotoPreview(uri, Modifier.fillMaxWidth().height(160.dp))
+        PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(160.dp))
         Spacer(Modifier.height(6.dp))
-        Mono("Foto ${index + 1} de $total", color = Muted, size = 11)
+        Mono("Foto ${index + 1} de $total" + if (rotation != 0) " · corregida ${rotation}° para OCR" else "", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Elige el medidor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(6.dp))
         Mono("Serie detectada por OCR", color = Accent, size = 12, bold = true)
@@ -1191,6 +1257,7 @@ private fun BatchVerifyStep(
     total: Int,
     ocrText: String,
     ocrError: String?,
+    rotation: Int,
     assignedMeterId: Long?,
     onSave: (Meter, Register, LocalDate, Double, String, Double?, String?) -> String?,
     onCancel: () -> Unit,
@@ -1222,9 +1289,9 @@ private fun BatchVerifyStep(
     }
 
     Column(Modifier.fillMaxWidth()) {
-        PhotoPreview(uri, Modifier.fillMaxWidth().height(150.dp))
+        PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(150.dp))
         Spacer(Modifier.height(6.dp))
-        Mono("Foto ${index + 1}/$total · ${formMeter?.name ?: "sin medidor"} · ${formReg?.name ?: "sin registro"}", color = Muted, size = 11)
+        Mono("Foto ${index + 1}/$total" + (if (rotation != 0) " · rotada ${rotation}°" else "") + " · ${formMeter?.name ?: "sin medidor"} · ${formReg?.name ?: "sin registro"}", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Captura el valor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(6.dp))
         val prev = previousBefore(formReg, parsedDate ?: today)

@@ -1551,7 +1551,8 @@ impl App {
         let mut y = pi.y;
         let w = pi.width as usize;
         let fname = std::path::Path::new(&ac.path).file_name().and_then(|s| s.to_str()).unwrap_or(&ac.path);
-        put(frame.buffer_mut(), pi, pi.x, y, &format!("Foto: {}", clip(fname, w.saturating_sub(6))), bold(t, t.accent));
+        let rot_label = if ac.rotation == 0 { String::new() } else { format!(" · rotada {}° para OCR", ac.rotation) };
+        put(frame.buffer_mut(), pi, pi.x, y, &format!("Foto: {}{}", clip(fname, w.saturating_sub(6)), rot_label), bold(t, t.accent));
         y += 1;
 
         let top = ac.result.best();
