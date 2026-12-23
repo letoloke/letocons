@@ -250,6 +250,129 @@ pub fn match_serial_text(text: &str, meters: &[Meter]) -> SerialMatchResult {
     }
 }
 
+fn plausible_serial_core(core: &str) -> bool {
+    let len = core.len();
+    (5..=14).contains(&len)
+        && core.chars().any(|c| c.is_ascii_digit())
+        && (core.chars().any(|c| c.is_ascii_alphabetic()) || len >= 8)
+}
+
+/// Heuristic prefill for creating a new meter from a photo whose serial is not in the database.
+///
+/// First looks for the CFE nameplate pattern (`CFE <core>` or concatenated `CFE<core>`), returning
+/// the full printed form `CFE <core>`. If no CFE pattern is present, falls back to plausible
+/// alphanumeric/numeric serial tokens from the OCR text (model, voltage and label words excluded).
+/// Results are suggestions only; the human edits them in the new-meter form.
+pub fn suggest_serial_from_text(text: &str) -> Vec<String> {
+    let raw_words: Vec<&str> = text.split_whitespace().collect();
+    let tokens: Vec<String> = raw_words
+        .iter()
+        .map(|w| normalize_serial(w))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+
+    // 1) Printed CFE serial pattern: "CFE <core>" or "CFE<core>".
+    for i in 0..tokens.len() {
+        let tok = &tokens[i];
+        let core = if tok == "CFE" {
+            match tokens.get(i + 1) {
+                Some(next) => strip_cfe_prefix(next),
+                None => continue,
+            }
+        } else if tok.starts_with("CFE") && tok.len() >= 7 {
+            strip_cfe_prefix(tok)
+        } else {
+            continue;
+        };
+        if !plausible_serial_core(core) {
+            continue;
+        }
+        if core.ends_with("HZ") || core.ends_with('V') || core.ends_with('A') {
+            continue;
+        }
+        let full = format!("CFE {core}");
+        if !out.contains(&full) {
+            out.push(full);
+        }
+    }
+
+    // 2) CFE label/barcode pattern: the serial token printed immediately before the model
+    //    code "F623" (e.g. "*ABC852 F623 22NY*"). Skip the "CM F623" model prefix itself.
+    //    A token wrapped in asterisks (barcode line) is preferred over a plain label misread.
+    let mut f623_barcode: Vec<String> = Vec::new();
+    let mut f623_plain: Vec<String> = Vec::new();
+    for i in 0..tokens.len() {
+        if tokens[i] != "F623" || i == 0 {
+            continue;
+        }
+        let prev = &tokens[i - 1];
+        if prev == "CM" || prev == "CFE" {
+            continue;
+        }
+        let core = strip_cfe_prefix(prev);
+        if plausible_serial_core(core) && !core.ends_with("HZ") && !core.ends_with('V') && !core.ends_with('A') {
+            let full = format!("CFE {core}");
+            // Find the raw word corresponding to this normalized token to detect barcode stars.
+            let is_barcode = raw_words
+                .iter()
+                .filter(|w| normalize_serial(w) == *prev)
+                .any(|w| w.contains('*'));
+            if is_barcode {
+                if !f623_barcode.contains(&full) {
+                    f623_barcode.push(full);
+                }
+            } else if !f623_plain.contains(&full) {
+                f623_plain.push(full);
+            }
+        }
+    }
+    for full in f623_barcode.into_iter().chain(f623_plain.into_iter()) {
+        if !out.contains(&full) {
+            out.push(full);
+        }
+    }
+
+    // 2) Fallback: plausible tokens (letters + digits, or 8+ digit numeric serials).
+    const NOISE: &[&str] = &[
+        "MEDIDOR", "KVARH", "KILOWATTHORAS", "METERING", "SYSTEMS", "AUTOCONTENIDO", "AUTOCONTENIDO",
+        "UNIDIRECCIONAL", "BIDIRECCIONAL", "DISPOSITIVO", "DESCONEXION", "EXAC", "EXACT", "HECHO",
+        "MEXICO", "MODELO", "SERIE", "TENSION", "CORRIENTE", "FASES", "HILOS", "ENERGIA", "POTENCIA",
+    ];
+    for tok in &tokens {
+        if out.len() >= 5 {
+            break;
+        }
+        if !(5..=14).contains(&tok.len()) {
+            continue;
+        }
+        let all_digits = tok.chars().all(|c| c.is_ascii_digit());
+        if all_digits {
+            if tok.len() >= 8 && !out.contains(tok) {
+                out.push(tok.clone());
+            }
+            continue;
+        }
+        if !tok.chars().any(|c| c.is_ascii_digit()) || !tok.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        if NOISE.contains(&tok.as_str()) {
+            continue;
+        }
+        // Common nameplate/model/unit noise around CFE labels.
+        if tok.starts_with("CP20") || tok.starts_with("CP-") || tok.starts_with("JC20")
+            || tok.starts_with("FM1") || tok.ends_with("HZ") || tok.ends_with('V')
+            || (tok.ends_with('A') && tok.len() <= 7 && tok.chars().filter(|c| c.is_ascii_alphabetic()).count() <= 1)
+        {
+            continue;
+        }
+        if !out.contains(tok) {
+            out.push(tok.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +482,44 @@ mod tests {
         assert_eq!(r.confident_meter_id, None);
         assert!(r.guesses.is_empty() || r.guesses[0].score < 96);
         assert!(!r.ambiguous || r.confident_meter_id.is_none());
+    }
+
+    #[test]
+    fn suggests_cfe_serial_for_new_meter() {
+        let text = "METERING SYSTEMS MEDIDOR DE kWh - kvarh Q1 CP-20SE-12S CM F623 CFE ABC123 CL 22NU";
+        let s = suggest_serial_from_text(text);
+        assert_eq!(s.first().map(String::as_str), Some("CFE ABC123"));
+        assert_eq!(
+            suggest_serial_from_text("CFEABC987 F623 22NU").first().map(String::as_str),
+            Some("CFE ABC987")
+        );
+        // Concatenated CFE prefix and OCR-confusable B/8 remain suggestions only.
+        assert_eq!(
+            suggest_serial_from_text("*CFEABCB53*").first().map(String::as_str),
+            Some("CFE ABCB53")
+        );
+    }
+
+    #[test]
+    fn suggests_numeric_water_serial_and_rejects_label_noise() {
+        let s = suggest_serial_from_text("ARAD PD NOM 15mm 12345678 Rr 30");
+        assert!(s.contains(&"12345678".to_string()), "suggestions: {s:?}");
+        assert!(suggest_serial_from_text("KVARH MEDIDOR 120V 60Hz EXAC").is_empty());
+    }
+
+    #[test]
+    fn suggests_serial_before_f623_model_code() {
+        // OCR may miss the "CFE" word but still read the barcode line "*ABC852 F623 22NY*".
+        let text = "MIAL MEDIDOR DE kWh KVARH JSE125 FM12S *ABC852 F623 22NY CVHB52";
+        let s = suggest_serial_from_text(text);
+        assert_eq!(s.first().map(String::as_str), Some("CFE ABC852"));
+    }
+
+    #[test]
+    fn suggests_barcode_serial_over_label_misread() {
+        // OCR read both a misread label serial and the barcode line for the same photo.
+        let text = "MIAL MEDIDOR DE kWh JSE-125 VH8S52 F623 20N *ABC852 F623 22NY";
+        let s = suggest_serial_from_text(text);
+        assert_eq!(s.first().map(String::as_str), Some("CFE ABC852"));
     }
 }

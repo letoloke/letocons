@@ -626,3 +626,73 @@ fun matchSerialText(text: String, meters: List<Meter>): SerialMatchResult {
     val confident = if (topScore >= 96 && !ambiguous) top.first().meterId else null
     return SerialMatchResult(top, confident, ambiguous, tokens)
 }
+
+private fun plausibleSerialCore(core: String): Boolean {
+    val len = core.length
+    return len in 5..14 && core.any { it.isDigit() } && (core.any { it.isLetter() } || len >= 8)
+}
+
+/**
+ * Heuristic prefill for creating a new meter from a photo whose serial is not in the database.
+ * Mirrors the Rust core: prefers `CFE <core>` / `CFE<core>`, then the token before the CFE model
+ * code `F623` (barcode `*<core> F623` first), then plausible serial-like tokens. Always editable.
+ */
+fun suggestSerialFromText(text: String): List<String> {
+    val rawWords = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val tokens = rawWords.map { normalizeSerial(it) }.filter { it.isNotEmpty() }
+    val out = ArrayList<String>()
+
+    // 1) Printed CFE serial pattern.
+    for (i in tokens.indices) {
+        val tok = tokens[i]
+        val core = when {
+            tok == "CFE" -> tokens.getOrNull(i + 1)?.let { stripCfePrefix(it) } ?: continue
+            tok.startsWith("CFE") && tok.length >= 7 -> stripCfePrefix(tok)
+            else -> continue
+        }
+        if (!plausibleSerialCore(core)) continue
+        if (core.endsWith("HZ") || core.endsWith("V") || core.endsWith("A")) continue
+        val full = "CFE $core"
+        if (full !in out) out.add(full)
+    }
+
+    // 2) Serial immediately before the CFE model code F623; prefer a barcode token with '*'.
+    val barcode = ArrayList<String>()
+    val plain = ArrayList<String>()
+    for (i in tokens.indices) {
+        if (tokens[i] != "F623" || i == 0) continue
+        val prev = tokens[i - 1]
+        if (prev == "CM" || prev == "CFE") continue
+        val core = stripCfePrefix(prev)
+        if (!plausibleSerialCore(core) || core.endsWith("HZ") || core.endsWith("V") || core.endsWith("A")) continue
+        val full = "CFE $core"
+        val isBarcode = rawWords.any { normalizeSerial(it) == prev && it.contains('*') }
+        if (isBarcode) { if (full !in barcode) barcode.add(full) }
+        else if (full !in plain) plain.add(full)
+    }
+    for (full in barcode + plain) if (full !in out) out.add(full)
+
+    // 3) Fallback: plausible tokens (letters + digits, or 8+ digit numeric serials).
+    val noise = setOf(
+        "MEDIDOR", "KVARH", "KILOWATTHORAS", "METERING", "SYSTEMS", "AUTOCONTENIDO",
+        "UNIDIRECCIONAL", "BIDIRECCIONAL", "DISPOSITIVO", "DESCONEXION", "EXAC", "EXACT",
+        "HECHO", "MEXICO", "MODELO", "SERIE", "TENSION", "CORRIENTE", "FASES", "HILOS",
+        "ENERGIA", "POTENCIA",
+    )
+    for (tok in tokens) {
+        if (out.size >= 5) break
+        if (tok.length !in 5..14) continue
+        val allDigits = tok.all { it.isDigit() }
+        if (allDigits) {
+            if (tok.length >= 8 && tok !in out) out.add(tok)
+            continue
+        }
+        if (!tok.any { it.isDigit() } || !tok.any { it.isLetter() }) continue
+        if (tok in noise) continue
+        if (tok.startsWith("CP20") || tok.startsWith("JC20") || tok.startsWith("FM1") ||
+            tok.endsWith("HZ") || tok.endsWith("V")) continue
+        if (tok.endsWith("A") && tok.length <= 7 && tok.count { it.isLetter() } <= 1) continue
+        if (tok !in out) out.add(tok)
+    }
+    return out
+}

@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "letocons"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "letocons-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "calamine",
  "chrono",

@@ -982,6 +982,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                     if (uri != null) {
                         key(index) {
                             BatchAssignStep(
+                                data = data,
                                 active = active,
                                 uri = uri,
                                 index = index,
@@ -1177,6 +1178,7 @@ private fun dateFromName(name: String): LocalDate? {
 
 @Composable
 private fun BatchAssignStep(
+    data: AppData,
     active: List<Meter>,
     uri: Uri,
     index: Int,
@@ -1192,6 +1194,7 @@ private fun BatchAssignStep(
     val fallback = active.firstOrNull { it.id == defaultMeterId }?.id ?: active.firstOrNull()?.id ?: -1L
     var selectedId by remember(index, ocrText) { mutableStateOf(res.confidentMeterId ?: fallback) }
     var chosenManually by remember(index) { mutableStateOf(false) }
+    var showNewMeter by remember(index) { mutableStateOf(false) }
     val selectedMeter = active.firstOrNull { it.id == selectedId }
     val confidentMeter = res.confidentMeterId?.let { id -> active.firstOrNull { it.id == id } }
     Column(Modifier.fillMaxWidth()) {
@@ -1236,10 +1239,14 @@ private fun BatchAssignStep(
         val hint = when {
             confidentMeter != null && selectedMeter?.id == confidentMeter.id -> "✓ Coincidencia automática por serie. Confírmala o elige otro medidor si no corresponde."
             confidentMeter != null -> "Elegido manualmente (${chosenManually.let { "la serie apuntaba a ${confidentMeter.name}" }})."
-            else -> "⚠ Sin coincidencia segura: compara la foto y elige el medidor manualmente."
+            else -> "⚠ Sin coincidencia segura: elige el medidor o crea uno nuevo con la serie detectada."
         }
         Mono(hint, color = if (confidentMeter != null && selectedMeter?.id == confidentMeter.id) Green else Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = { showNewMeter = true }, modifier = Modifier.fillMaxWidth()) {
+            Mono("＋ Crear medidor nuevo con esta serie", color = Fg, size = 12, bold = true)
+        }
+        Spacer(Modifier.height(6.dp))
         Row(Modifier.fillMaxWidth()) {
             OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f).padding(end = 5.dp)) { Mono("Cancelar lote", color = Muted, size = 12) }
             Button(onClick = { if (selectedId > 0) onConfirm(selectedId) }, modifier = Modifier.weight(1.3f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) {
@@ -1247,6 +1254,98 @@ private fun BatchAssignStep(
             }
         }
     }
+    if (showNewMeter) {
+        AddMeterFromBatchDialog(
+            data = data,
+            ocrText = ocrText,
+            onDismiss = { showNewMeter = false },
+            onCreated = { mid ->
+                showNewMeter = false
+                onConfirm(mid)
+            },
+        )
+    }
+}
+
+@Composable
+private fun AddMeterFromBatchDialog(
+    data: AppData,
+    ocrText: String,
+    onDismiss: () -> Unit,
+    onCreated: (Long) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val suggestion = remember(ocrText) { suggestSerialFromText(ocrText).firstOrNull() ?: "" }
+    var name by remember { mutableStateOf(suggestion) }
+    var serial by remember { mutableStateOf(suggestion) }
+    var kind by remember { mutableStateOf("electricity") }
+    var meterType by remember { mutableStateOf("digital") }
+    var decimals by remember { mutableStateOf("0") }
+    var notes by remember { mutableStateOf("Creado desde lote de fotos") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceCol,
+        title = { Mono("Nuevo medidor desde la foto", color = Accent, size = 16, bold = true) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Mono("Serie detectada por OCR (revísala; el prefijo CFE es opcional):", color = Muted, size = 11)
+                Mono(suggestion.ifBlank { "(sin sugerencia; escribe la serie)" }, color = Accent, size = 12, bold = true, modifier = Modifier.padding(bottom = 6.dp))
+                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text("Nombre") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                Mono("Tipo", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    Chip("Electricidad", kind == "electricity") {
+                        kind = "electricity"
+                        if (meterType == "mechanical") meterType = "digital"
+                        if (decimals == "3") decimals = "0"
+                    }
+                    Chip("Agua", kind == "water") {
+                        kind = "water"
+                        if (meterType == "digital" || meterType == "bidirectional") meterType = "mechanical"
+                        if (decimals == "0") decimals = "3"
+                    }
+                }
+                OutlinedTextField(value = serial, onValueChange = { serial = it; error = null }, label = { Text("Serie (con o sin CFE)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                Mono("Tipo de medidor", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (t in listOf("digital", "bidirectional", "analog", "mechanical")) {
+                        Chip(t, meterType == t) { meterType = t }
+                    }
+                }
+                Mono("Decimales", color = Muted, size = 11)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    for (dc in listOf("0", "1", "2", "3")) Chip(dc, decimals == dc) { decimals = dc }
+                }
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notas (opcional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (name.trim().isEmpty()) { error = "El nombre es obligatorio"; return@TextButton }
+                if (serial.trim().isEmpty()) { error = "Escribe la serie para reconocerlo en próximas fotos"; return@TextButton }
+                try {
+                    val m = Store.addMeter(
+                        data = data,
+                        name = name.trim(),
+                        kind = kind,
+                        serial = serial.trim(),
+                        location = null,
+                        meterType = meterType,
+                        readingDecimals = decimals.toIntOrNull() ?: 0,
+                        notes = notes.trim().ifEmpty { null },
+                    )
+                    Store.save(ctx, data)
+                    onCreated(m.id)
+                } catch (e: Exception) {
+                    error = "No se pudo crear el medidor: ${e.message ?: "error"}"
+                }
+            }) { Mono("Crear y asignar", color = Accent, size = 13, bold = true) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Mono("Cancelar", color = Muted, size = 13) } },
+    )
 }
 
 @Composable

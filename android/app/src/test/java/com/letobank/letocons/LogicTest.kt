@@ -121,4 +121,16 @@ class LogicTest {
         assertEquals(null, near.confidentMeterId)
         assertTrue(near.guesses.all { it.meterId != 1L || it.score < 96 })
     }
+
+    @Test fun suggestSerialFromTextForNewMeter() {
+        assertEquals(
+            "CFE ABC123",
+            suggestSerialFromText("MIAL MEDIDOR DE kWh - kvarh Q1 CP-20SE-12S CM F623 CFE ABC123 CL 22NU").firstOrNull(),
+        )
+        assertEquals("CFE ABC852", suggestSerialFromText("JSE-125 VH8B52 F623 20N *ABC852 F623 22NY").firstOrNull())
+        assertEquals("CFE ABC987", suggestSerialFromText("CFEABC987 F623 22NU").firstOrNull())
+        val water = suggestSerialFromText("ARAD PD NOM 15mm 12345678 Rr 30")
+        assertTrue(water.contains("12345678"))
+        assertTrue(suggestSerialFromText("KVARH MEDIDOR 120V 60Hz EXAC").isEmpty())
+    }
 }
