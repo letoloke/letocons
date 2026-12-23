@@ -1221,10 +1221,6 @@ impl App {
             self.toast("Arrastra una o varias fotos (o una carpeta) y pulsa Enter", ToastKind::Warn);
             return;
         }
-        if self.meters().is_empty() {
-            self.toast("Primero crea un medidor", ToastKind::Warn);
-            return;
-        }
         let (paths, warnings) = collect_batch_paths(&input);
         if paths.is_empty() {
             self.toast(
@@ -1257,11 +1253,8 @@ impl App {
         let total = batch.paths.len();
         let path = batch.paths[index].clone();
         let meters = self.meters();
-        if meters.is_empty() {
-            self.batch = None;
-            self.toast("Primero crea un medidor", ToastKind::Warn);
-            return;
-        }
+        // Like Android, an empty database is allowed here: unmatched photos can create the
+        // first (or next) meter from the detected serial without cancelling the batch.
         // Screen orientations 0/90/180/270 with a quick label pass. If the upright photo
         // yields a confident serial match, stop right away; otherwise rotate until it does.
         let mut scans: Vec<(u32, String)> = Vec::new();
@@ -1284,11 +1277,56 @@ impl App {
         let (rotation, serial_text, serial_error) = if scans.is_empty() {
             (0u32, String::new(), scan_error)
         } else {
-            let (rot, _, _) = choose_serial_rotation(&scans, &meters);
-            let quick_text = scans.iter().find(|(r, _)| *r == rot).map(|(_, t)| t.clone()).unwrap_or_default();
-            // Full multi-variant label pass at the chosen orientation (fallback to quick text).
-            let full_text = ocr::ocr_serial_text_at(Path::new(&path), rot, false).unwrap_or_else(|_| quick_text.clone());
-            (rot, full_text, None)
+            let (quick_rot, quick_res, quick_text) = {
+                let (r, res, _) = choose_serial_rotation(&scans, &meters);
+                let text = scans.iter().find(|(x, _)| *x == r).map(|(_, t)| t.clone()).unwrap_or_default();
+                (r, res, text)
+            };
+            let has_match_evidence = quick_res.confident_meter_id.is_some() || !quick_res.guesses.is_empty();
+            if has_match_evidence {
+                // Full multi-variant label pass at the chosen orientation (fallback to quick text).
+                let full_text = ocr::ocr_serial_text_at(Path::new(&path), quick_rot, false).unwrap_or(quick_text);
+                (quick_rot, full_text, None)
+            } else {
+                // Unmatched photo (new meter, like Android's "Crear medidor nuevo con esta
+                // serie"): quick OCR can miss the printed serial on the upright image and pick
+                // a rotated noise orientation. Try full passes, starting with the quick pick
+                // then upright and the remaining rotations, stopping at a confident match or
+                // a plausible printed CFE serial candidate, and pick the best full-pass result.
+                let mut order = vec![quick_rot];
+                for r in [0u32, 90, 180, 270] {
+                    if !order.contains(&r) {
+                        order.push(r);
+                    }
+                }
+                let mut full_scans: Vec<(u32, String)> = Vec::new();
+                for r in order {
+                    match ocr::ocr_serial_text_at(Path::new(&path), r, false) {
+                        Ok(text) => {
+                            let res = match_serial_text(&text, &meters);
+                            let cfe_candidate = suggest_serial_from_text(&text)
+                                .first()
+                                .map(|x| x.starts_with("CFE "))
+                                .unwrap_or(false);
+                            full_scans.push((r, text));
+                            if res.confident_meter_id.is_some() {
+                                break;
+                            }
+                            if cfe_candidate && res.guesses.is_empty() {
+                                break;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if full_scans.is_empty() {
+                    (quick_rot, quick_text, None)
+                } else {
+                    let (rot, _, _) = choose_serial_rotation(&full_scans, &meters);
+                    let text = full_scans.iter().find(|(x, _)| *x == rot).map(|(_, t)| t.clone()).unwrap_or_default();
+                    (rot, text, None)
+                }
+            }
         };
         let result = match_serial_text(&serial_text, &meters);
         if let Some(batch) = self.batch.as_mut() {
@@ -1297,7 +1335,11 @@ impl App {
             }
         }
         let auto_meter_id = result.confident_meter_id;
-        let fallback_idx = self.selected_meter_index().min(meters.len() - 1);
+        let fallback_idx = if meters.is_empty() {
+            0
+        } else {
+            self.selected_meter_index().min(meters.len() - 1)
+        };
         let meter_idx = auto_meter_id
             .and_then(|id| meters.iter().position(|m| m.id == id))
             .unwrap_or(fallback_idx);
@@ -1333,6 +1375,7 @@ impl App {
             KeyCode::Enter => {
                 let meters = self.meters();
                 let Some(m) = meters.get(ac.meter_idx) else {
+                    self.toast("Sin medidores: pulsa n para crear uno nuevo con esta serie", ToastKind::Warn);
                     self.overlay = Some(Overlay::Assign(ac));
                     return;
                 };
@@ -3108,21 +3151,25 @@ pub fn date_from_filename(name: &str) -> Option<NaiveDate> {
 /// Rough "how much real text does this OCR pass contain" score, used to pick an orientation
 /// when no configured serial matches (e.g. water meters with unreadable serials).
 fn serial_text_quality(text: &str) -> usize {
-    let mut score = 0usize;
+    // Same scoring as Android `serialTokens`: distinct normalized tokens of length 4..=24.
+    let mut seen: Vec<String> = Vec::new();
     for raw in text.split_whitespace() {
         let norm = normalize_serial(raw);
-        if (4..=24).contains(&norm.len()) {
-            score += norm.len() + 2;
+        if (4..=24).contains(&norm.len()) && !seen.iter().any(|t| t == &norm) {
+            seen.push(norm);
         }
     }
-    score
+    seen.iter().map(|t| t.len() + 2).sum()
 }
 
 /// Pick the orientation whose OCR text gives the best serial evidence (confident match first,
-/// then best partial serial guess), breaking ties by text quality and then earliest scan
-/// (so an upright photo stays at 0°).
+/// then best partial serial guess). When nothing matches an existing meter (new meter imported
+/// from a photo, like Android's "Crear medidor nuevo con esta serie"), prefer an orientation
+/// that yields a plausible printed `CFE <serial>` candidate so the new-meter form is prefilled
+/// with the serial instead of rotated OCR noise. Remaining ties use text quality, then earliest
+/// scan (so an upright photo stays at 0°).
 fn choose_serial_rotation(scans: &[(u32, String)], meters: &[Meter]) -> (u32, SerialMatchResult, String) {
-    let mut best: Option<(u32, SerialMatchResult, String, (u8, u32, usize))> = None;
+    let mut best: Option<(u32, SerialMatchResult, String, (u8, u32, u8, usize))> = None;
     for (rotation, text) in scans {
         let result = match_serial_text(text, meters);
         let top = result.guesses.first().map(|g| g.score).unwrap_or(0);
@@ -3133,7 +3180,11 @@ fn choose_serial_rotation(scans: &[(u32, String)], meters: &[Meter]) -> (u32, Se
         } else {
             0
         };
-        let key = (tier, top, serial_text_quality(text));
+        let cfe_candidate = suggest_serial_from_text(text)
+            .first()
+            .map(|s| s.starts_with("CFE "))
+            .unwrap_or(false) as u8;
+        let key = (tier, top, cfe_candidate, serial_text_quality(text));
         if best.as_ref().map(|(_, _, _, k)| key > *k).unwrap_or(true) {
             best = Some((*rotation, result, text.clone(), key));
         }
@@ -3465,6 +3516,18 @@ mod tests {
             (90, "XQ 12".to_string()),
             (180, String::new()),
             (270, "12 34".to_string()),
+        ];
+        let (rot, res, _) = choose_serial_rotation(&scans, &meters);
+        assert_eq!(rot, 0);
+        assert!(res.confident_meter_id.is_none());
+    }
+
+    #[test]
+    fn rotation_pick_prefers_cfe_candidate_for_unmatched_photo() {
+        let meters = vec![test_meter(1, "Casa A", "DEMO852")];
+        let scans = vec![
+            (0u32, "MAL MEDIDOR DE kWh CFE DEMO999 F623 22NU".to_string()),
+            (180, "uonxauoosap 8HAD 349 4w".to_string()),
         ];
         let (rot, res, _) = choose_serial_rotation(&scans, &meters);
         assert_eq!(rot, 0);

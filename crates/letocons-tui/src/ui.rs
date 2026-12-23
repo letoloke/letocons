@@ -1751,6 +1751,15 @@ impl App {
             let text = format!("◀ {} ({}) ▶", m.name, m.serial.as_deref().unwrap_or("sin serie"));
             frame.buffer_mut().set_string(pi.x, sy, " ".repeat(w), Style::default().bg(t.sel_bg));
             put(frame.buffer_mut(), pi, pi.x, sy, &clip(&text, w), sel_style(t));
+        } else if meters.is_empty() {
+            put(
+                frame.buffer_mut(),
+                pi,
+                pi.x,
+                sy,
+                &clip("(sin medidores todavía · pulsa n para crear el primero con esta serie)", w),
+                bold(t, t.warn),
+            );
         }
         sy += 1;
         let hint = if ac.auto_meter_id == meters.get(ac.meter_idx).map(|m| m.id) {
