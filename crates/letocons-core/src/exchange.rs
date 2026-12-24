@@ -7,7 +7,6 @@ use crate::serial::serial_core;
 use calamine::{open_workbook_auto, Reader};
 use chrono::{NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -596,8 +595,6 @@ pub struct Bundle {
     pub exported_at: String,
     #[serde(default)]
     pub meters: Vec<BundleMeter>,
-    #[serde(default)]
-    pub photos: Vec<BundlePhoto>,
     /// Editable meter groups/locations (absent in older bundles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<Vec<String>>,
@@ -756,13 +753,12 @@ pub struct BundleImportReport {
 impl BundleImportReport {
     pub fn summary(&self) -> String {
         format!(
-            "{} medidor(es) nuevo(s), {} actualizado(s) · {} lectura(s) nueva(s), {} actualizada(s), {} sin cambio · {} foto(s) añadida(s)",
+            "{} medidor(es) nuevo(s), {} actualizado(s) · {} lectura(s) nueva(s), {} actualizada(s), {} sin cambio",
             self.meters_created,
             self.meters_updated,
             self.readings_new,
             self.readings_updated,
-            self.readings_unchanged,
-            self.photos_added
+            self.readings_unchanged
         )
     }
 }
@@ -781,7 +777,6 @@ pub fn build_bundle(db: &Db, since: Option<NaiveDate>) -> Result<Bundle> {
         version: BUNDLE_VERSION,
         exported_at: now_iso(),
         meters: Vec::new(),
-        photos: Vec::new(),
         groups: Some(db.list_groups().unwrap_or_default()),
     };
     for m in db.list_meters(true)? {
@@ -862,48 +857,6 @@ pub fn build_bundle(db: &Db, since: Option<NaiveDate>) -> Result<Bundle> {
         bundle.meters.push(bm);
     }
 
-    // Photos with their meter/register/date context.
-    let reg_by_id: HashMap<i64, Register> = db
-        .list_all_registers()?
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
-    let reading_by_id: HashMap<i64, Reading> = db
-        .list_all_readings()?
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
-    let meters_by_id: HashMap<i64, Meter> = db.list_meters(true)?.into_iter().map(|m| (m.id, m)).collect();
-    for p in db.list_photos()? {
-        let mut bp = BundlePhoto {
-            original_name: p.original_name.clone(),
-            stored_path: p.stored_path.clone(),
-            sha256: p.sha256.clone(),
-            taken_at: p.taken_at.clone(),
-            byte_size: p.byte_size,
-            ocr_text: p.ocr_text.clone(),
-            ocr_candidate: p.ocr_candidate,
-            purge_after: p.purge_after.clone(),
-            ..Default::default()
-        };
-        let mut meter_id = p.meter_id;
-        if let Some(rid) = p.reading_id {
-            if let Some(reading) = reading_by_id.get(&rid) {
-                if let Some(reg) = reg_by_id.get(&reading.register_id) {
-                    meter_id = Some(reg.meter_id);
-                    bp.register_name = Some(reg.name.clone());
-                    bp.reading_date = Some(reading.reading_date);
-                }
-            }
-        }
-        if let Some(mid) = meter_id {
-            if let Some(m) = meters_by_id.get(&mid) {
-                bp.meter_serial = m.serial.clone();
-                bp.meter_name = Some(m.name.clone());
-            }
-        }
-        bundle.photos.push(bp);
-    }
     Ok(bundle)
 }
 
@@ -914,9 +867,10 @@ fn zip_write_file(zw: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8
     Ok(())
 }
 
-/// Export all meters, registers, readings, tariffs, targets, billing periods and available photos
-/// into a `.letocons.zip` bundle that Android and desktop can exchange.
-pub fn export_bundle(db: &Db, data_dir: &Path, zip_path: &Path, since: Option<NaiveDate>) -> Result<BundleExportReport> {
+/// Export all meters, registers, readings, tariffs, targets and billing periods into a
+/// `.letocons.zip` bundle that Android and desktop can exchange. Audit photos are deliberately
+/// never included; they stay local to the device where they were captured.
+pub fn export_bundle(db: &Db, _data_dir: &Path, zip_path: &Path, since: Option<NaiveDate>) -> Result<BundleExportReport> {
     if let Some(parent) = zip_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -935,24 +889,13 @@ pub fn export_bundle(db: &Db, data_dir: &Path, zip_path: &Path, since: Option<Na
     let mut zw = zip::ZipWriter::new(file);
     let json = serde_json::to_vec_pretty(&bundle)?;
     zip_write_file(&mut zw, "bundle.json", &json)?;
-    for p in &bundle.photos {
-        let safe = Path::new(&p.stored_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&p.stored_path);
-        let path = data_dir.join("photos").join(safe);
-        if let Ok(bytes) = std::fs::read(&path) {
-            zip_write_file(&mut zw, &format!("photos/{safe}"), &bytes)?;
-            report.photos += 1;
-        }
-    }
     zw.finish()?;
     Ok(report)
 }
 
 /// Merge a `.letocons.zip` bundle into the database. Meters are matched by serial (preferred) or
 /// name; readings are only overwritten when the incoming `updated_at` is newer.
-pub fn import_bundle(db: &Db, data_dir: &Path, zip_path: &Path, dry_run: bool) -> Result<BundleImportReport> {
+pub fn import_bundle(db: &Db, _data_dir: &Path, zip_path: &Path, dry_run: bool) -> Result<BundleImportReport> {
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
     let mut json = String::new();
@@ -984,14 +927,6 @@ pub fn import_bundle(db: &Db, data_dir: &Path, zip_path: &Path, dry_run: bool) -
             meter_map.entry(format!("name:{}", norm_key(&m.name))).or_insert(m.id);
         }
     }
-
-    let photos_dir = data_dir.join("photos");
-    if !dry_run {
-        std::fs::create_dir_all(&photos_dir)?;
-    }
-    // Keep the raw archive bytes for photos (needs mutable archive after bundle parse).
-    let mut photos_to_process: Vec<BundlePhoto> = bundle.photos.clone();
-    photos_to_process.sort_by(|a, b| a.stored_path.cmp(&b.stored_path));
 
     for bm in &bundle.meters {
         let key_serial = bm.serial.as_deref().filter(|s| !s.trim().is_empty()).map(|s| format!("serial:{}", norm_key(s)));
@@ -1166,90 +1101,6 @@ pub fn import_bundle(db: &Db, data_dir: &Path, zip_path: &Path, dry_run: bool) -
         }
     }
 
-    // Photos: add file from zip if new, verify sha, then link.
-    for bp in &photos_to_process {
-        let safe = Path::new(&bp.stored_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("photo.bin")
-            .to_string();
-        let existing_photo = db.photo_by_sha(&bp.sha256)?;
-        let dest = photos_dir.join(&safe);
-        let mut is_new = existing_photo.is_none();
-        if is_new {
-            if dry_run {
-                report.photos_added += 1;
-            } else {
-                if !dest.exists() {
-                    let zip_name = format!("photos/{}", bp.stored_path);
-                    match archive.by_name(&zip_name) {
-                        Ok(mut entry) => {
-                            let mut bytes = Vec::new();
-                            entry.read_to_end(&mut bytes)?;
-                            let mut hasher = Sha256::new();
-                            hasher.update(&bytes);
-                            if hex::encode(hasher.finalize()) != bp.sha256 {
-                                // Hash mismatch: do not trust the payload.
-                                continue;
-                            }
-                            std::fs::write(&dest, &bytes)?;
-                        }
-                        Err(_) => {
-                            // Only metadata was exported; if a file with this name exists, use it.
-                            if !dest.exists() {
-                                continue;
-                            }
-                        }
-                    }
-                }
-                let _ = db.add_photo(
-                    &bp.original_name,
-                    &safe,
-                    &bp.sha256,
-                    bp.taken_at.as_deref(),
-                    bp.byte_size,
-                    bp.ocr_text.as_deref(),
-                    bp.ocr_candidate,
-                    &bp.purge_after,
-                )?;
-                report.photos_added += 1;
-            }
-        } else {
-            is_new = false;
-        }
-        let _ = is_new;
-        if dry_run {
-            continue;
-        }
-        let Some(photo_id) = db.photo_by_sha(&bp.sha256)? else { continue };
-        // Resolve meter.
-        let mut meter_id: Option<i64> = None;
-        if let Some(s) = bp.meter_serial.as_deref().filter(|s| !s.trim().is_empty()) {
-            meter_id = meter_map.get(&format!("serial:{}", norm_key(s))).copied();
-        }
-        if meter_id.is_none() {
-            if let Some(n) = &bp.meter_name {
-                meter_id = meter_map.get(&format!("name:{}", norm_key(n))).copied();
-            }
-        }
-        if let Some(mid) = meter_id {
-            if let (Some(reg_name), Some(date)) = (&bp.register_name, bp.reading_date) {
-                let reg = db.list_registers(mid)?.into_iter().find(|r| norm_key(&r.name) == norm_key(reg_name));
-                if let Some(reg) = reg {
-                    if let Some(reading) = db.get_reading(reg.id, date)? {
-                        db.link_photo_to_reading(photo_id, mid, reading.id)?;
-                        db.conn.execute(
-                            "UPDATE readings SET photo_id = COALESCE(photo_id, ?1) WHERE id = ?2",
-                            rusqlite::params![photo_id, reading.id],
-                        )?;
-                        report.photos_linked += 1;
-                    }
-                }
-            } else {
-                db.link_photo_meter(photo_id, mid)?;
-            }
-        }
-    }
     if !dry_run {
         for m in db.list_meters(true)? {
             if let Some(loc) = m.location.as_deref() {

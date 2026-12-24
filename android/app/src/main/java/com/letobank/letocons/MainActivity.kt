@@ -1017,7 +1017,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 }
                 Mono("Funciona sin conexión (ML Kit en el dispositivo, OCR de etiqueta y lectura). Nada se guarda sin tu confirmación.", color = Muted, size = 11, modifier = Modifier.padding(top = 8.dp))
                 Mono("Medidores analógicos o series que el OCR no reconozca: eliges el medidor mirando la foto y capturas el valor manualmente.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
-                Mono("Las fotos confirmadas se guardan como auditoría 90 días en el almacenamiento privado y viajan en el paquete .letocons.zip.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+                Mono("Las fotos confirmadas se guardan como auditoría 90 días en el almacenamiento privado de este dispositivo y no se incluyen en el paquete .letocons.zip.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
             }
             Panel("Fotos recientes · ${data.photos.size}") {
                 val recent = data.photos.sortedByDescending { it.importedAt }.take(10)
@@ -1764,7 +1764,7 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
         if (uri != null) {
             try {
                 ctx.contentResolver.openOutputStream(uri)?.use { Store.exportBundle(ctx, data, it) }
-                message = "Paquete exportado: ${data.meters.size} medidores, ${data.photos.size} fotos. Compártelo con el escritorio (Ajustes → i)."
+                message = "Paquete exportado: ${data.meters.size} medidores (sin fotos; las fotos de auditoría se quedan en este dispositivo). Compártelo con el escritorio (Ajustes → i)."
             } catch (e: Exception) { message = "Error al exportar: ${e.message}" }
         }
     }
@@ -1840,7 +1840,7 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             Mono("Respaldo = exportar el paquete .letocons.zip y guardarlo fuera del teléfono.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
         }
         Panel("Intercambio con el escritorio") {
-            Mono("El paquete .letocons.zip lleva medidores, registros, lecturas, tarifas, metas, periodos y fotos. Se combina sin duplicar: solo sobrescribe lecturas más nuevas.", color = Muted, size = 11)
+            Mono("El paquete .letocons.zip lleva medidores, registros, lecturas, tarifas, metas y periodos (sin fotos: las fotos de auditoría se quedan en este dispositivo). Se combina sin duplicar: solo sobrescribe lecturas más nuevas.", color = Muted, size = 11)
             Spacer(Modifier.height(8.dp))
             Button(onClick = { exportZipLauncher.launch("letocons-${LocalDate.now()}.letocons.zip") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("Exportar paquete .letocons.zip", color = Bg, size = 12, bold = true) }
             Spacer(Modifier.height(6.dp))

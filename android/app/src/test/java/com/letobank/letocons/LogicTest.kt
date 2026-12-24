@@ -212,4 +212,16 @@ class LogicTest {
         assertNull(m1.location)
         assertEquals("Oficina", m2.location)
     }
+
+    @Test fun buildBundleExcludesAuditPhotos() {
+        val data = AppData(groups = mutableListOf("Casa"))
+        val e = Store.addMeter(data, "Casa Luz", "electricity", "CFE ABC123", "Casa", "digital", 0, null)
+        val er = Store.defaultRegister(e)!!
+        Store.upsertReading(data, er, "2026-12-18", 100.0, "photo", null, null)
+        data.photos.add(PhotoAsset(9, "foto.jpg", "abc.jpg", "sha", importedAt = nowIso(), byteSize = 10, meterId = e.id, registerId = er.id, readingDate = "2026-12-18"))
+        val bundle = Store.buildBundle(data)
+        assertFalse(bundle.has("photos"))
+        assertEquals(1, bundle.getJSONArray("meters").length())
+        assertEquals(1, bundle.getJSONArray("groups").length())
+    }
 }

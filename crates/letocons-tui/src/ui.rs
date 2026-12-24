@@ -1969,7 +1969,7 @@ impl App {
             lines.push(Line::from(Span::styled(format!("  {}", rep.summary()), bold(t, t.highlight))));
             lines.push(Line::from(Span::styled(format!("  Medidores nuevos: {} · actualizados: {} · registros nuevos: {}", rep.meters_created, rep.meters_updated, rep.registers_created), fg(t, t.fg))));
             lines.push(Line::from(Span::styled(format!("  Lecturas nuevas: {} · actualizadas: {} · sin cambio: {}", rep.readings_new, rep.readings_updated, rep.readings_unchanged), fg(t, t.fg))));
-            lines.push(Line::from(Span::styled(format!("  Fotos añadidas: {} · vinculadas: {} · tarifas actualizadas: {} · otros cambios: {}", rep.photos_added, rep.photos_linked, rep.tariffs_updated, rep.other_updates), fg(t, t.fg))));
+            lines.push(Line::from(Span::styled(format!("  Tarifas actualizadas: {} · otros cambios: {} · las fotos de auditoría no se incluyen en el paquete", rep.tariffs_updated, rep.other_updates), fg(t, t.fg))));
         } else {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(format!("Formato detectado: {}", report.layout), fg(t, t.fg))));

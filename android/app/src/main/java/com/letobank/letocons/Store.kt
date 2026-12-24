@@ -128,7 +128,7 @@ data class ImportReport(
     var sourceName: String = "",
 ) {
     fun summary(): String =
-        "$metersCreated medidor(es) nuevo(s), $metersUpdated actualizado(s) · $readingsNew lectura(s) nueva(s), $readingsUpdated actualizada(s), $readingsUnchanged sin cambio · $photosAdded foto(s) añadida(s)"
+        "$metersCreated medidor(es) nuevo(s), $metersUpdated actualizado(s) · $readingsNew lectura(s) nueva(s), $readingsUpdated actualizada(s), $readingsUnchanged sin cambio"
 }
 
 // ------------------------------------------------------------------ helpers
@@ -586,7 +586,6 @@ object Store {
         val groups = JSONArray(); for (g in normalizeGroupList(data.groups)) groups.put(g)
         root.put("groups", groups)
         val meters = JSONArray(); for (m in data.meters) meters.put(bundleMeterToJson(m)); root.put("meters", meters)
-        val photos = JSONArray(); for (p in data.photos) photos.put(bundlePhotoToJson(p, data)); root.put("photos", photos)
         return root
     }
 
@@ -596,15 +595,6 @@ object Store {
             zip.putNextEntry(ZipEntry("bundle.json"))
             zip.write(json)
             zip.closeEntry()
-            val dir = photosDir(ctx)
-            for (p in data.photos) {
-                val f = File(dir, p.storedPath)
-                if (f.exists()) {
-                    zip.putNextEntry(ZipEntry("photos/${p.storedPath}"))
-                    f.inputStream().use { it.copyTo(zip) }
-                    zip.closeEntry()
-                }
-            }
         }
     }
 
@@ -623,7 +613,6 @@ object Store {
         val bundle = JSONObject(String(entries["bundle.json"] ?: throw IllegalStateException("El paquete no contiene bundle.json"), Charsets.UTF_8))
         if (bundle.optString("format") != "letocons-bundle") throw IllegalStateException("No es un paquete letocons")
         val report = ImportReport(sourceName = sourceName)
-        val photosDir = photosDir(ctx)
         val incomingGroups = bundle.optJSONArray("groups")
         if (incomingGroups != null) {
             val items = ArrayList<String>()
@@ -740,50 +729,6 @@ object Store {
             }
         }
 
-        // Photos.
-        val bphotos = bundle.optJSONArray("photos") ?: JSONArray()
-        for (i in 0 until bphotos.length()) {
-            val bp = bphotos.getJSONObject(i)
-            val sha = bp.optString("sha256")
-            val stored = File(bp.optString("stored_path", "photo.bin")).name
-            var photo = data.photos.firstOrNull { it.sha256 == sha }
-            if (photo == null) {
-                val bytes = entries["photos/${bp.optString("stored_path")}"] ?: continue
-                if (sha256(bytes) != sha) continue
-                val dest = File(photosDir, stored)
-                if (!dest.exists()) dest.writeBytes(bytes)
-                photo = PhotoAsset(
-                    id = newId(data), originalName = bp.optString("original_name", stored), storedPath = stored, sha256 = sha,
-                    takenAt = bp.optStr("taken_at"), importedAt = nowIso(), byteSize = bytes.size.toLong(),
-                    ocrText = bp.optStr("ocr_text"), ocrCandidate = bp.optDbl("ocr_candidate"),
-                    purgeAfter = bp.optString("purge_after", java.time.format.DateTimeFormatter.ISO_INSTANT.format(Instant.now().plus(90, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS))),
-                )
-                data.photos.add(photo)
-                report.photosAdded++
-            }
-            // Link to meter/register/date.
-            val serial = bp.optStr("meter_serial")
-            val mname = bp.optStr("meter_name")
-            val meter = (if (serial != null) data.meters.firstOrNull { normKey(it.serial ?: "") == normKey(serial) } else null)
-                ?: (if (mname != null) data.meters.firstOrNull { normKey(it.name) == normKey(mname) } else null)
-            if (meter != null) {
-                photo.meterId = meter.id
-                val rname = bp.optStr("register_name")
-                val rdate = bp.optStr("reading_date")
-                if (rname != null && rdate != null) {
-                    val reg = meter.registers.firstOrNull { normKey(it.name) == normKey(rname) }
-                    if (reg != null) {
-                        val reading = reg.readings.firstOrNull { it.date == rdate }
-                        if (reading != null) {
-                            photo.registerId = reg.id
-                            photo.readingDate = rdate
-                            if (reading.photoId == null) reading.photoId = photo.id
-                            report.photosLinked++
-                        }
-                    }
-                }
-            }
-        }
         data.meters.sortBy { it.sortOrder }
         if (data.groups.isEmpty() && data.meters.isNotEmpty()) {
             data.groups = initialGroups(data)

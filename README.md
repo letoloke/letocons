@@ -151,7 +151,7 @@ Meters can be assigned to a **grupo / ubicación**. This demo build ships with n
 
 ### Photo capture date for readings
 
-- Both apps read the photo's EXIF capture date/time and use its calendar date as the proposed reading date in the photo verification step. The full timestamp is stored in the audit photo's `taken_at` field and travels in `.letocons.zip` bundles.
+- Both apps read the photo's EXIF capture date/time and use its calendar date as the proposed reading date in the photo verification step. The full timestamp is stored in the local audit photo record (`taken_at`); audit photos themselves never travel in `.letocons.zip` bundles.
 - Precedence: **EXIF `DateTimeOriginal` → `DateTimeDigitized` → `DateTime`**, then a date embedded in the filename (`20YYMMDD...`), then today. The date remains editable before confirming the reading.
 - Android uses AndroidX `ExifInterface` (JPEG/PNG/WebP/HEIF as supported by the device); the desktop Rust parser reads JPEG APP1 and TIFF EXIF directly (HEIC without readable EXIF falls back to filename/today). The assignment preview shows the detected photo date; older photos without metadata still work.
 
@@ -211,7 +211,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.3.2.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -252,11 +252,11 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 ### Exchanging data with the desktop
 
-Both directions use `letocons-YYYYMMDD.letocons.zip` containing `bundle.json` and `photos/<sha256>.<ext>`.
+Both directions use `letocons-YYYYMMDD.letocons.zip` containing only `bundle.json` (no photo files or photo entries; audit photos stay on the device where they were captured).
 
 1. **Android → desktop**: Ajustes → *Exportar paquete .letocons.zip* → save to Downloads → copy to the PC. On the desktop: `letocons bundle import FILE.zip` or `Ajustes (9) → i`. It previews counts, then applies.
 2. **Desktop → Android**: `letocons bundle export FILE.letocons.zip` or `Ajustes (9) → z`; transfer the file to the phone; Android Ajustes → *Importar paquete desde archivo*.
-3. Merge rules: meters match by serial (preferred) or normalized name; registers by normalized name; readings by (register, date) and only overwrite when the incoming `updated_at` is newer; tariffs when newer; billing periods by start date; targets by (register, metric, period); photos by SHA-256 (file extracted/added once and linked to the reading). Both apps implement the same rules.
+3. Merge rules: meters match by serial (preferred) or normalized name; registers by normalized name; readings by (register, date) and only overwrite when the incoming `updated_at` is newer; tariffs when newer; billing periods by start date; targets by (register, metric, period); audit photos are local-only and are never exported or imported; each device keeps its own photos. Both apps implement the same rules.
 4. CSV export and import work on both sides (desktop `Importar` / Android **Ajustes → Importar lecturas CSV**); columns match existing meters first and unmatched columns create new meters.
 
 The bundle format is verified round-trip between the Android app and the desktop core in both directions.

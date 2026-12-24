@@ -229,7 +229,7 @@ fn cmd_export(paths: &Paths, file: &Path) -> Result<()> {
     let is_zip = file.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false);
     if is_zip {
         let rep = export_bundle(&db, &paths.data_dir, file, None)?;
-        println!("Paquete exportado: {} medidores, {} registros, {} lecturas, {} fotos → {}", rep.meters, rep.registers, rep.readings, rep.photos, file.display());
+        println!("Paquete exportado (sin fotos): {} medidores, {} registros, {} lecturas → {}", rep.meters, rep.registers, rep.readings, file.display());
     } else {
         let n = export_csv(&db, file)?;
         println!("{n} lecturas exportadas a {}", file.display());
@@ -244,7 +244,7 @@ fn cmd_bundle_export(paths: &Paths, file: &Path, since: Option<&str>) -> Result<
         None => None,
     };
     let rep = export_bundle(&db, &paths.data_dir, file, since)?;
-    println!("Paquete exportado: {} medidores, {} registros, {} lecturas, {} fotos → {}", rep.meters, rep.registers, rep.readings, rep.photos, file.display());
+    println!("Paquete exportado (sin fotos): {} medidores, {} registros, {} lecturas → {}", rep.meters, rep.registers, rep.readings, file.display());
     Ok(())
 }
 

@@ -347,15 +347,26 @@ fn bundle_roundtrip_and_idempotence() {
     let exp = export_bundle(&db, &data, &zip, None).unwrap();
     assert_eq!(exp.meters, 4);
     assert_eq!(exp.readings, 28);
-    assert_eq!(exp.photos, 1);
+    // Audit photos are local-only: no photo payloads or photo entries are exported.
+    assert_eq!(exp.photos, 0);
+    {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
+        assert_eq!(z.len(), 1);
+        assert_eq!(z.by_index(0).unwrap().name(), "bundle.json");
+        let mut json = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("bundle.json").unwrap(), &mut json).unwrap();
+        assert!(!json.contains("\"photos\""));
+        assert!(!json.contains("abc.heic"));
+    }
 
     let db2 = Db::open_in_memory().unwrap();
     let rep = import_bundle(&db2, &data, &zip, false).unwrap();
     assert_eq!(rep.meters_created, 4);
     assert_eq!(rep.meters_updated, 0);
     assert_eq!(rep.readings_new, 28);
-    assert_eq!(rep.photos_added, 1);
-    assert_eq!(rep.photos_linked, 1);
+    assert_eq!(rep.photos_added, 0);
+    assert_eq!(rep.photos_linked, 0);
+    assert!(db2.list_photos().unwrap().is_empty());
     assert_eq!(db2.list_meters(false).unwrap().len(), 4);
     let luz2 = meter_by_serial(&db2, "DEMO-LUZ-01");
     let reg2 = db2.default_register(luz2.id).unwrap().unwrap();

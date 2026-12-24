@@ -2930,11 +2930,11 @@ impl App {
                 }
                 let path = self.resolve_user_path(&raw);
                 let rep = export_bundle(&self.db, &self.paths.data_dir, &path, None)?;
+                let _ = rep.photos;
                 Ok(format!(
-                    "Paquete exportado: {} medidores, {} lecturas, {} fotos → {}",
+                    "Paquete exportado (sin fotos): {} medidores, {} lecturas → {}",
                     rep.meters,
                     rep.readings,
-                    rep.photos,
                     path.display()
                 ))
             }
