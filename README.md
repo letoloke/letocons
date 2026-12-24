@@ -71,7 +71,7 @@ Keys (also in `?` inside the app):
 | Section | Keys |
 |---|---|
 | Global | `1`–`9` / `Tab` tabs · `[` `]` previous/next meter · `G` cycle meter group · `r` next register · `Esc` back to Resumen (never quits) · `?` help · `q`/`Ctrl+C` quit · mouse: tabs, meters, wheel |
-| 1 Resumen | `↑`/`↓` or click meter · `a` add reading · `f` photos · `i` import · `g`/`Enter` charts · `c` costs · `t` targets · daily bars cover the last 7 days (electricity orange `#EFB18B`, water blue) |
+| 1 Resumen | `↑`/`↓` or click meter · `Shift+↑`/`Shift+↓` reorder selected meter · `v` toggle combined group view ↔ single meter view · `G` group filter · `a` add reading · `f` photos · `i` import · `g`/`Enter` charts · `c` costs · `t` targets · daily bars cover the last 7 days (electricity orange `#EFB18B`, water blue) |
 | 2 Gráficas | `g` Día → Semana → Mes · `m` braille line ↔ bars · `c` compare consumption registers of the same kind · `←`/`→` move window · `Inicio` today · `a` add reading |
 | 3 Historial | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` · `a` add · `e` edit · `d` delete · `s` spreadsheet editor (includes Grupo column) · `r` register |
 | 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `G` cycle group filter · `g` manage groups (add/rename/delete) · `a` new meter · `n` new register · `e` edit (including Grupo) · `d` delete |
@@ -141,6 +141,7 @@ Meters can be assigned to a **grupo / ubicación**. This demo build ships with n
 - **Manage groups (add / rename / delete):**
   - **Desktop TUI:** on **4 Medidores** (or **9 Ajustes**) press **`g`** to open **Grupos / ubicaciones**. `↑`/`↓` choose, **`a`** adds a group, **`e`**/`Enter` renames the selected group, **`d`** deletes it with confirmation. Renaming updates every meter in that group; deleting leaves its meters in **Sin grupo**. Each change creates a backup. Groups are stored in the SQLite database (`meta.groups`), included in `.letocons.zip` bundles, and affect the `G` filter and all group selectors.
   - **Android:** **Ajustes → Grupos** lists all groups with meter counts and **Editar / Borrar** actions plus **＋ Nuevo grupo**. Renaming updates assigned meters; deleting leaves them in **Sin grupo**. The group list is stored in `letocons.json`, exported/imported in `.letocons.zip`, and is immediately used by the Inicio/Gráficas/Historial/Foto group chips, the meter edit dialogs and the spreadsheet group picker.
+- **Combined group view on Resumen (desktop):** press **`v`** on **1 Resumen** to switch from the selected meter to a combined view of every meter in the currently filtered group (`G` cycles the group filter; **Todos** combines all meters). The group view shows per-kind cards (last day, last 7 days, current month, current cycle total cost), combined daily bar charts split by electricity/water when both kinds are present, and missing-reading/target alerts for all meters in the group. Press **`v`** again to return to the single-meter view. **`Shift+↑` / `Shift+↓`** on Resumen moves the selected meter up/down in the list (persisted in `sort_order`, with backup).
 - Custom group names already present on meters are preserved in every selector; unknown imported locations become selectable groups automatically.
 
 ### Language (Español / English)
@@ -211,7 +212,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.4.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.3.5.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 

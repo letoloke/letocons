@@ -369,6 +369,8 @@ pub struct App {
     /// Meter group/location filter (`None` = all, `Some("")` = ungrouped).
     pub group_filter: Option<String>,
     pub group_sel: usize,
+    /// Dashboard (Resumen) shows the combined group view instead of a single meter.
+    pub dashboard_group_view: bool,
     /// Spreadsheet-style editor inside 3 Historial.
     pub history_sheet: bool,
     pub sheet_row: usize,
@@ -413,6 +415,7 @@ impl App {
             pending_assign: None,
             group_filter: None,
             group_sel: 0,
+            dashboard_group_view: false,
             history_sheet: false,
             sheet_row: 0,
             sheet_col: 0,
@@ -586,6 +589,53 @@ impl App {
         let cur = self.selected_meter_index() as isize;
         let next = (cur + delta).rem_euclid(meters.len() as isize) as usize;
         self.set_meter(meters[next].id);
+    }
+
+    /// Move the selected meter one position up/down in the visible list (Shift+↑/↓ on Resumen).
+    pub fn move_meter_order(&mut self, delta: isize) {
+        let visible = self.visible_meters();
+        if visible.len() < 2 {
+            return;
+        }
+        let Some(cur_id) = self.selected_meter().map(|m| m.id) else { return };
+        let Some(pos) = visible.iter().position(|m| m.id == cur_id) else { return };
+        let new_pos = pos as isize + delta;
+        if new_pos < 0 || new_pos >= visible.len() as isize {
+            return;
+        }
+        let other_id = visible[new_pos as usize].id;
+        let Some(a) = self.db.get_meter(cur_id).ok().flatten() else { return };
+        let Some(b) = self.db.get_meter(other_id).ok().flatten() else { return };
+        let moved_name = a.name.clone();
+        if a.sort_order == b.sort_order {
+            // Normalize the whole active list with the selected two swapped.
+            let mut all = self.meters();
+            let Some(ia) = all.iter().position(|m| m.id == cur_id) else { return };
+            let Some(ib) = all.iter().position(|m| m.id == other_id) else { return };
+            all.swap(ia, ib);
+            for (i, mut m) in all.into_iter().enumerate() {
+                m.sort_order = (i as i64) + 1;
+                if self.db.update_meter(&m).is_err() {
+                    self.toast("No se pudo reordenar el medidor", ToastKind::Err);
+                    return;
+                }
+            }
+        } else {
+            let mut a2 = a;
+            let mut b2 = b;
+            let (ao, bo) = (a2.sort_order, b2.sort_order);
+            a2.sort_order = bo;
+            b2.sort_order = ao;
+            if self.db.update_meter(&a2).is_err() || self.db.update_meter(&b2).is_err() {
+                self.toast("No se pudo reordenar el medidor", ToastKind::Err);
+                return;
+            }
+        }
+        self.backup_after_change();
+        self.toast(
+            format!("{} movido {}", moved_name, if delta < 0 { "hacia arriba" } else { "hacia abajo" }),
+            ToastKind::Info,
+        );
     }
 
     /// Cycle the visible meter group: Todos → non-empty preset/custom groups → Sin grupo.
@@ -983,8 +1033,15 @@ impl App {
         }
         match self.screen {
             Screen::Dashboard => match key.code {
+                KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => self.move_meter_order(-1),
+                KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => self.move_meter_order(1),
                 KeyCode::Up | KeyCode::Char('k') => self.cycle_meter(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.cycle_meter(1),
+                KeyCode::Char('v') => {
+                    self.dashboard_group_view = !self.dashboard_group_view;
+                    let msg = if self.dashboard_group_view { "Vista de grupo activada" } else { "Vista de medidor activada" };
+                    self.toast(msg, ToastKind::Info);
+                }
                 KeyCode::Enter => self.screen = Screen::Charts,
                 KeyCode::Char('a') => self.open_add_reading_form(),
                 KeyCode::Char('f') => self.screen = Screen::Photos,

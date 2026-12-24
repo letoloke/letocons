@@ -235,6 +235,36 @@ fn render_grid(frame: &mut Frame, area: Rect, t: &Theme, grid: &BrailleGrid, col
     frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)), area);
 }
 
+fn group_kind_map(app: &App, meters: &[Meter], kind: MeterKind, today: NaiveDate) -> BTreeMap<NaiveDate, f64> {
+    let mut map: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    for m in meters.iter().filter(|m| m.kind == kind) {
+        let regs = app.db.list_registers(m.id).unwrap_or_default();
+        let mut chosen: Vec<Register> = regs
+            .iter()
+            .filter(|r| r.enabled && r.role == RegisterRole::Consumption)
+            .cloned()
+            .collect();
+        if chosen.is_empty() {
+            chosen = regs.into_iter().filter(|r| r.enabled).take(1).collect();
+        }
+        for r in chosen {
+            for pt in full_points(app, r.id, today) {
+                if let Some(v) = pt.consumption {
+                    *map.entry(pt.date).or_insert(0.0) += v;
+                }
+            }
+        }
+    }
+    map
+}
+
+fn sum_map_range(map: &BTreeMap<NaiveDate, f64>, start: NaiveDate, end: NaiveDate) -> f64 {
+    map.iter()
+        .filter(|(d, _)| **d >= start && **d <= end)
+        .map(|(_, v)| *v)
+        .sum()
+}
+
 /// Draw a braille chart with a y-axis label column and an x-axis label row.
 fn draw_chart(
     frame: &mut Frame,
@@ -430,7 +460,7 @@ impl App {
         let t = self.theme();
         let _ = t;
         match self.screen {
-            Screen::Dashboard => " ↑↓/[ ] medidor · G grupo · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · Esc Resumen · ? ayuda · q salir".into(),
+            Screen::Dashboard => " ↑↓/[ ] medidor · Shift+↑↓ ordenar · G grupo · v grupo/medidor · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · Esc Resumen · ? ayuda · q salir".into(),
             Screen::Charts => " g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · [ ] medidor · a lectura · ? ayuda".into(),
             Screen::History => {
                 if self.history_sheet {
@@ -495,7 +525,11 @@ impl App {
                 self.meter_hits.push((y, li.x, li.x + li.width - 1, m.id));
             }
         }
-        // Right side.
+        // Right side: combined group view or single selected meter.
+        if self.dashboard_group_view {
+            self.draw_dashboard_group(frame, cols[1], &t);
+            return;
+        }
         let Some(meter) = self.selected_meter() else {
             let block = panel("Resumen", &t, true);
             let ri = inner(cols[1]);
@@ -717,6 +751,207 @@ impl App {
             lines.push(Line::from(Span::styled("Sin alertas. Lecturas y metas en orden.", fg(&t, t.ok))));
         }
         frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), ai);
+    }
+
+    fn draw_dashboard_group(&self, frame: &mut Frame, area: Rect, t: &Theme) {
+        let meters = self.visible_meters();
+        let today = self.today;
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(4), Constraint::Length(5), Constraint::Min(6), Constraint::Length(5)])
+            .split(area);
+        frame.render_widget(panel(format!("Resumen del grupo · {}", self.group_filter_label()), t, true), rows[0]);
+        let hi = inner(rows[0]);
+        if meters.is_empty() {
+            put(frame.buffer_mut(), hi, hi.x, hi.y, &clip("Sin medidores en este grupo. Pulsa G para cambiar de grupo o 4 para añadir uno.", hi.width as usize), fg(t, t.muted));
+            return;
+        }
+        let elec_n = meters.iter().filter(|m| m.kind == MeterKind::Electricity).count();
+        let water_n = meters.iter().filter(|m| m.kind == MeterKind::Water).count();
+        let header = format!(
+            "Grupo: {}  ·  {} medidor(es)  ·  {} electricidad · {} agua",
+            self.group_filter_label(), meters.len(), elec_n, water_n
+        );
+        if hi.height >= 1 {
+            put(frame.buffer_mut(), hi, hi.x, hi.y, &clip(&header, hi.width as usize), bold(t, t.accent));
+        }
+        if hi.height >= 2 {
+            let sub = "Consumo combinado por tipo; costos sumados de todos los medidores con tarifa.";
+            put(frame.buffer_mut(), hi, hi.x, hi.y + 1, &clip(sub, hi.width as usize), fg(t, t.muted));
+        }
+
+        let kinds: Vec<MeterKind> = [MeterKind::Electricity, MeterKind::Water]
+            .into_iter()
+            .filter(|k| meters.iter().any(|m| m.kind == *k))
+            .collect();
+        let maps: Vec<(MeterKind, BTreeMap<NaiveDate, f64>)> = kinds
+            .iter()
+            .map(|k| (*k, group_kind_map(self, &meters, *k, today)))
+            .collect();
+        let (m_start, m_end) = month_range(today);
+        let cards = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Ratio(1, 4); 4]).split(rows[1]);
+
+        // Card 1: last day (per kind).
+        let mut c1: Vec<Line> = Vec::new();
+        for (kind, map) in &maps {
+            let color = kind_bar_color(*kind).unwrap_or(t.highlight);
+            match map.iter().next_back() {
+                Some((date, v)) => c1.push(Line::from(vec![
+                    Span::styled(format!("{}: ", kind.label()), fg(t, t.muted)),
+                    Span::styled(format!("{} {}", fmt_qty(*v, decimals_for(*kind)), kind.default_unit()), bold(t, color)),
+                    Span::styled(format!(" · {}", fmt_date_es(*date)), fg(t, t.muted)),
+                ])),
+                None => c1.push(Line::from(Span::styled(format!("{}: —", kind.label()), fg(t, t.muted)))),
+            }
+        }
+        draw_card(frame, cards[0], "Último día", c1, t);
+
+        // Card 2: last 7 days per kind.
+        let week_start = today - Duration::days(6);
+        let mut c2: Vec<Line> = Vec::new();
+        for (kind, map) in &maps {
+            let color = kind_bar_color(*kind).unwrap_or(t.highlight);
+            if map.is_empty() {
+                c2.push(Line::from(Span::styled(format!("{}: —", kind.label()), fg(t, t.muted))));
+            } else {
+                let total = sum_map_range(map, week_start, today);
+                c2.push(Line::from(vec![
+                    Span::styled(format!("{}: ", kind.label()), fg(t, t.muted)),
+                    Span::styled(format!("{} {}", fmt_qty(total, decimals_for(*kind)), kind.default_unit()), bold(t, color)),
+                ]));
+            }
+        }
+        draw_card(frame, cards[1], "Últimos 7 días", c2, t);
+
+        // Card 3: current month usage by kind + total cost.
+        let mut c3: Vec<Line> = Vec::new();
+        for (kind, map) in &maps {
+            let color = kind_bar_color(*kind).unwrap_or(t.highlight);
+            if map.is_empty() {
+                c3.push(Line::from(Span::styled(format!("{}: —", kind.label()), fg(t, t.muted))));
+            } else {
+                let total = sum_map_range(map, m_start, today);
+                c3.push(Line::from(vec![
+                    Span::styled(format!("{}: ", kind.label()), fg(t, t.muted)),
+                    Span::styled(format!("{} {}", fmt_qty(total, decimals_for(*kind)), kind.default_unit()), bold(t, color)),
+                ]));
+            }
+        }
+        let mut month_cost = 0.0f64;
+        let mut any_month_tariff = false;
+        for m in &meters {
+            if self.db.get_tariff(m.id).ok().flatten().is_some() {
+                any_month_tariff = true;
+                month_cost += meter_cost_for_range(&self.db, m.id, m_start, today).map(|c| c.total).unwrap_or(0.0);
+            }
+        }
+        c3.push(Line::from(Span::styled(
+            if any_month_tariff { format!("costo {}", fmt_money(month_cost)) } else { "costo —".into() },
+            fg(t, t.muted),
+        )));
+        let _ = m_end;
+        draw_card(frame, cards[2], "Mes actual", c3, t);
+
+        // Card 4: current cycle total cost.
+        let mut c4: Vec<Line> = Vec::new();
+        let mut cycle_cost = 0.0f64;
+        let mut cycle_meters = 0usize;
+        for m in &meters {
+            if self.db.get_tariff(m.id).ok().flatten().is_none() {
+                continue;
+            }
+            if let Some(c) = cycle_for_meter(&self.db, m.id, today).ok().flatten() {
+                let end = today.min(c.last_day());
+                cycle_cost += meter_cost_for_range(&self.db, m.id, c.start, end).map(|x| x.total).unwrap_or(0.0);
+                cycle_meters += 1;
+            }
+        }
+        if cycle_meters > 0 {
+            c4.push(Line::from(Span::styled(format!("costo {}", fmt_money(cycle_cost)), bold(t, t.accent))));
+            c4.push(Line::from(Span::styled(format!("{} medidor(es) con tarifa", cycle_meters), fg(t, t.muted))));
+        } else {
+            c4.push(Line::from(Span::styled("Sin tarifa", bold(t, t.warn))));
+            c4.push(Line::from(Span::styled("Sin costo calculable", fg(t, t.muted))));
+        }
+        draw_card(frame, cards[3], "Ciclo actual", c4, t);
+
+        // Combined daily charts: split by kind when both electricity and water are present.
+        let chart_area = rows[2];
+        if maps.is_empty() {
+            frame.render_widget(Paragraph::new(tr_text("Sin medidores en este grupo.")).style(fg(t, t.muted)).alignment(Alignment::Center), chart_area);
+        } else if maps.len() == 1 {
+            self.draw_group_kind_chart(frame, chart_area, t, maps[0].0, &maps[0].1, today);
+        } else {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+                .split(chart_area);
+            for (i, (kind, map)) in maps.iter().enumerate() {
+                self.draw_group_kind_chart(frame, split[i], t, *kind, map, today);
+            }
+        }
+
+        // Alerts and targets for all meters/registers in the group.
+        frame.render_widget(panel("Alertas y metas del grupo", t, false), rows[3]);
+        let ai = inner(rows[3]);
+        let mut lines: Vec<Line> = Vec::new();
+        for m in &meters {
+            for r in self.db.list_registers(m.id).unwrap_or_default().into_iter().filter(|r| r.enabled) {
+                let readings = self.db.list_readings(r.id).unwrap_or_default();
+                match readings.last() {
+                    None => lines.push(Line::from(Span::styled(format!("⚠ {} · {}: sin lecturas", m.name, r.name), fg(t, t.warn)))),
+                    Some(last) => {
+                        let days = (today - last.reading_date).num_days().max(0);
+                        if days >= 2 {
+                            lines.push(Line::from(Span::styled(format!("⚠ {} · {}: faltan {} día(s)", m.name, r.name, days), fg(t, t.warn))));
+                        }
+                    }
+                }
+            }
+        }
+        let meter_ids: Vec<i64> = meters.iter().map(|m| m.id).collect();
+        for s in evaluate_targets(&self.db, today).unwrap_or_default().into_iter().filter(|s| meter_ids.contains(&s.meter_id) && s.state != TargetState::Ok) {
+            let color = if s.state == TargetState::Exceeded { t.err } else { t.warn };
+            let mark = if s.state == TargetState::Exceeded { "✖" } else { "⚠" };
+            lines.push(Line::from(Span::styled(format!("{mark} Meta {}: {}% ({})", s.target_label(), fmt_num(s.pct, 0), fmt_qty(s.current, 2)), fg(t, color))));
+        }
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled("Sin alertas. Lecturas y metas en orden.", fg(t, t.ok))));
+        }
+        frame.render_widget(Paragraph::new(tr_text(Text::from(lines))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), ai);
+    }
+
+    fn draw_group_kind_chart(&self, frame: &mut Frame, area: Rect, t: &Theme, kind: MeterKind, map: &BTreeMap<NaiveDate, f64>, today: NaiveDate) {
+        if area.height < 3 {
+            return;
+        }
+        let start = today - Duration::days(6);
+        let mut vals: Vec<Option<f64>> = (0..7)
+            .map(|i| map.get(&(start + Duration::days(i))).copied())
+            .collect();
+        if vals.iter().all(|v| v.is_none()) && !map.is_empty() {
+            vals = map.iter().rev().take(7).collect::<Vec<_>>().into_iter().rev().map(|(_, v)| Some(*v)).collect();
+        }
+        frame.render_widget(panel(format!("Consumo diario · últimos 7 días · {}", kind.label()), t, false), area);
+        let ci = inner(area);
+        if ci.height == 0 || ci.width == 0 {
+            return;
+        }
+        let any = vals.iter().any(|v| v.is_some());
+        if !any {
+            frame.render_widget(
+                Paragraph::new(tr_text("Sin consumo calculable en los últimos 7 días.")).style(fg(t, t.muted)).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+                ci,
+            );
+            return;
+        }
+        let max_v = vals.iter().filter_map(|v| *v).fold(0.0f64, f64::max).max(0.001);
+        let labels = vec![
+            fmt_dm(start).to_string(),
+            fmt_dm(start + Duration::days(3)).to_string(),
+            fmt_dm(today).to_string(),
+        ];
+        draw_chart(frame, ci, self, &[vals], &labels, ChartMode::Bars, nice_max(max_v * 1.05), kind_bar_color(kind));
     }
 
     // ================================================================ CHARTS
@@ -2029,6 +2264,8 @@ impl App {
             ("Resumen", &[
                 "↑↓ o clic               elegir medidor (también [ ])",
                 "a                       añadir lectura manual",
+                "v                       alternar vista de medidor ↔ vista combinada del grupo seleccionado",
+                "Shift+↑ / Shift+↓       mover el medidor seleccionado arriba/abajo en la lista",
                 "f                       ir a Fotos (OCR + confirmación)",
                 "i                       ir a Importar (CSV / Excel)",
                 "g / Enter               ir a Gráficas    ·    c ir a Costos    ·    t ir a Metas",
