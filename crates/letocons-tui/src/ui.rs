@@ -483,8 +483,20 @@ impl App {
             Screen::Meters => " ←→ panel · ↑↓ elegir · G filtrar grupo · g gestionar grupos · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
             Screen::Costs => " ↑↓/[ ] medidor · t editar tarifa · p periodo facturado · 6 metas · ? ayuda".into(),
             Screen::Targets => " ↑↓ elegir · a nueva meta · e editar · d borrar · ? ayuda".into(),
-            Screen::Photos => " Arrastra varias fotos o una carpeta · Alt+Enter otra línea · Enter analizar lote · Esc volver · Ctrl+U limpiar".into(),
-            Screen::Import => " Pega/arrastra CSV/Excel y Enter para previsualizar · Esc volver · Ctrl+U limpiar".into(),
+            Screen::Photos => {
+                if self.photo_input_focus {
+                    " Escribiendo rutas · Enter analizar lote · Alt+Enter otra línea · Ctrl+U limpiar · Esc salir del campo".into()
+                } else {
+                    " Pulsa Enter para enfocar el campo de rutas · 1-9/Tab cambiar sección · Esc Resumen · ? ayuda · q salir".into()
+                }
+            }
+            Screen::Import => {
+                if self.import_input_focus {
+                    " Escribiendo ruta · Enter previsualizar · Ctrl+U limpiar · Esc salir del campo".into()
+                } else {
+                    " Pulsa Enter para enfocar el campo de archivo · 1-9/Tab cambiar sección · Esc Resumen · ? ayuda · q salir".into()
+                }
+            }
             Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · d respaldo diario · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
         }
     }
@@ -1826,12 +1838,24 @@ impl App {
         frame.render_widget(Paragraph::new(tr_text(Text::from(help))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), hi);
 
         let paths_count = self.photo_input.lines().filter(|l| !l.trim().is_empty()).count();
-        let input_title = if paths_count > 0 { format!("Rutas del lote (archivos o carpeta) · {} línea(s)", paths_count) } else { "Rutas del lote (archivos o carpeta)".to_string() };
+        let focus_tag = if self.photo_input_focus { " · campo enfocado" } else { " · Enter para enfocar" };
+        let input_title = if paths_count > 0 {
+            format!("Rutas del lote (archivos o carpeta) · {} línea(s){}", paths_count, focus_tag)
+        } else {
+            format!("Rutas del lote (archivos o carpeta){}", focus_tag)
+        };
         frame.render_widget(panel(input_title, &t, true), rows[1]);
         let ii = inner(rows[1]);
         if self.photo_input.is_empty() {
-            put(frame.buffer_mut(), ii, ii.x, ii.y, "▸ (arrastra aquí una o varias fotos, o una carpeta)", fg(&t, t.muted));
-            frame.set_cursor_position((ii.x + 2, ii.y));
+            let hint = if self.photo_input_focus {
+                "▸ (arrastra aquí una o varias fotos, o una carpeta)"
+            } else {
+                "▸ Pulsa Enter para enfocar el campo; 1-9/Tab cambian de sección"
+            };
+            put(frame.buffer_mut(), ii, ii.x, ii.y, hint, fg(&t, t.muted));
+            if self.photo_input_focus {
+                frame.set_cursor_position((ii.x + 2, ii.y));
+            }
         } else {
             let mut lines: Vec<&str> = self.photo_input.split('\n').collect();
             if self.photo_input.ends_with('\n') {
@@ -1843,14 +1867,15 @@ impl App {
             for (i, line) in shown.iter().enumerate() {
                 let y = ii.y + i as u16;
                 let is_last = start + i == lines.len() - 1;
-                let prefix = if is_last { "▸ " } else { "  " };
+                let active = is_last && self.photo_input_focus;
+                let prefix = if active { "▸ " } else { "  " };
                 let body = clip(line, (ii.width as usize).saturating_sub(2));
-                let style = if is_last { Style::default().fg(t.sel_fg).bg(t.sel_bg).add_modifier(Modifier::BOLD) } else { fg(&t, t.fg) };
-                if is_last {
+                let style = if active { Style::default().fg(t.sel_fg).bg(t.sel_bg).add_modifier(Modifier::BOLD) } else { fg(&t, t.fg) };
+                if active {
                     frame.buffer_mut().set_string(ii.x, y, " ".repeat(ii.width as usize), Style::default().bg(t.sel_bg));
                 }
                 put(frame.buffer_mut(), ii, ii.x, y, &format!("{prefix}{body}"), style);
-                if is_last {
+                if active {
                     let w = (2 + clip(line, (ii.width as usize).saturating_sub(2)).width()) as u16;
                     frame.set_cursor_position(((ii.x + w).min(ii.x + ii.width.saturating_sub(1)), y));
                 }
@@ -1898,20 +1923,30 @@ impl App {
             Line::from(Span::styled("Paquetes de Android (.letocons.zip): Ajustes (9) → i. Exportar CSV/paquete: Ajustes → e / z.", fg(&t, t.muted))),
         ];
         frame.render_widget(Paragraph::new(tr_text(Text::from(help))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), hi);
-        frame.render_widget(panel("Archivo a importar", &t, true), rows[1]);
+        let import_title = if self.import_input_focus { "Archivo a importar · campo enfocado" } else { "Archivo a importar · Enter para enfocar" };
+        frame.render_widget(panel(import_title, &t, true), rows[1]);
         let ii = inner(rows[1]);
         let shown = if self.import_input.is_empty() {
-            Span::styled("(arrastra el archivo o escribe la ruta)", fg(&t, t.muted))
-        } else {
+            let placeholder = if self.import_input_focus {
+                "(arrastra el archivo o escribe la ruta)"
+            } else {
+                "(pulsa Enter para enfocar el campo; 1-9/Tab cambian de sección)"
+            };
+            Span::styled(placeholder, fg(&t, t.muted))
+        } else if self.import_input_focus {
             Span::styled(clip(&self.import_input, ii.width as usize), Style::default().fg(t.sel_fg).bg(t.sel_bg).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(clip(&self.import_input, ii.width as usize), fg(&t, t.fg))
         };
         let line = Line::from(vec![Span::styled("▸ ", bold(&t, t.accent)), shown]);
         frame.render_widget(Paragraph::new(tr_text(line)).style(Style::default().bg(t.bg)), ii);
-        if self.import_input.is_empty() {
-            frame.set_cursor_position((ii.x + 2, ii.y));
-        } else {
-            let w = clip(&self.import_input, ii.width as usize).width() as u16;
-            frame.set_cursor_position(((ii.x + 2 + w).min(ii.x + ii.width.saturating_sub(1)), ii.y));
+        if self.import_input_focus {
+            if self.import_input.is_empty() {
+                frame.set_cursor_position((ii.x + 2, ii.y));
+            } else {
+                let w = clip(&self.import_input, ii.width as usize).width() as u16;
+                frame.set_cursor_position(((ii.x + 2 + w).min(ii.x + ii.width.saturating_sub(1)), ii.y));
+            }
         }
         frame.render_widget(panel("Estado", &t, false), rows[2]);
         let si = inner(rows[2]);

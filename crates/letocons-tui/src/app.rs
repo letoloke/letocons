@@ -363,6 +363,8 @@ pub struct App {
     pub target_sel: usize,
     pub period_sel: usize,
     pub photo_input: String,
+    /// True while the Photos paths field has keyboard focus (Enter focuses; numbers stay available otherwise).
+    pub photo_input_focus: bool,
     pub batch: Option<BatchState>,
     /// Assignment dialog saved while the "new meter from this photo" form is open.
     pub pending_assign: Option<AssignConfirm>,
@@ -384,6 +386,8 @@ pub struct App {
     pub sheet_new_value: Option<f64>,
     pub sheet_new_note: String,
     pub import_input: String,
+    /// True while the Import file field has keyboard focus (Enter focuses; numbers stay available otherwise).
+    pub import_input_focus: bool,
     pub toast: Option<Toast>,
     pub should_quit: bool,
     pub tab_hits: Vec<(u16, u16, u16, Screen)>,
@@ -415,6 +419,7 @@ impl App {
             target_sel: 0,
             period_sel: 0,
             photo_input: String::new(),
+            photo_input_focus: false,
             batch: None,
             pending_assign: None,
             group_kind: MeterKind::Electricity,
@@ -430,6 +435,7 @@ impl App {
             sheet_new_value: None,
             sheet_new_note: String::new(),
             import_input: String::new(),
+            import_input_focus: false,
             toast: None,
             should_quit: false,
             tab_hits: Vec::new(),
@@ -1030,8 +1036,14 @@ impl App {
             },
             Some(_) => {}
             None => match self.screen {
-                Screen::Photos => append_batch_paste(&mut self.photo_input, text),
-                Screen::Import => self.import_input.push_str(&normalize_pasted_path(text)),
+                Screen::Photos => {
+                    append_batch_paste(&mut self.photo_input, text);
+                    self.photo_input_focus = !self.photo_input.trim().is_empty();
+                }
+                Screen::Import => {
+                    self.import_input.push_str(&normalize_pasted_path(text));
+                    self.import_input_focus = !self.import_input.trim().is_empty();
+                }
                 _ => {}
             },
         }
@@ -1051,12 +1063,13 @@ impl App {
             self.handle_sheet_edit_key(key);
             return;
         }
+        // Tabs 7/8 only capture keys after Enter focuses their input field, so 1-9/Tab stay global.
         match self.screen {
-            Screen::Photos => {
+            Screen::Photos if self.photo_input_focus => {
                 self.handle_photos_key(key);
                 return;
             }
-            Screen::Import => {
+            Screen::Import if self.import_input_focus => {
                 self.handle_import_key(key);
                 return;
             }
@@ -1085,6 +1098,13 @@ impl App {
                     self.history_sheet = false;
                     self.reset_sheet_state();
                 }
+                if self.screen == Screen::Photos {
+                    self.photo_input.clear();
+                }
+                if self.screen == Screen::Import {
+                    self.import_input.clear();
+                }
+                self.blur_inputs();
                 // Esc always returns to Resumen; it never closes the app (use q / Ctrl+C to quit).
                 self.screen = Screen::Dashboard;
                 self.history_sel = 0;
@@ -1093,11 +1113,13 @@ impl App {
             KeyCode::Tab => {
                 self.screen = self.screen.next();
                 self.history_sel = 0;
+                self.blur_inputs();
                 return;
             }
             KeyCode::BackTab => {
                 self.screen = self.screen.prev();
                 self.history_sel = 0;
+                self.blur_inputs();
                 return;
             }
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
@@ -1105,6 +1127,7 @@ impl App {
                     self.screen = s;
                     self.history_sel = 0;
                 }
+                self.blur_inputs();
                 return;
             }
             KeyCode::Char('[') => {
@@ -1263,7 +1286,16 @@ impl App {
                 }
                 _ => {}
             },
-            Screen::Photos | Screen::Import => {}
+            Screen::Photos => {
+                if key.code == KeyCode::Enter {
+                    self.photo_input_focus = true;
+                }
+            }
+            Screen::Import => {
+                if key.code == KeyCode::Enter {
+                    self.import_input_focus = true;
+                }
+            }
         }
         // Nudge the read-only form module so its helper is used from one place.
         let _ = Form::normalize_focus;
@@ -1279,6 +1311,7 @@ impl App {
                     if let Some((_, _, _, screen)) = self.tab_hits.iter().find(|(y, x0, x1, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1) {
                         self.screen = *screen;
                         self.history_sel = 0;
+                        self.blur_inputs();
                         return;
                     }
                 }
@@ -1338,11 +1371,15 @@ impl App {
 
     // ------------------------------------------------------------ photo/import input screens
 
+    fn blur_inputs(&mut self) {
+        self.photo_input_focus = false;
+        self.import_input_focus = false;
+    }
+
     fn handle_photos_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                self.screen = Screen::Dashboard;
-                self.photo_input.clear();
+                self.photo_input_focus = false;
             }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
                 // Alt+Enter adds another path line without starting the batch yet.
@@ -1363,8 +1400,7 @@ impl App {
     fn handle_import_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                self.screen = Screen::Dashboard;
-                self.import_input.clear();
+                self.import_input_focus = false;
             }
             KeyCode::Enter => self.preview_import(),
             KeyCode::Backspace => {
@@ -1385,7 +1421,10 @@ impl App {
             return;
         }
         match import_file(&self.db, Path::new(&path), None, true) {
-            Ok(report) => self.overlay = Some(Overlay::ImportConfirm { path, report }),
+            Ok(report) => {
+                self.import_input_focus = false;
+                self.overlay = Some(Overlay::ImportConfirm { path, report });
+            }
             Err(e) => self.toast(format!("No se pudo leer el archivo: {e}"), ToastKind::Err),
         }
     }
@@ -1415,6 +1454,7 @@ impl App {
             saved: 0,
         });
         self.photo_input.clear();
+        self.photo_input_focus = false;
         self.begin_batch_assignment();
     }
 

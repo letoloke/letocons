@@ -77,13 +77,13 @@ Keys (also in `?` inside the app):
 | 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `G` cycle group filter · `g` manage groups (add/rename/delete) · `a` new meter · `n` new register · `e` edit (including Grupo) · `d` delete |
 | 5 Costos | `↑`/`↓` meter · `t` edit tariff (blocks, IVA, fixed charge, flat price, export credit, cycle anchor/days) · `p` add/update a billed period |
 | 6 Metas | `↑`/`↓` choose · `a` new target, `e` edit, `d` delete · alerts at 90% and 100% |
-| 7 Fotos | drag one or more photos/folder into the terminal or paste paths → `Enter` starts the batch · per photo: verify serial/meter (`←`/`→`, `Enter`) · then verify each reading as usual · `Alt+Enter` new input line · `o`/`Ctrl+O` opens the photo |
-| 8 Importar | drag/paste a CSV/TSV/XLSX/XLS/ODS path → `Enter` previews → `Enter`/`y` applies |
+| 7 Fotos | `Enter` focuses the paths field (until then `1`-`9`/`Tab` still switch sections) → drag/paste one or more photos/folder → `Enter` starts the batch · `Esc` leaves the field · per photo: verify serial/meter (`←`/`→`, `Enter`) · then verify each reading as usual · `Alt+Enter` new input line · `o`/`Ctrl+O` opens the photo |
+| 8 Importar | `Enter` focuses the file field (until then `1`-`9`/`Tab` still switch sections) → drag/paste a CSV/TSV/XLSX/XLS/ODS path → `Enter` previews → `Enter`/`y` applies · `Esc` leaves the field |
 | 9 Ajustes | `b` backup folder · `k` snapshots kept · `t` notifications · `d` daily automatic backup on open · `l` language (Español/English) · `c` backup now · `p` purge old photos · `e` export CSV · `z` export bundle · `i` import bundle |
 
 ### Batch photos, serial identification and reading confirmation
 
-1. Open **7 Fotos**. Drag one or more photo files (or a whole folder) into the terminal, or paste paths one per line, then press `Enter` (`Alt+Enter` inserts another input line; `Ctrl+U` clears). Folders are scanned recursively for image files; up to 300 photos per batch.
+1. Open **7 Fotos**. Press `Enter` to focus the paths field (before that `1`-`9` and `Tab` still switch sections), drag one or more photo files (or a whole folder) into the terminal, or paste paths one per line, then press `Enter` to start the batch (`Alt+Enter` inserts another input line; `Ctrl+U` clears). Folders are scanned recursively for image files; up to 300 photos per batch.
 2. **Step 1 — assign each photo to a meter, one by one.** For every photo the app OCRs the printed meter label and ranks the configured serials (exact match, OCR-confusable spelling, or a small edit distance). The assignment modal shows the detected serial/tokens and proposed meter. A unique exact/confusable match is preselected; an ambiguous or missing match warns and requires you to choose. Confirm with `Enter` or correct with `←`/`→`; `o` opens the photo in the system viewer to compare the label.
 3. **Step 2 — verify the readings as usual.** Once every photo has a meter, the app opens the reading confirmation for each photo with that meter preselected: OCR candidates, date from the photo EXIF capture date (`DateTimeOriginal`/`DateTimeDigitized`, falling back to filename `AAAAMMDD_hora` or today), value and note. Candidates that go backwards or are implausible for the elapsed days are discarded as proposals; first readings and analog meters start empty on purpose. Confirm or correct, then `Enter` saves and advances to the next photo.
 4. **Nothing is saved without confirmation.** Confirming copies the original into the audit store and links it to the reading. Photos are purged after 90 days in both the data folder and the backup mirror; readings remain. `Esc` cancels the rest of the batch (readings already saved are kept) and reports how many were saved.
@@ -213,7 +213,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.10.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.3.11.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
