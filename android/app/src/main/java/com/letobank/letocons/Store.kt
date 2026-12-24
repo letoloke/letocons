@@ -107,11 +107,18 @@ data class PhotoAsset(
     var readingDate: String? = null,
 )
 
+data class MeterGroups(
+    var electricity: MutableList<String> = mutableListOf(),
+    var water: MutableList<String> = mutableListOf(),
+) {
+    fun forKind(kind: String): MutableList<String> = if (kind == "water") water else electricity
+}
+
 data class AppData(
     var meters: MutableList<Meter> = mutableListOf(),
     var photos: MutableList<PhotoAsset> = mutableListOf(),
     var nextId: Long = 1,
-    var groups: MutableList<String> = mutableListOf(),
+    var groups: MeterGroups = MeterGroups(),
 )
 
 data class ImportReport(
@@ -162,6 +169,15 @@ fun JSONObject.putNotNull(key: String, value: Any?): JSONObject {
     return this
 }
 
+private fun jsonStrings(arr: JSONArray?): MutableList<String> {
+    val out = ArrayList<String>()
+    if (arr != null) for (i in 0 until arr.length()) out.add(arr.optString(i))
+    return out
+}
+
+private fun mergeGroupNames(existing: List<String>, incoming: List<String>): MutableList<String> =
+    normalizeGroupList(existing + incoming)
+
 private fun sha256(bytes: ByteArray): String {
     val md = MessageDigest.getInstance("SHA-256")
     return md.digest(bytes).joinToString("") { "%02x".format(it) }
@@ -189,7 +205,7 @@ object Store {
         val data = AppData()
         try {
             ctx.assets.open("seed.letocons.zip").use { importBundle(ctx, data, it, "seed.letocons.zip") }
-            if (data.groups.isEmpty()) data.groups = initialGroups(data)
+            if (data.groups.electricity.isEmpty() && data.groups.water.isEmpty()) data.groups = initialGroups(data)
             purgeExpired(ctx, data)
             save(ctx, data)
         } catch (_: Exception) {
@@ -300,7 +316,7 @@ object Store {
         m.registers.add(reg)
         m.tariff = defaultTariff(kind)
         data.meters.add(m)
-        ensureGroup(data, m.location)
+        ensureGroup(data, m.kind, m.location)
         return m
     }
 
@@ -380,11 +396,12 @@ object Store {
 
     // -------------------------------------------------------------- app JSON
 
-    private fun appDataToJson(data: AppData): JSONObject {
+    internal fun appDataToJson(data: AppData): JSONObject {
         val root = JSONObject()
         root.put("nextId", data.nextId)
-        val groups = JSONArray()
-        for (g in normalizeGroupList(data.groups)) groups.put(g)
+        val groups = JSONObject()
+        groups.put("electricity", JSONArray(normalizeGroupList(data.groups.electricity)))
+        groups.put("water", JSONArray(normalizeGroupList(data.groups.water)))
         root.put("groups", groups)
         val meters = JSONArray()
         for (m in data.meters) meters.put(meterToJson(m, data))
@@ -395,20 +412,31 @@ object Store {
         return root
     }
 
-    private fun appDataFromJson(root: JSONObject): AppData {
+    internal fun appDataFromJson(root: JSONObject): AppData {
         val data = AppData(nextId = root.optLong("nextId", 1))
         val meters = root.optJSONArray("meters") ?: JSONArray()
         for (i in 0 until meters.length()) data.meters.add(meterFromJson(meters.getJSONObject(i)))
         val photos = root.optJSONArray("photos") ?: JSONArray()
         for (i in 0 until photos.length()) data.photos.add(photoFromJson(photos.getJSONObject(i)))
-        val savedGroups = root.optJSONArray("groups")
-        if (savedGroups != null) {
-            val items = ArrayList<String>()
-            for (i in 0 until savedGroups.length()) items.add(savedGroups.optString(i))
-            data.groups = normalizeGroupList(items)
-            for (m in data.meters) ensureGroup(data, m.location)
-        } else {
-            data.groups = initialGroups(data)
+        val savedObj = root.optJSONObject("groups")
+        val savedArr = root.optJSONArray("groups")
+        when {
+            savedObj != null -> {
+                data.groups = MeterGroups(
+                    electricity = normalizeGroupList(jsonStrings(savedObj.optJSONArray("electricity"))),
+                    water = normalizeGroupList(jsonStrings(savedObj.optJSONArray("water"))),
+                )
+                for (m in data.meters) ensureGroup(data, m.kind, m.location)
+            }
+            savedArr != null -> {
+                // Legacy shared flat list: map into both kinds, then add each kind's meter locations.
+                val base = jsonStrings(savedArr) + METER_GROUPS
+                data.groups = MeterGroups(
+                    electricity = initialGroupsFor(data, "electricity", base),
+                    water = initialGroupsFor(data, "water", base),
+                )
+            }
+            else -> data.groups = initialGroups(data)
         }
         if (data.nextId <= 1) data.nextId = (data.meters.flatMap { m -> listOf(m.id) + m.registers.flatMap { r -> listOf(r.id) + r.readings.map { it.id } } } + data.photos.map { it.id }).maxOrNull() ?: 1
         return data
@@ -583,7 +611,9 @@ object Store {
     fun buildBundle(data: AppData): JSONObject {
         val root = JSONObject()
         root.put("format", "letocons-bundle").put("version", 1).put("exported_at", nowIso())
-        val groups = JSONArray(); for (g in normalizeGroupList(data.groups)) groups.put(g)
+        val groups = JSONObject()
+        groups.put("electricity", JSONArray(normalizeGroupList(data.groups.electricity)))
+        groups.put("water", JSONArray(normalizeGroupList(data.groups.water)))
         root.put("groups", groups)
         val meters = JSONArray(); for (m in data.meters) meters.put(bundleMeterToJson(m)); root.put("meters", meters)
         return root
@@ -612,12 +642,22 @@ object Store {
         }
         val bundle = JSONObject(String(entries["bundle.json"] ?: throw IllegalStateException("El paquete no contiene bundle.json"), Charsets.UTF_8))
         if (bundle.optString("format") != "letocons-bundle") throw IllegalStateException("No es un paquete letocons")
+        return importBundleJson(data, bundle, sourceName)
+    }
+
+    /** Pure import/merge entry point (no Android Context needed; also used by JVM tests). */
+    fun importBundleJson(data: AppData, bundle: JSONObject, sourceName: String = ""): ImportReport {
         val report = ImportReport(sourceName = sourceName)
-        val incomingGroups = bundle.optJSONArray("groups")
-        if (incomingGroups != null) {
-            val items = ArrayList<String>()
-            for (i in 0 until incomingGroups.length()) items.add(incomingGroups.optString(i))
-            data.groups = normalizeGroupList(items)
+        val incomingGroupObj = bundle.optJSONObject("groups")
+        val incomingGroupArr = bundle.optJSONArray("groups")
+        if (incomingGroupObj != null) {
+            data.groups.electricity = mergeGroupNames(data.groups.electricity, jsonStrings(incomingGroupObj.optJSONArray("electricity")))
+            data.groups.water = mergeGroupNames(data.groups.water, jsonStrings(incomingGroupObj.optJSONArray("water")))
+        } else if (incomingGroupArr != null) {
+            // Legacy flat shared array: merge into both kinds independently.
+            val flat = jsonStrings(incomingGroupArr)
+            data.groups.electricity = mergeGroupNames(data.groups.electricity, flat)
+            data.groups.water = mergeGroupNames(data.groups.water, flat)
         }
 
         val bms = bundle.optJSONArray("meters") ?: JSONArray()
@@ -730,10 +770,10 @@ object Store {
         }
 
         data.meters.sortBy { it.sortOrder }
-        if (data.groups.isEmpty() && data.meters.isNotEmpty()) {
+        if (data.groups.electricity.isEmpty() && data.groups.water.isEmpty() && data.meters.isNotEmpty()) {
             data.groups = initialGroups(data)
         } else {
-            for (m in data.meters) ensureGroup(data, m.location)
+            for (m in data.meters) ensureGroup(data, m.kind, m.location)
         }
         return report
     }

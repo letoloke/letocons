@@ -921,40 +921,55 @@ fun normalizeGroupList(items: List<String>): MutableList<String> {
     return out
 }
 
-/** Default groups for a dataset: preset list plus any locations already present on meters. */
-fun initialGroups(data: AppData): MutableList<String> {
-    val list = ArrayList<String>(METER_GROUPS)
-    for (m in data.meters) m.location?.takeIf { it.isNotBlank() }?.let { list.add(it) }
+/** Ordered group options for one meter kind: preset list + every location already on that kind. */
+fun initialGroupsFor(data: AppData, kind: String, base: List<String> = METER_GROUPS): MutableList<String> {
+    val list = ArrayList<String>(base)
+    for (m in data.meters) {
+        if (m.kind == kind) m.location?.trim()?.takeIf { it.isNotEmpty() }?.let { list.add(it) }
+    }
     return normalizeGroupList(list)
 }
 
-/** Ensure a non-empty, non-reserved group name is present on the dataset. */
-fun ensureGroup(data: AppData, name: String?) {
+/** Fresh per-kind group lists (migration from legacy/missing shared list). */
+fun initialGroups(data: AppData): MeterGroups = MeterGroups(
+    electricity = initialGroupsFor(data, "electricity"),
+    water = initialGroupsFor(data, "water"),
+)
+
+fun groupsFor(data: AppData, kind: String): MutableList<String> = data.groups.forKind(kind)
+
+/** Ensure a non-empty, non-reserved group name is present in that kind's group list. */
+fun ensureGroup(data: AppData, kind: String, name: String?) {
     val t = name?.trim().orEmpty()
     if (isReservedGroupName(t)) return
-    if (data.groups.none { it.equals(t, ignoreCase = true) }) data.groups.add(t)
+    val list = groupsFor(data, kind)
+    if (list.none { it.equals(t, ignoreCase = true) }) list.add(t)
 }
 
-fun addGroup(data: AppData, name: String): String? {
+/** Add a group for one kind. The same name may exist independently in the other kind. */
+fun addGroup(data: AppData, kind: String, name: String): String? {
     val t = name.trim()
     if (t.isEmpty()) return "El nombre del grupo es obligatorio"
     if (isReservedGroupName(t)) return "Ese nombre de grupo está reservado"
-    if (data.groups.any { it.equals(t, ignoreCase = true) }) return "Ya existe un grupo con ese nombre"
-    data.groups.add(t)
+    val list = groupsFor(data, kind)
+    if (list.any { it.equals(t, ignoreCase = true) }) return "Ya existe un grupo con ese nombre"
+    list.add(t)
     return null
 }
 
-fun renameGroup(data: AppData, old: String, newName: String): String? {
+/** Rename a group only in its kind; only meters of that kind are updated. */
+fun renameGroup(data: AppData, kind: String, old: String, newName: String): String? {
     val fresh = newName.trim()
     if (fresh.isEmpty()) return "El nombre del grupo es obligatorio"
     if (isReservedGroupName(fresh)) return "Ese nombre de grupo está reservado"
-    val idx = data.groups.indexOfFirst { it.equals(old.trim(), ignoreCase = true) }
+    val list = groupsFor(data, kind)
+    val idx = list.indexOfFirst { it.equals(old.trim(), ignoreCase = true) }
     if (idx < 0) return "Grupo no encontrado"
-    if (data.groups.withIndex().any { (i, g) -> i != idx && g.equals(fresh, ignoreCase = true) }) return "Ya existe un grupo con ese nombre"
-    data.groups[idx] = fresh
+    if (list.withIndex().any { (i, g) -> i != idx && g.equals(fresh, ignoreCase = true) }) return "Ya existe un grupo con ese nombre"
+    list[idx] = fresh
     val now = nowIso()
     for (m in data.meters) {
-        if (m.location?.trim()?.equals(old.trim(), ignoreCase = true) == true) {
+        if (m.kind == kind && m.location?.trim()?.equals(old.trim(), ignoreCase = true) == true) {
             m.location = fresh
             m.updatedAt = now
         }
@@ -962,32 +977,33 @@ fun renameGroup(data: AppData, old: String, newName: String): String? {
     return null
 }
 
-fun deleteGroup(data: AppData, name: String) {
-    data.groups.removeAll { it.equals(name.trim(), ignoreCase = true) }
+/** Delete a group only in its kind; only meters of that kind in it become ungrouped. */
+fun deleteGroup(data: AppData, kind: String, name: String) {
+    groupsFor(data, kind).removeAll { it.equals(name.trim(), ignoreCase = true) }
     val now = nowIso()
     for (m in data.meters) {
-        if (m.location?.trim()?.equals(name.trim(), ignoreCase = true) == true) {
+        if (m.kind == kind && m.location?.trim()?.equals(name.trim(), ignoreCase = true) == true) {
             m.location = null
             m.updatedAt = now
         }
     }
 }
 
-/** Group selector options: "Sin grupo", editable groups, and any custom locations on meters. */
-fun meterGroupOptions(data: AppData): List<String> {
+/** Group selector options for one meter kind: "Sin grupo", that kind's groups and custom locations. */
+fun meterGroupOptions(data: AppData, kind: String): List<String> {
     val out = ArrayList<String>()
     fun add(raw: String) {
         val t = raw.trim()
         if (t.isNotEmpty() && out.none { it.equals(t, ignoreCase = true) }) out.add(t)
     }
     add(UNGROUPED)
-    for (g in data.groups) add(g)
-    for (m in data.meters) m.location?.let { add(it) }
+    for (g in groupsFor(data, kind)) add(g)
+    for (m in data.meters) if (m.kind == kind) m.location?.let { add(it) }
     return out
 }
 
-/** Non-empty groups present on active meters, in configured order; "Sin grupo" last. */
-fun orderedActiveGroups(meters: List<Meter>, groups: List<String> = METER_GROUPS): List<String> {
+/** Non-empty groups present on active meters of the given kind, in configured order. */
+fun orderedActiveGroups(meters: List<Meter>, groups: List<String>): List<String> {
     val active = meters.filter { !it.archived }
     val present = active.map { groupName(it) }.distinct()
     val opts = ArrayList<String>()

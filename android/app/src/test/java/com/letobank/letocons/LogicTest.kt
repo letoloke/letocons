@@ -166,16 +166,23 @@ class LogicTest {
 
     @Test fun meterGroupsPreservePresetsAndCustomValues() {
         val data = AppData()
+        data.groups = initialGroups(data)
         val firstPreset = METER_GROUPS.first()
         val m1 = Store.addMeter(data, "Medidor A", "electricity", null, null, "digital", 0, null)
         val m2 = Store.addMeter(data, "Medidor B", "water", null, firstPreset, "mechanical", 3, null)
         val m3 = Store.addMeter(data, "Medidor C", "electricity", null, "Grupo propio", "digital", 0, null)
-        val opts = meterGroupOptions(data)
-        assertEquals(UNGROUPED, opts.first())
-        assertTrue(opts.contains(firstPreset))
-        assertTrue(opts.contains("Grupo propio"))
-        val activeGroups = orderedActiveGroups(data.meters, data.groups)
-        assertEquals(listOf(firstPreset, "Grupo propio", UNGROUPED), activeGroups)
+        val eOpts = meterGroupOptions(data, "electricity")
+        val wOpts = meterGroupOptions(data, "water")
+        assertEquals(UNGROUPED, eOpts.first())
+        assertEquals(UNGROUPED, wOpts.first())
+        assertTrue(eOpts.contains(firstPreset))
+        assertTrue(wOpts.contains(firstPreset))
+        assertTrue(eOpts.contains("Grupo propio"))
+        assertFalse(wOpts.contains("Grupo propio"))
+        val activeGroups = orderedActiveGroups(data.meters.filter { it.kind == "electricity" }, data.groups.electricity)
+        assertEquals(listOf("Grupo propio", UNGROUPED), activeGroups)
+        val waterGroups = orderedActiveGroups(data.meters.filter { it.kind == "water" }, data.groups.water)
+        assertEquals(listOf(firstPreset), waterGroups)
         assertEquals(firstPreset, groupName(m2))
         assertEquals(UNGROUPED, groupName(m1))
         assertEquals("Grupo propio", groupName(m3))
@@ -196,25 +203,57 @@ class LogicTest {
     }
 
     @Test fun groupCrudRenamesAndUnassignsMeters() {
-        val data = AppData(groups = mutableListOf("Casa", "Oficina"))
+        val data = AppData(groups = MeterGroups(mutableListOf("Casa", "Oficina"), mutableListOf("Casa", "Oficina")))
         val m1 = Store.addMeter(data, "Medidor A", "electricity", null, "Casa", "digital", 0, null)
         val m2 = Store.addMeter(data, "Medidor B", "water", null, "Oficina", "mechanical", 3, null)
-        assertEquals("Ya existe un grupo con ese nombre", addGroup(data, "casa"))
-        assertNull(addGroup(data, "  Jardín  "))
-        assertTrue(data.groups.contains("Jardín"))
-        assertNull(renameGroup(data, "Casa", "Casa Nueva"))
+        assertEquals("Ya existe un grupo con ese nombre", addGroup(data, "electricity", "casa"))
+        assertNull(addGroup(data, "electricity", "  Jardín  "))
+        assertTrue(data.groups.electricity.contains("Jardín"))
+        assertFalse(data.groups.water.contains("Jardín"))
+        assertNull(renameGroup(data, "electricity", "Casa", "Casa Nueva"))
         assertEquals("Casa Nueva", m1.location)
-        assertTrue(data.groups.contains("Casa Nueva") && !data.groups.contains("Casa"))
+        assertTrue(data.groups.electricity.contains("Casa Nueva") && !data.groups.electricity.contains("Casa"))
         assertEquals("Oficina", m2.location)
-        assertEquals("Ya existe un grupo con ese nombre", renameGroup(data, "Oficina", "Casa Nueva"))
-        deleteGroup(data, "Casa Nueva")
-        assertFalse(data.groups.contains("Casa Nueva"))
+        assertTrue(data.groups.water.contains("Casa"))
+        // The same new name is still allowed independently in the other kind.
+        assertNull(renameGroup(data, "water", "Oficina", "Casa Nueva"))
+        assertEquals("Casa Nueva", m2.location)
+        deleteGroup(data, "electricity", "Casa Nueva")
+        assertFalse(data.groups.electricity.contains("Casa Nueva"))
+        assertTrue(data.groups.water.contains("Casa Nueva"))
         assertNull(m1.location)
-        assertEquals("Oficina", m2.location)
+        assertEquals("Casa Nueva", m2.location)
+    }
+
+    @Test fun groupsAreKindScopedIndependently() {
+        val data = AppData()
+        val mE = Store.addMeter(data, "Luz", "electricity", null, "Casa", "digital", 0, null)
+        val mW = Store.addMeter(data, "Agua", "water", null, "Casa", "mechanical", 3, null)
+        // Same-named group exists in both kinds, each with only its own meter.
+        assertTrue(data.groups.electricity.contains("Casa"))
+        assertTrue(data.groups.water.contains("Casa"))
+        assertEquals("Ya existe un grupo con ese nombre", addGroup(data, "electricity", "casa"))
+        assertEquals("Ya existe un grupo con ese nombre", addGroup(data, "water", "CASA"))
+        // Renaming electricity only updates the electricity meter.
+        assertNull(renameGroup(data, "electricity", "Casa", "Casa Luz"))
+        assertEquals("Casa Luz", mE.location)
+        assertEquals("Casa", mW.location)
+        assertTrue(data.groups.water.contains("Casa"))
+        assertFalse(data.groups.water.contains("Casa Luz"))
+        // Deleting water only unassigns the water meter.
+        deleteGroup(data, "water", "Casa")
+        assertNull(mW.location)
+        assertEquals("Casa Luz", mE.location)
+        assertTrue(data.groups.electricity.contains("Casa Luz"))
+        // Adding the same group name independently works in both kinds.
+        assertNull(addGroup(data, "electricity", "Solar"))
+        assertNull(addGroup(data, "water", "Solar"))
+        assertTrue(data.groups.electricity.contains("Solar"))
+        assertTrue(data.groups.water.contains("Solar"))
     }
 
     @Test fun buildBundleExcludesAuditPhotos() {
-        val data = AppData(groups = mutableListOf("Casa"))
+        val data = AppData(groups = MeterGroups(mutableListOf("Casa", "Oficina"), mutableListOf("Casa", "Jardín")))
         val e = Store.addMeter(data, "Casa Luz", "electricity", "CFE ABC123", "Casa", "digital", 0, null)
         val er = Store.defaultRegister(e)!!
         Store.upsertReading(data, er, "2026-12-18", 100.0, "photo", null, null)
@@ -222,6 +261,75 @@ class LogicTest {
         val bundle = Store.buildBundle(data)
         assertFalse(bundle.has("photos"))
         assertEquals(1, bundle.getJSONArray("meters").length())
-        assertEquals(1, bundle.getJSONArray("groups").length())
+        val groups = bundle.getJSONObject("groups")
+        assertEquals(2, groups.getJSONArray("electricity").length())
+        assertEquals(2, groups.getJSONArray("water").length())
+        assertEquals("Oficina", groups.getJSONArray("electricity").getString(1))
+        assertEquals("Jardín", groups.getJSONArray("water").getString(1))
+    }
+
+    @Test fun bundleRoundTripCarriesGroupsPerKind() {
+        val src = AppData(groups = MeterGroups(mutableListOf("Casa", "Solar"), mutableListOf("Casa", "Jardín")))
+        val e = Store.addMeter(src, "Luz", "electricity", "E1", "Casa", "digital", 0, null)
+        val w = Store.addMeter(src, "Agua", "water", "W1", "Casa", "mechanical", 3, null)
+        assertNotNull(e); assertNotNull(w)
+        val bundle = Store.buildBundle(src)
+        val dst = AppData(groups = MeterGroups(mutableListOf("Casa"), mutableListOf("Casa")))
+        Store.importBundleJson(dst, bundle)
+        assertEquals(2, dst.groups.electricity.size)
+        assertTrue(dst.groups.electricity.containsAll(listOf("Casa", "Solar")))
+        assertTrue(dst.groups.water.containsAll(listOf("Casa", "Jardín")))
+        assertFalse(dst.groups.electricity.contains("Jardín"))
+        assertFalse(dst.groups.water.contains("Solar"))
+        val dstE = dst.meters.first { it.kind == "electricity" }
+        val dstW = dst.meters.first { it.kind == "water" }
+        assertEquals("E1", dstE.serial)
+        assertEquals("Casa", dstE.location)
+        assertEquals("W1", dstW.serial)
+        assertEquals("Casa", dstW.location)
+    }
+
+    @Test fun legacyFlatBundleGroupsMigratePerKind() {
+        val src = AppData()
+        src.groups = initialGroups(src)
+        val e = Store.addMeter(src, "Luz", "electricity", "E2", "SoloE", "digital", 0, null)
+        val w = Store.addMeter(src, "Agua", "water", "W2", "SoloW", "mechanical", 3, null)
+        assertNotNull(e); assertNotNull(w)
+        val legacy = Store.buildBundle(src)
+        legacy.put("groups", org.json.JSONArray(listOf("Compartido")))
+        val dst = AppData()
+        Store.importBundleJson(dst, legacy)
+        // Flat legacy list is mapped into both kinds; each meter location stays in its own kind.
+        assertTrue(dst.groups.electricity.contains("Compartido"))
+        assertTrue(dst.groups.water.contains("Compartido"))
+        assertTrue(dst.groups.electricity.contains("SoloE"))
+        assertFalse(dst.groups.electricity.contains("SoloW"))
+        assertTrue(dst.groups.water.contains("SoloW"))
+        assertFalse(dst.groups.water.contains("SoloE"))
+        assertEquals("SoloE", dst.meters.first { it.kind == "electricity" }.location)
+        assertEquals("SoloW", dst.meters.first { it.kind == "water" }.location)
+    }
+
+    @Test fun legacySharedJsonGroupsMigratePerKind() {
+        val data = AppData()
+        data.groups = MeterGroups(mutableListOf("Compartido"), mutableListOf("Compartido"))
+        val mE = Store.addMeter(data, "Luz", "electricity", "E3", "SoloE", "digital", 0, null)
+        val mW = Store.addMeter(data, "Agua", "water", "W3", "SoloW", "mechanical", 3, null)
+        assertNotNull(mE); assertNotNull(mW)
+        val legacy = Store.appDataToJson(data)
+        legacy.put("groups", org.json.JSONArray(listOf("Compartido")))
+        val restored = Store.appDataFromJson(legacy)
+        assertTrue(restored.groups.electricity.contains("Compartido"))
+        assertTrue(restored.groups.water.contains("Compartido"))
+        assertTrue(restored.groups.electricity.contains("SoloE"))
+        assertFalse(restored.groups.electricity.contains("SoloW"))
+        assertTrue(restored.groups.water.contains("SoloW"))
+        assertFalse(restored.groups.water.contains("SoloE"))
+        assertEquals("SoloE", restored.meters.first { it.kind == "electricity" }.location)
+        assertEquals("SoloW", restored.meters.first { it.kind == "water" }.location)
+        // New per-kind JSON round-trips unchanged.
+        val back = Store.appDataFromJson(Store.appDataToJson(restored))
+        assertEquals(restored.groups.electricity, back.groups.electricity)
+        assertEquals(restored.groups.water, back.groups.water)
     }
 }

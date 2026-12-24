@@ -174,8 +174,8 @@ pub enum FormAction {
     EditReading { id: i64, register_id: i64, date: NaiveDate },
     AddMeter,
     AddMeterFromBatch { batch_index: usize },
-    AddGroup,
-    RenameGroup { old: String },
+    AddGroup { kind: MeterKind },
+    RenameGroup { kind: MeterKind, old: String },
     EditMeter { id: i64 },
     AddRegister { meter_id: i64 },
     EditRegister { id: i64 },
@@ -231,7 +231,7 @@ pub enum ConfirmAction {
     DeleteMeter { id: i64, label: String },
     DeleteRegister { id: i64, label: String },
     DeleteTarget { id: i64, label: String },
-    DeleteGroup { name: String },
+    DeleteGroup { kind: MeterKind, name: String },
 }
 
 #[derive(Debug, Clone)]
@@ -366,9 +366,13 @@ pub struct App {
     pub batch: Option<BatchState>,
     /// Assignment dialog saved while the "new meter from this photo" form is open.
     pub pending_assign: Option<AssignConfirm>,
-    /// Meter group/location filter (`None` = all, `Some("")` = ungrouped).
+    /// Active meter kind for the group-scoped views/filters (`Electricity` or `Water`).
+    pub group_kind: MeterKind,
+    /// Meter group/location filter inside `group_kind` (`None` = all, `Some("")` = ungrouped).
     pub group_filter: Option<String>,
     pub group_sel: usize,
+    /// Selected kind tab in the group management overlay.
+    pub group_manage_kind: MeterKind,
     /// Dashboard (Resumen) shows the combined group view instead of a single meter.
     pub dashboard_group_view: bool,
     /// Spreadsheet-style editor inside 3 Historial.
@@ -413,8 +417,10 @@ impl App {
             photo_input: String::new(),
             batch: None,
             pending_assign: None,
+            group_kind: MeterKind::Electricity,
             group_filter: None,
             group_sel: 0,
+            group_manage_kind: MeterKind::Electricity,
             dashboard_group_view: false,
             history_sheet: false,
             sheet_row: 0,
@@ -477,9 +483,10 @@ impl App {
         self.db.list_meters(false).unwrap_or_default()
     }
 
-    /// Active meters filtered by the current group/location selection.
+    /// Active meters of `group_kind`, filtered by the group/location selection inside that kind.
+    /// Water and electricity meters are never mixed in the same filtered view.
     pub fn visible_meters(&self) -> Vec<Meter> {
-        let all = self.meters();
+        let all: Vec<Meter> = self.meters().into_iter().filter(|m| m.kind == self.group_kind).collect();
         match self.group_filter.as_deref() {
             None => all,
             Some("") => all
@@ -494,25 +501,31 @@ impl App {
     }
 
     pub fn group_filter_label(&self) -> String {
-        match self.group_filter.as_deref() {
-            None => "Todos".into(),
-            Some("") => "Sin grupo".into(),
+        let inner = match self.group_filter.as_deref() {
+            None => "Todos".to_string(),
+            Some("") => "Sin grupo".to_string(),
             Some(g) => g.to_string(),
-        }
+        };
+        format!("{} · {}", self.group_kind.label(), inner)
     }
 
-    /// Options for a group selector: "Sin grupo", preset groups, any custom groups already on
-    /// meters, and the current value if it is not already listed. Returns (labels, current index).
-    pub fn group_options(&self, current: Option<&str>) -> (Vec<String>, usize) {
+    /// Options for a group selector of one meter kind: "Sin grupo", that kind's groups, custom
+    /// locations already on meters of that kind, and the current value if not already listed.
+    pub fn group_options(&self, kind: MeterKind, current: Option<&str>) -> (Vec<String>, usize) {
         let mut out: Vec<String> = vec!["Sin grupo".into()];
         let stored = self
             .db
-            .list_groups()
+            .list_groups(kind)
             .unwrap_or_else(|_| seed::METER_GROUPS.iter().map(|s| (*s).to_string()).collect());
         for g in stored {
-            out.push(g);
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+                out.push(g);
+            }
         }
         for m in self.db.list_meters(true).unwrap_or_default() {
+            if m.kind != kind {
+                continue;
+            }
             if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if !out.iter().any(|x| x.eq_ignore_ascii_case(loc)) {
                     out.push(loc.to_string());
@@ -574,6 +587,14 @@ impl App {
 
     pub fn set_meter(&mut self, id: i64) {
         self.selected_meter_id = Some(id);
+        if let Some(m) = self.db.get_meter(id).ok().flatten() {
+            if m.kind != self.group_kind {
+                self.group_kind = m.kind;
+                self.group_filter = None;
+            } else if !self.meter_in_current_filter(&m) {
+                self.group_filter = None;
+            }
+        }
         let regs = self.db.list_registers(id).unwrap_or_default();
         self.register_idx = regs
             .iter()
@@ -594,6 +615,17 @@ impl App {
         self.sheet_new_date = None;
         self.sheet_new_value = None;
         self.sheet_new_note.clear();
+    }
+
+    fn meter_in_current_filter(&self, m: &Meter) -> bool {
+        if m.kind != self.group_kind {
+            return false;
+        }
+        match self.group_filter.as_deref() {
+            None => true,
+            Some("") => m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
+            Some(g) => m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
+        }
     }
 
     pub fn cycle_meter(&mut self, delta: isize) {
@@ -653,32 +685,46 @@ impl App {
         );
     }
 
-    /// Cycle the visible meter group: Todos → non-empty preset/custom groups → Sin grupo.
+    /// Cycle the visible kind + group: Electricity (Todos → groups → Sin grupo) then
+    /// Water (Todos → groups → Sin grupo). Kinds are never mixed under one group.
     pub fn cycle_group_filter(&mut self) {
         let all = self.meters();
-        let mut choices: Vec<Option<String>> = vec![None];
-        let stored = self
-            .db
-            .list_groups()
-            .unwrap_or_else(|_| seed::METER_GROUPS.iter().map(|s| (*s).to_string()).collect());
-        for g in stored {
-            if all.iter().any(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(&g)).unwrap_or(false)) {
-                choices.push(Some(g));
+        let mut choices: Vec<(MeterKind, Option<String>)> = Vec::new();
+        for kind in [MeterKind::Electricity, MeterKind::Water] {
+            let of_kind: Vec<&Meter> = all.iter().filter(|m| m.kind == kind).collect();
+            if of_kind.is_empty() {
+                continue;
             }
-        }
-        for m in &all {
-            if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if !choices.iter().any(|c| c.as_deref().map(|x| x.eq_ignore_ascii_case(loc)).unwrap_or(false)) {
-                    choices.push(Some(loc.to_string()));
+            choices.push((kind, None));
+            let stored = self.db.list_groups(kind).unwrap_or_else(|_| {
+                seed::METER_GROUPS.iter().map(|s| (*s).to_string()).collect()
+            });
+            for g in stored {
+                if of_kind.iter().any(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(&g)).unwrap_or(false)) {
+                    if !choices.iter().any(|(k, c)| *k == kind && c.as_deref().map(|x| x.eq_ignore_ascii_case(&g)).unwrap_or(false)) {
+                        choices.push((kind, Some(g)));
+                    }
                 }
             }
+            for m in &of_kind {
+                if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !choices.iter().any(|(k, c)| *k == kind && c.as_deref().map(|x| x.eq_ignore_ascii_case(loc)).unwrap_or(false)) {
+                        choices.push((kind, Some(loc.to_string())));
+                    }
+                }
+            }
+            if of_kind.iter().any(|m| m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)) {
+                choices.push((kind, Some(String::new())));
+            }
         }
-        if all.iter().any(|m| m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)) {
-            choices.push(Some(String::new()));
+        if choices.is_empty() {
+            return;
         }
-        let cur = choices.iter().position(|c| c == &self.group_filter).unwrap_or(0);
-        let next = (cur + 1) % choices.len();
-        self.group_filter = choices[next].clone();
+        let cur = choices.iter().position(|(k, c)| *k == self.group_kind && c == &self.group_filter).unwrap_or(usize::MAX);
+        let next = if cur == usize::MAX { 0 } else { (cur + 1) % choices.len() };
+        let (kind, filter) = choices[next].clone();
+        self.group_kind = kind;
+        self.group_filter = filter;
         let visible = self.visible_meters();
         if let Some(id) = visible.first().map(|m| m.id) {
             if !visible.iter().any(|m| Some(m.id) == self.selected_meter_id) {
@@ -1140,6 +1186,7 @@ impl App {
             }
             Screen::Meters => match key.code {
                 KeyCode::Char('g') => {
+                    self.group_manage_kind = self.group_kind;
                     self.group_sel = 0;
                     self.overlay = Some(Overlay::Groups);
                 }
@@ -1187,6 +1234,7 @@ impl App {
                 KeyCode::Char('l') => self.toggle_language(),
                 KeyCode::Char('d') => self.toggle_daily_backup(),
                 KeyCode::Char('g') => {
+                    self.group_manage_kind = self.group_kind;
                     self.group_sel = 0;
                     self.overlay = Some(Overlay::Groups);
                 }
@@ -1562,7 +1610,8 @@ impl App {
         let name = if candidate.is_empty() { String::new() } else { candidate.clone() };
         let serial = candidate.clone();
         let title = format!("Nuevo medidor desde la foto {}/{}", ac.batch_index + 1, ac.total);
-        let (group_opts, group_idx) = self.group_options(None);
+        let guessed_kind = if kind_idx == 1 { MeterKind::Water } else { MeterKind::Electricity };
+        let (group_opts, group_idx) = self.group_options(guessed_kind, None);
         let group_refs: Vec<&str> = group_opts.iter().map(|s| s.as_str()).collect();
         let hint_serial = if serial.is_empty() {
             "Serie impresa del medidor (se recomienda capturarla; CFE es opcional)"
@@ -2021,7 +2070,7 @@ impl App {
             Overlay::Groups => self.handle_groups_overlay_key(key),
             Overlay::Form(mut form) => match key.code {
                 KeyCode::Esc => {
-                    if matches!(form.action, FormAction::AddGroup | FormAction::RenameGroup { .. }) {
+                    if matches!(form.action, FormAction::AddGroup { .. } | FormAction::RenameGroup { .. }) {
                         self.overlay = Some(Overlay::Groups);
                     } else if let Some(ac) = self.pending_assign.take() {
                         self.overlay = Some(Overlay::Assign(ac));
@@ -2050,6 +2099,9 @@ impl App {
                             f.cursor = f.cursor.saturating_sub(1);
                         }
                     }
+                    if form.focus == 1 {
+                        self.refresh_form_group_options(&mut form);
+                    }
                     self.overlay = Some(Overlay::Form(form));
                 }
                 KeyCode::Right => {
@@ -2061,6 +2113,9 @@ impl App {
                         } else if !f.readonly {
                             f.cursor = (f.cursor + 1).min(f.len_chars());
                         }
+                    }
+                    if form.focus == 1 {
+                        self.refresh_form_group_options(&mut form);
                     }
                     self.overlay = Some(Overlay::Form(form));
                 }
@@ -2133,12 +2188,15 @@ impl App {
 
     fn execute_confirm(&mut self, action: ConfirmAction) {
         match action {
-            ConfirmAction::DeleteGroup { name } => {
-                match self.db.delete_group(&name) {
+            ConfirmAction::DeleteGroup { kind, name } => {
+                match self.db.delete_group(kind, &name) {
                     Ok(groups) => {
                         self.backup_after_change();
+                        self.group_manage_kind = kind;
                         self.group_sel = self.group_sel.min(groups.len().saturating_sub(1));
-                        if self.group_filter.as_deref().map(|g| !g.is_empty() && g.eq_ignore_ascii_case(&name)).unwrap_or(false) {
+                        if self.group_kind == kind
+                            && self.group_filter.as_deref().map(|g| !g.is_empty() && g.eq_ignore_ascii_case(&name)).unwrap_or(false)
+                        {
                             self.group_filter = None;
                         }
                         self.toast(format!("Grupo '{}' eliminado", name), ToastKind::Ok);
@@ -2272,7 +2330,7 @@ impl App {
     }
 
     fn open_add_meter_form(&mut self) {
-        let (group_opts, group_idx) = self.group_options(None);
+        let (group_opts, group_idx) = self.group_options(MeterKind::Electricity, None);
         let group_refs: Vec<&str> = group_opts.iter().map(|s| s.as_str()).collect();
         let form = Form {
             title: "Nuevo medidor".into(),
@@ -2303,7 +2361,7 @@ impl App {
             let type_opts = ["digital", "bidirectional", "analog", "mechanical"];
             let type_idx = type_opts.iter().position(|t| *t == m.meter_type).unwrap_or(0);
             let kind_idx = if m.kind == MeterKind::Water { 1 } else { 0 };
-            let (group_opts, group_idx) = self.group_options(m.location.as_deref());
+            let (group_opts, group_idx) = self.group_options(m.kind, m.location.as_deref());
             let group_refs: Vec<&str> = group_opts.iter().map(|s| s.as_str()).collect();
             let form = Form {
                 title: format!("Editar medidor · {}", m.name),
@@ -2578,7 +2636,7 @@ impl App {
     }
 
     fn submit_form(&mut self, form: Form) {
-        let reopen_groups = matches!(form.action, FormAction::AddGroup | FormAction::RenameGroup { .. });
+        let reopen_groups = matches!(form.action, FormAction::AddGroup { .. } | FormAction::RenameGroup { .. });
         let keep_next_overlay = matches!(form.action, FormAction::AddMeterFromBatch { .. });
         let result = self.apply_form(&form);
         match result {
@@ -2596,28 +2654,52 @@ impl App {
         }
     }
 
+    fn refresh_form_group_options(&self, form: &mut Form) {
+        let group_field_idx = match &form.action {
+            FormAction::AddMeter | FormAction::EditMeter { .. } => 3usize,
+            FormAction::AddMeterFromBatch { .. } => 5usize,
+            _ => return,
+        };
+        let kind = if form.fields.get(1).map(|f| f.selected).unwrap_or(0) == 1 {
+            MeterKind::Water
+        } else {
+            MeterKind::Electricity
+        };
+        if form.fields.get(group_field_idx).is_none() {
+            return;
+        }
+        // Changing meter kind refreshes the picker to that kind's groups and resets selection.
+        let (opts, _) = self.group_options(kind, None);
+        if let Some(f) = form.fields.get_mut(group_field_idx) {
+            f.options = Some(opts);
+            f.selected = 0;
+        }
+    }
+
     fn open_add_group_form(&mut self) {
+        let kind = self.group_manage_kind;
         self.overlay = Some(Overlay::Form(Form {
-            title: "Nuevo grupo".into(),
+            title: format!("Nuevo grupo · {}", kind.label()),
             fields: vec![Field::text("Nombre", "", "Ej. Casa, Oficina, Local")],
             focus: 0,
-            action: FormAction::AddGroup,
+            action: FormAction::AddGroup { kind },
             error: None,
         }));
     }
 
     fn open_rename_group_form(&mut self, old: &str) {
+        let kind = self.group_manage_kind;
         self.overlay = Some(Overlay::Form(Form {
-            title: format!("Renombrar grupo · {old}"),
+            title: format!("Renombrar grupo · {} · {old}", kind.label()),
             fields: vec![Field::text("Nombre", old, "Nuevo nombre del grupo")],
             focus: 0,
-            action: FormAction::RenameGroup { old: old.to_string() },
+            action: FormAction::RenameGroup { kind, old: old.to_string() },
             error: None,
         }));
     }
 
     fn handle_groups_overlay_key(&mut self, key: KeyEvent) {
-        let groups = self.db.list_groups().unwrap_or_default();
+        let groups = self.db.list_groups(self.group_manage_kind).unwrap_or_default();
         if groups.is_empty() {
             self.group_sel = 0;
         } else {
@@ -2625,6 +2707,14 @@ impl App {
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('l') => {
+                self.group_manage_kind = match self.group_manage_kind {
+                    MeterKind::Electricity => MeterKind::Water,
+                    MeterKind::Water => MeterKind::Electricity,
+                };
+                self.group_sel = 0;
+                self.overlay = Some(Overlay::Groups);
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.group_sel = self.group_sel.saturating_sub(1);
                 self.overlay = Some(Overlay::Groups);
@@ -2654,13 +2744,15 @@ impl App {
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(name) = groups.get(self.group_sel) {
+                    let kind = self.group_manage_kind;
                     self.overlay = Some(Overlay::Confirm {
-                        title: "Borrar grupo".into(),
+                        title: format!("Borrar grupo · {}", kind.label()),
                         message: format!(
-                            "¿Borrar el grupo '{}'? Los medidores de ese grupo quedarán en Sin grupo.",
-                            name
+                            "¿Borrar el grupo '{}' de {}? Los medidores de ese grupo quedarán en Sin grupo.",
+                            name,
+                            kind.label()
                         ),
-                        action: ConfirmAction::DeleteGroup { name: name.clone() },
+                        action: ConfirmAction::DeleteGroup { kind, name: name.clone() },
                     });
                 } else {
                     self.overlay = Some(Overlay::Groups);
@@ -2725,21 +2817,25 @@ impl App {
                 self.backup_after_change();
                 Ok(format!("Lectura del {} actualizada a {}", date.format("%d %b %Y"), fmt_num(value, 3)))
             }
-            FormAction::AddGroup => {
+            FormAction::AddGroup { kind } => {
                 let name = trimmed(0);
-                let groups = self.db.add_group(&name)?;
+                let groups = self.db.add_group(*kind, &name)?;
+                self.group_manage_kind = *kind;
                 self.group_sel = groups.len().saturating_sub(1);
                 self.backup_after_change();
                 Ok(format!("Grupo '{}' creado", name.trim()))
             }
-            FormAction::RenameGroup { old } => {
+            FormAction::RenameGroup { kind, old } => {
                 let new_name = trimmed(0);
                 let old_name = old.clone();
-                let groups = self.db.rename_group(&old_name, &new_name)?;
+                let groups = self.db.rename_group(*kind, &old_name, &new_name)?;
+                self.group_manage_kind = *kind;
                 if let Some(pos) = groups.iter().position(|g| g.eq_ignore_ascii_case(new_name.trim())) {
                     self.group_sel = pos;
                 }
-                if self.group_filter.as_deref().map(|g| !g.is_empty() && g.eq_ignore_ascii_case(&old_name)).unwrap_or(false) {
+                if self.group_kind == *kind
+                    && self.group_filter.as_deref().map(|g| !g.is_empty() && g.eq_ignore_ascii_case(&old_name)).unwrap_or(false)
+                {
                     self.group_filter = Some(new_name.trim().to_string());
                 }
                 self.backup_after_change();
@@ -2843,12 +2939,17 @@ impl App {
                 let notes = trimmed(6);
                 m.notes = if notes.is_empty() { None } else { Some(notes) };
                 self.db.update_meter(&m)?;
-                let still_visible = match self.group_filter.as_deref() {
-                    None => true,
-                    Some("") => m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
-                    Some(g) => m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
-                };
-                if !still_visible { self.group_filter = None; }
+                if m.kind != self.group_kind {
+                    self.group_kind = m.kind;
+                    self.group_filter = None;
+                } else {
+                    let still_visible = match self.group_filter.as_deref() {
+                        None => true,
+                        Some("") => m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
+                        Some(g) => m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
+                    };
+                    if !still_visible { self.group_filter = None; }
+                }
                 self.backup_after_change();
                 Ok(format!("Medidor '{}' actualizado", m.name))
             }
@@ -3299,12 +3400,17 @@ impl App {
                 self.sheet_edit = None;
                 if col == 1 {
                     if let Some(now_m) = self.db.get_meter(meter.id).ok().flatten() {
-                        let still_visible = match self.group_filter.as_deref() {
-                            None => true,
-                            Some("") => now_m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
-                            Some(g) => now_m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
-                        };
-                        if !still_visible { self.group_filter = None; }
+                        if now_m.kind != self.group_kind {
+                            self.group_kind = now_m.kind;
+                            self.group_filter = None;
+                        } else {
+                            let still_visible = match self.group_filter.as_deref() {
+                                None => true,
+                                Some("") => now_m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
+                                Some(g) => now_m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
+                            };
+                            if !still_visible { self.group_filter = None; }
+                        }
                     }
                 }
                 self.backup_after_change();

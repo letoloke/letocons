@@ -139,7 +139,7 @@ fun EditSheetDialog(
     val reading = c?.readingId?.let { id -> reg?.readings?.firstOrNull { it.id == id } }
     if (c != null && c.col == 1 && meter != null) {
         SheetGroupDialog(
-            current = groupName(meter), options = meterGroupOptions(data),
+            current = groupName(meter), options = meterGroupOptions(data, meter.kind),
             onDismiss = { cell = null },
             onSave = { value ->
                 val err = applySheetGroupEdit(ctx, data, meter, value)
@@ -275,7 +275,7 @@ private fun SheetGroupDialog(
 private fun applySheetGroupEdit(ctx: android.content.Context, data: AppData, meter: Meter, raw: String): String? {
     val text = raw.trim()
     meter.location = if (text.isEmpty() || text.equals(UNGROUPED, ignoreCase = true)) null else text
-    ensureGroup(data, meter.location)
+    ensureGroup(data, meter.kind, meter.location)
     meter.updatedAt = nowIso()
     return try {
         Store.save(ctx, data)

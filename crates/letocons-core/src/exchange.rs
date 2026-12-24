@@ -595,9 +595,53 @@ pub struct Bundle {
     pub exported_at: String,
     #[serde(default)]
     pub meters: Vec<BundleMeter>,
-    /// Editable meter groups/locations (absent in older bundles).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups: Option<Vec<String>>,
+    /// Editable meter groups/locations per kind. Older bundles used a flat string array,
+    /// which is accepted and mapped into both kinds on import.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_bundle_groups"
+    )]
+    pub groups: Option<BundleGroups>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BundleGroups {
+    #[serde(default)]
+    pub electricity: Vec<String>,
+    #[serde(default)]
+    pub water: Vec<String>,
+}
+
+fn deserialize_bundle_groups<'de, D>(deserializer: D) -> std::result::Result<Option<BundleGroups>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Compat {
+        Map(BundleGroups),
+        Flat(Vec<String>),
+    }
+    let value = Option::<Compat>::deserialize(deserializer)?;
+    Ok(value.map(|v| match v {
+        Compat::Map(g) => g,
+        Compat::Flat(list) => BundleGroups { electricity: list.clone(), water: list },
+    }))
+}
+
+fn merge_group_names(existing: &[String], incoming: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in existing.iter().chain(incoming.iter()) {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("sin grupo") || t.eq_ignore_ascii_case("ungrouped") {
+            continue;
+        }
+        if !out.iter().any(|g| g.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -777,7 +821,10 @@ pub fn build_bundle(db: &Db, since: Option<NaiveDate>) -> Result<Bundle> {
         version: BUNDLE_VERSION,
         exported_at: now_iso(),
         meters: Vec::new(),
-        groups: Some(db.list_groups().unwrap_or_default()),
+        groups: Some(BundleGroups {
+            electricity: db.list_groups(MeterKind::Electricity).unwrap_or_default(),
+            water: db.list_groups(MeterKind::Water).unwrap_or_default(),
+        }),
     };
     for m in db.list_meters(true)? {
         let mut bm = BundleMeter {
@@ -913,7 +960,10 @@ pub fn import_bundle(db: &Db, _data_dir: &Path, zip_path: &Path, dry_run: bool) 
     let mut report = BundleImportReport::default();
     if !dry_run {
         if let Some(incoming) = &bundle.groups {
-            db.save_groups(incoming)?;
+            let (existing_e, existing_w) = db.all_groups()?;
+            let merged_e = merge_group_names(&existing_e, &incoming.electricity);
+            let merged_w = merge_group_names(&existing_w, &incoming.water);
+            db.save_all_groups(&merged_e, &merged_w)?;
         }
     }
     let mut meter_map: HashMap<String, i64> = HashMap::new();
@@ -1104,7 +1154,7 @@ pub fn import_bundle(db: &Db, _data_dir: &Path, zip_path: &Path, dry_run: bool) 
     if !dry_run {
         for m in db.list_meters(true)? {
             if let Some(loc) = m.location.as_deref() {
-                db.ensure_group(loc)?;
+                db.ensure_group(m.kind, loc)?;
             }
         }
     }

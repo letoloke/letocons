@@ -776,7 +776,7 @@ impl App {
             put(frame.buffer_mut(), hi, hi.x, hi.y, &clip(&header, hi.width as usize), bold(t, t.accent));
         }
         if hi.height >= 2 {
-            let sub = "Consumo combinado por tipo; costos sumados de todos los medidores con tarifa.";
+            let sub = "Consumo combinado de los medidores de este grupo; costos sumados de todos los medidores con tarifa.";
             put(frame.buffer_mut(), hi, hi.x, hi.y + 1, &clip(sub, hi.width as usize), fg(t, t.muted));
         }
 
@@ -1988,25 +1988,45 @@ impl App {
     }
 
     fn draw_groups_overlay(&self, frame: &mut Frame, area: Rect, t: &Theme) {
-        let pop = centered(area, 64, 60, 44, 12);
+        let pop = centered(area, 68, 64, 48, 12);
         frame.render_widget(Clear, pop);
         frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
-        let groups = self.db.list_groups().unwrap_or_default();
-        frame.render_widget(panel(format!("Grupos / ubicaciones · {}", groups.len()), t, true), pop);
+        let kind = self.group_manage_kind;
+        let groups = self.db.list_groups(kind).unwrap_or_default();
+        frame.render_widget(panel(format!("Grupos / ubicaciones · {} · {}", kind.label(), groups.len()), t, true), pop);
         let pi = inner(pop);
-        if pi.height < 3 || pi.width < 24 {
+        if pi.height < 4 || pi.width < 28 {
             return;
         }
+        // Kind tabs: electricity and water groups are separate namespaces.
+        let mut tx = pi.x;
+        for (k, label) in [(MeterKind::Electricity, " Electricidad "), (MeterKind::Water, " Agua ")] {
+            let selected = k == kind;
+            let text = if selected { format!("[{label}]") } else { label.to_string() };
+            put(
+                frame.buffer_mut(),
+                pi,
+                tx,
+                pi.y,
+                &text,
+                if selected { bold(t, t.accent) } else { fg(t, t.muted) },
+            );
+            tx += text.width() as u16 + 1;
+        }
         let meters = self.meters();
-        let list_h = pi.height.saturating_sub(2) as usize;
+        let list_y = pi.y + 1;
+        let list_h = pi.height.saturating_sub(3) as usize;
         let sel = self.group_sel.min(groups.len().saturating_sub(1));
         let offset = if groups.is_empty() || sel < list_h { 0 } else { sel + 1 - list_h };
         if groups.is_empty() {
-            put(frame.buffer_mut(), pi, pi.x, pi.y, &clip("Sin grupos. Pulsa a para crear el primero.", pi.width as usize), fg(t, t.muted));
+            put(frame.buffer_mut(), pi, pi.x, list_y, &clip("Sin grupos en esta sección. Pulsa a para crear el primero.", pi.width as usize), fg(t, t.muted));
         } else {
             for (row, (i, g)) in groups.iter().enumerate().skip(offset).take(list_h).enumerate() {
-                let y = pi.y + row as u16;
-                let count = meters.iter().filter(|m| m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(g)).unwrap_or(false)).count();
+                let y = list_y + row as u16;
+                let count = meters
+                    .iter()
+                    .filter(|m| m.kind == kind && m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(g)).unwrap_or(false))
+                    .count();
                 let selected = i == sel;
                 if selected {
                     frame.buffer_mut().set_string(pi.x, y, " ".repeat(pi.width as usize), Style::default().bg(t.sel_bg));
@@ -2015,7 +2035,7 @@ impl App {
                 put(frame.buffer_mut(), pi, pi.x, y, &clip(&line, pi.width as usize), if selected { sel_style(t) } else { fg(t, t.fg) });
             }
         }
-        let hint = "↑↓ elegir · a nuevo grupo · e/Enter renombrar · d borrar · Esc cerrar";
+        let hint = "←→/Tab Electricidad ↔ Agua · ↑↓ elegir · a nuevo grupo · e/Enter renombrar · d borrar · Esc cerrar";
         put(
             frame.buffer_mut(),
             pi,

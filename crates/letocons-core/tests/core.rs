@@ -417,29 +417,126 @@ fn chart_smoke() {
 #[test]
 fn groups_crud_and_bundle_roundtrip() {
     let db = Db::open_in_memory().unwrap();
-    let mut groups = db.list_groups().unwrap();
-    assert!(!groups.is_empty());
-    let custom = "Grupo Prueba";
-    let groups2 = db.add_group(custom).unwrap();
-    assert!(groups2.iter().any(|g| g == custom));
-    let mid = db
-        .add_meter("Medidor Grupo", MeterKind::Electricity, Some("DEMO-GRP"), Some(custom), "digital", 0, None)
-        .unwrap();
-    groups = db.rename_group(custom, "Grupo Renombrado").unwrap();
-    assert!(groups.iter().any(|g| g == "Grupo Renombrado"));
-    assert!(!groups.iter().any(|g| g == custom));
-    let m = db.get_meter(mid).unwrap().unwrap();
-    assert_eq!(m.location.as_deref(), Some("Grupo Renombrado"));
+    // Presets exist independently for each kind.
+    assert!(!db.list_groups(MeterKind::Electricity).unwrap().is_empty());
+    assert!(!db.list_groups(MeterKind::Water).unwrap().is_empty());
 
+    // Same group name can exist in both kinds; duplicates are rejected only within a kind.
+    let e_groups = db.add_group(MeterKind::Electricity, "ZonaX").unwrap();
+    assert!(e_groups.iter().any(|g| g == "ZonaX"));
+    assert!(db.add_group(MeterKind::Electricity, "zonax").is_err());
+    let w_groups = db.add_group(MeterKind::Water, "ZonaX").unwrap();
+    assert!(w_groups.iter().any(|g| g == "ZonaX"));
+
+    let e_ant = db
+        .add_meter("Medidor E Demo", MeterKind::Electricity, Some("DEMO-E1"), Some("ZonaX"), "digital", 0, None)
+        .unwrap();
+    let e_other = db
+        .add_meter("Medidor E Otro", MeterKind::Electricity, Some("DEMO-E2"), Some("Otra"), "digital", 0, None)
+        .unwrap();
+    let w_ant = db
+        .add_meter("Medidor W Demo", MeterKind::Water, Some("DEMO-W1"), Some("ZonaX"), "mechanical", 3, None)
+        .unwrap();
+    let w_other = db
+        .add_meter("Medidor W Otro", MeterKind::Water, Some("DEMO-W2"), Some("Otra"), "mechanical", 3, None)
+        .unwrap();
+
+    // Renaming electricity "ZonaX" only updates electricity meters.
+    let renamed = db.rename_group(MeterKind::Electricity, "ZonaX", "ZonaX E").unwrap();
+    assert!(renamed.iter().any(|g| g == "ZonaX E"));
+    assert!(!renamed.iter().any(|g| g == "ZonaX"));
+    assert_eq!(db.get_meter(e_ant).unwrap().unwrap().location.as_deref(), Some("ZonaX E"));
+    assert_eq!(db.get_meter(w_ant).unwrap().unwrap().location.as_deref(), Some("ZonaX"));
+    assert!(db.list_groups(MeterKind::Water).unwrap().iter().any(|g| g == "ZonaX"));
+    // Water "Otra" exists independently from electricity "Otra".
+    assert!(db.list_groups(MeterKind::Water).unwrap().iter().any(|g| g == "Otra"));
+    assert!(db.list_groups(MeterKind::Electricity).unwrap().iter().any(|g| g == "Otra"));
+
+    // Deleting the water group only unassigns water meters.
+    let w_left = db.delete_group(MeterKind::Water, "ZonaX").unwrap();
+    assert!(!w_left.iter().any(|g| g == "ZonaX"));
+    assert_eq!(db.get_meter(w_ant).unwrap().unwrap().location, None);
+    assert_eq!(db.get_meter(e_ant).unwrap().unwrap().location.as_deref(), Some("ZonaX E"));
+    assert_eq!(db.get_meter(w_other).unwrap().unwrap().location.as_deref(), Some("Otra"));
+
+    // Bundle round-trip preserves per-kind groups and locations.
+    db.add_group(MeterKind::Electricity, "Solar").unwrap();
+    db.add_group(MeterKind::Water, "Solar").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let zpath = dir.path().join("groups.letocons.zip");
     export_bundle(&db, dir.path(), &zpath, None).unwrap();
+    {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zpath).unwrap()).unwrap();
+        let mut json = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("bundle.json").unwrap(), &mut json).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let groups = v.get("groups").unwrap();
+        assert!(groups.get("electricity").and_then(|x| x.as_array()).is_some());
+        assert!(groups.get("water").and_then(|x| x.as_array()).is_some());
+        assert!(groups.get("electricity").unwrap().as_array().unwrap().iter().any(|g| g == "Solar"));
+        assert!(groups.get("water").unwrap().as_array().unwrap().iter().any(|g| g == "Solar"));
+    }
     let db2 = Db::open_in_memory().unwrap();
     import_bundle(&db2, dir.path(), &zpath, false).unwrap();
-    assert!(db2.list_groups().unwrap().iter().any(|g| g == "Grupo Renombrado"));
-    assert!(db2.list_meters(false).unwrap().iter().any(|x| x.location.as_deref() == Some("Grupo Renombrado")));
+    assert!(db2.list_groups(MeterKind::Electricity).unwrap().iter().any(|g| g == "Solar"));
+    assert!(db2.list_groups(MeterKind::Water).unwrap().iter().any(|g| g == "Solar"));
+    let e2 = db2.list_meters(false).unwrap().into_iter().find(|m| m.serial.as_deref() == Some("DEMO-E1")).unwrap();
+    let w2 = db2.list_meters(false).unwrap().into_iter().find(|m| m.serial.as_deref() == Some("DEMO-W1")).unwrap();
+    assert_eq!(e2.kind, MeterKind::Electricity);
+    assert_eq!(e2.location.as_deref(), Some("ZonaX E"));
+    assert_eq!(w2.kind, MeterKind::Water);
+    assert_eq!(w2.location, None);
 
-    let left = db.delete_group("Grupo Renombrado").unwrap();
-    assert!(!left.iter().any(|g| g == "Grupo Renombrado"));
-    assert_eq!(db.get_meter(mid).unwrap().unwrap().location, None);
+    // Legacy bundles with a flat groups array still import: map into both kinds and keep
+    // each meter's location in its own kind.
+    let legacy = dir.path().join("legacy.letocons.zip");
+    {
+        let mut zin = zip::ZipArchive::new(std::fs::File::open(&zpath).unwrap()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&{
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut zin.by_name("bundle.json").unwrap(), &mut s).unwrap();
+            s
+        })
+        .unwrap();
+        json["groups"] = serde_json::json!(["LegacyComun"]);
+        let file = std::fs::File::create(&legacy).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("bundle.json", opts).unwrap();
+        use std::io::Write;
+        zw.write_all(&serde_json::to_vec(&json).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    let db3 = Db::open_in_memory().unwrap();
+    import_bundle(&db3, dir.path(), &legacy, false).unwrap();
+    assert!(db3.list_groups(MeterKind::Electricity).unwrap().iter().any(|g| g == "LegacyComun"));
+    assert!(db3.list_groups(MeterKind::Water).unwrap().iter().any(|g| g == "LegacyComun"));
+    let e3 = db3.list_meters(false).unwrap().into_iter().find(|m| m.serial.as_deref() == Some("DEMO-E1")).unwrap();
+    let w3 = db3.list_meters(false).unwrap().into_iter().find(|m| m.serial.as_deref() == Some("DEMO-W1")).unwrap();
+    assert_eq!(e3.location.as_deref(), Some("ZonaX E"));
+    assert_eq!(w3.location, None);
+}
+
+#[test]
+fn legacy_group_meta_migrates_per_kind() {
+    let db = Db::open_in_memory().unwrap();
+    let e = db
+        .add_meter("E legacy", MeterKind::Electricity, Some("DEMO-LE"), Some("SoloE"), "digital", 0, None)
+        .unwrap();
+    let w = db
+        .add_meter("W legacy", MeterKind::Water, Some("DEMO-LW"), Some("SoloW"), "mechanical", 3, None)
+        .unwrap();
+    // Simulate the old shared flat list stored in meta.
+    db.set_meta("groups", r#"["Compartido"]"#).unwrap();
+    let eg = db.list_groups(MeterKind::Electricity).unwrap();
+    let wg = db.list_groups(MeterKind::Water).unwrap();
+    assert!(eg.iter().any(|g| g == "Compartido"));
+    assert!(wg.iter().any(|g| g == "Compartido"));
+    assert!(eg.iter().any(|g| g == "SoloE"));
+    assert!(!eg.iter().any(|g| g == "SoloW"));
+    assert!(wg.iter().any(|g| g == "SoloW"));
+    assert!(!wg.iter().any(|g| g == "SoloE"));
+    // Existing meter locations/readings are untouched.
+    assert_eq!(db.get_meter(e).unwrap().unwrap().location.as_deref(), Some("SoloE"));
+    assert_eq!(db.get_meter(w).unwrap().unwrap().location.as_deref(), Some("SoloW"));
 }

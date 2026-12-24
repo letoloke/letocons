@@ -173,7 +173,7 @@ impl Db {
         Ok(())
     }
 
-    // ---------------------------------------------------------------- meter groups
+    // ---------------------------------------------------------------- meter groups (per kind)
 
     fn clean_group_list(items: impl IntoIterator<Item = String>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -189,47 +189,132 @@ impl Db {
         out
     }
 
-    /// Ordered list of editable meter groups/locations. On first use it is initialized from the
-    /// preset list plus any locations already stored on meters.
-    pub fn list_groups(&self) -> Result<Vec<String>> {
-        if let Some(raw) = self.get_meta("groups")? {
-            if let Ok(v) = serde_json::from_str::<Vec<String>>(&raw) {
-                return Ok(Self::clean_group_list(v));
-            }
-        }
-        let mut init: Vec<String> = crate::seed::METER_GROUPS.iter().map(|s| s.to_string()).collect();
-        for m in self.list_meters(true)? {
-            if let Some(loc) = m.location {
-                let t = loc.trim();
-                if !t.is_empty() && !init.iter().any(|g| g.eq_ignore_ascii_case(t)) {
-                    init.push(t.to_string());
-                }
-            }
-        }
-        self.save_groups(&init)
+    fn write_group_lists(&self, electricity: &[String], water: &[String]) -> Result<()> {
+        let val = serde_json::json!({
+            "electricity": Self::clean_group_list(electricity.iter().cloned()),
+            "water": Self::clean_group_list(water.iter().cloned()),
+        });
+        self.set_meta("groups", &serde_json::to_string(&val)?)?;
+        Ok(())
     }
 
-    pub fn save_groups(&self, groups: &[String]) -> Result<Vec<String>> {
+    /// Load both kind-scoped group lists, migrating the old shared flat `groups` array (or a missing
+    /// value) into independent electricity/water lists and preserving every meter's location.
+    fn group_lists_from_meta(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let raw = self.get_meta("groups")?;
+        let meters = self.list_meters(true)?;
+        let locations_of = |kind: MeterKind| -> Vec<String> {
+            meters
+                .iter()
+                .filter(|m| m.kind == kind)
+                .filter_map(|m| m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()))
+                .collect()
+        };
+        let presets: Vec<String> = crate::seed::METER_GROUPS.iter().map(|s| s.to_string()).collect();
+        let mut elec: Vec<String>;
+        let mut water: Vec<String>;
+        let mut need_write = false;
+        match raw.as_deref() {
+            None => {
+                elec = Self::clean_group_list(presets.clone());
+                water = Self::clean_group_list(presets);
+                need_write = true;
+            }
+            Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(serde_json::Value::Object(obj)) => {
+                    let arr = |key: &str| -> Vec<String> {
+                        obj.get(key)
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                            .unwrap_or_default()
+                    };
+                    elec = Self::clean_group_list(arr("electricity"));
+                    water = Self::clean_group_list(arr("water"));
+                }
+                Ok(serde_json::Value::Array(arr)) => {
+                    // Legacy shared list: map it into both kinds, then keep each meter's own location.
+                    let flat: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                    let mut base = flat;
+                    base.extend(presets);
+                    elec = Self::clean_group_list(base.clone());
+                    water = Self::clean_group_list(base);
+                    need_write = true;
+                }
+                _ => {
+                    elec = Self::clean_group_list(presets.clone());
+                    water = Self::clean_group_list(presets);
+                    need_write = true;
+                }
+            },
+        }
+        for loc in locations_of(MeterKind::Electricity) {
+            if !elec.iter().any(|g| g.eq_ignore_ascii_case(&loc)) {
+                elec.push(loc);
+                need_write = true;
+            }
+        }
+        for loc in locations_of(MeterKind::Water) {
+            if !water.iter().any(|g| g.eq_ignore_ascii_case(&loc)) {
+                water.push(loc);
+                need_write = true;
+            }
+        }
+        if need_write {
+            self.write_group_lists(&elec, &water)?;
+        }
+        Ok((elec, water))
+    }
+
+    /// Both kind-scoped group lists (electricity, water).
+    pub fn all_groups(&self) -> Result<(Vec<String>, Vec<String>)> {
+        self.group_lists_from_meta()
+    }
+
+    /// Ordered unique group names for one meter kind.
+    pub fn list_groups(&self, kind: MeterKind) -> Result<Vec<String>> {
+        let (e, w) = self.group_lists_from_meta()?;
+        Ok(match kind {
+            MeterKind::Electricity => e,
+            MeterKind::Water => w,
+        })
+    }
+
+    /// Save one kind's group list (the other kind is untouched).
+    pub fn save_groups(&self, kind: MeterKind, groups: &[String]) -> Result<Vec<String>> {
+        let (mut e, mut w) = self.group_lists_from_meta()?;
         let clean = Self::clean_group_list(groups.iter().cloned());
-        self.set_meta("groups", &serde_json::to_string(&clean)?)?;
+        match kind {
+            MeterKind::Electricity => e = clean.clone(),
+            MeterKind::Water => w = clean.clone(),
+        }
+        self.write_group_lists(&e, &w)?;
         Ok(clean)
     }
 
-    pub fn ensure_group(&self, name: &str) -> Result<()> {
+    /// Save both kind lists at once (used by bundle import).
+    pub fn save_all_groups(&self, electricity: &[String], water: &[String]) -> Result<()> {
+        self.write_group_lists(electricity, water)
+    }
+
+    pub fn ensure_group(&self, kind: MeterKind, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() || name.eq_ignore_ascii_case("sin grupo") || name.eq_ignore_ascii_case("ungrouped") {
             return Ok(());
         }
-        let mut groups = self.list_groups()?;
-        if !groups.iter().any(|g| g.eq_ignore_ascii_case(name)) {
-            groups.push(name.to_string());
-            self.save_groups(&groups)?;
+        let (mut e, mut w) = self.group_lists_from_meta()?;
+        let list = match kind {
+            MeterKind::Electricity => &mut e,
+            MeterKind::Water => &mut w,
+        };
+        if !list.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+            list.push(name.to_string());
+            self.write_group_lists(&e, &w)?;
         }
         Ok(())
     }
 
-    /// Add a new empty group. Returns the updated ordered list.
-    pub fn add_group(&self, name: &str) -> Result<Vec<String>> {
+    /// Add a new empty group for one kind. Same name is allowed independently in the other kind.
+    pub fn add_group(&self, kind: MeterKind, name: &str) -> Result<Vec<String>> {
         let name = name.trim();
         if name.is_empty() {
             return Err(CoreError::Invalid("el nombre del grupo es obligatorio".into()));
@@ -237,16 +322,16 @@ impl Db {
         if name.eq_ignore_ascii_case("sin grupo") || name.eq_ignore_ascii_case("ungrouped") {
             return Err(CoreError::Invalid("ese nombre de grupo está reservado".into()));
         }
-        let mut groups = self.list_groups()?;
+        let mut groups = self.list_groups(kind)?;
         if groups.iter().any(|g| g.eq_ignore_ascii_case(name)) {
             return Err(CoreError::Invalid("ya existe un grupo con ese nombre".into()));
         }
         groups.push(name.to_string());
-        self.save_groups(&groups)
+        self.save_groups(kind, &groups)
     }
 
-    /// Rename a group and update every meter currently assigned to it.
-    pub fn rename_group(&self, old: &str, new: &str) -> Result<Vec<String>> {
+    /// Rename a group in one kind and update only meters of that kind assigned to it.
+    pub fn rename_group(&self, kind: MeterKind, old: &str, new: &str) -> Result<Vec<String>> {
         let old = old.trim();
         let new = new.trim();
         if new.is_empty() {
@@ -255,7 +340,7 @@ impl Db {
         if new.eq_ignore_ascii_case("sin grupo") || new.eq_ignore_ascii_case("ungrouped") {
             return Err(CoreError::Invalid("ese nombre de grupo está reservado".into()));
         }
-        let mut groups = self.list_groups()?;
+        let mut groups = self.list_groups(kind)?;
         let Some(pos) = groups.iter().position(|g| g.eq_ignore_ascii_case(old)) else {
             return Err(CoreError::Invalid("grupo no encontrado".into()));
         };
@@ -263,35 +348,38 @@ impl Db {
             return Err(CoreError::Invalid("ya existe un grupo con ese nombre".into()));
         }
         groups[pos] = new.to_string();
-        let saved = self.save_groups(&groups)?;
+        let saved = self.save_groups(kind, &groups)?;
         let now = now_iso();
-        let ms = self.list_meters(true)?;
-        for mut m in ms {
+        for m in self.list_meters(true)? {
+            if m.kind != kind {
+                continue;
+            }
             let matches = m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(old)).unwrap_or(false);
             if matches {
-                m.location = Some(new.to_string());
                 self.conn.execute(
                     "UPDATE meters SET location=?1, updated_at=?2 WHERE id=?3",
-                    params![m.location, now, m.id],
+                    params![new, now, m.id],
                 )?;
             }
         }
         Ok(saved)
     }
 
-    /// Delete a group; meters assigned to it become ungrouped (`location = NULL`).
-    pub fn delete_group(&self, name: &str) -> Result<Vec<String>> {
+    /// Delete a group in one kind; only meters of that kind assigned to it become ungrouped.
+    pub fn delete_group(&self, kind: MeterKind, name: &str) -> Result<Vec<String>> {
         let name = name.trim();
-        let mut groups = self.list_groups()?;
+        let mut groups = self.list_groups(kind)?;
         let before = groups.len();
         groups.retain(|g| !g.eq_ignore_ascii_case(name));
         if groups.len() == before {
             return Err(CoreError::Invalid("grupo no encontrado".into()));
         }
-        let saved = self.save_groups(&groups)?;
+        let saved = self.save_groups(kind, &groups)?;
         let now = now_iso();
-        let ms = self.list_meters(true)?;
-        for m in ms {
+        for m in self.list_meters(true)? {
+            if m.kind != kind {
+                continue;
+            }
             let matches = m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(name)).unwrap_or(false);
             if matches {
                 self.conn.execute(
@@ -376,10 +464,11 @@ impl Db {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
             params![name, kind.as_str(), serial, location, meter_type, reading_decimals, notes, order, now],
         )?;
+        let id = self.conn.last_insert_rowid();
         if let Some(loc) = location {
-            self.ensure_group(loc)?;
+            self.ensure_group(kind, loc)?;
         }
-        Ok(self.conn.last_insert_rowid())
+        Ok(id)
     }
 
     pub fn update_meter(&self, m: &Meter) -> Result<()> {
@@ -403,7 +492,7 @@ impl Db {
             ],
         )?;
         if let Some(loc) = m.location.as_deref() {
-            self.ensure_group(loc)?;
+            self.ensure_group(m.kind, loc)?;
         }
         Ok(())
     }
