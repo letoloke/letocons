@@ -75,7 +75,7 @@ Keys (also in `?` inside the app):
 | 2 Gráficas | `g` Día → Semana → Mes · `m` braille line ↔ bars · `c` compare consumption registers of the same kind · `←`/`→` move window · `Inicio` today · `a` add reading |
 | 3 Historial | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` · `a` add · `e` edit · `d` delete · `s` spreadsheet editor (includes Grupo column) · `r` register |
 | 4 Medidores | `←`/`→` switch meters ↔ registers panel · `↑`/`↓` choose · `G` cycle group filter · `g` manage groups (add/rename/delete) · `a` new meter · `n` new register · `e` edit (including Grupo) · `d` delete |
-| 5 Costos | `↑`/`↓` meter · `t` edit tariff (blocks, IVA, fixed charge, flat price, export credit, cycle anchor/days) · `p` add/update a billed period |
+| 5 Costos | left meter list (click or `↑`/`↓` to switch) · `t` edit tariff (blocks, IVA, fixed charge, flat price, export credit, cycle anchor/days) · `p` add/update a billed period |
 | 6 Metas | `↑`/`↓` choose · `a` new target, `e` edit, `d` delete · alerts at 90% and 100% |
 | 7 Fotos | `Enter` focuses the paths field (until then `1`-`9`/`Tab` still switch sections) → drag/paste one or more photos/folder → `Enter` starts the batch · `Esc` leaves the field · per photo: verify serial/meter (`←`/`→`, `Enter`) · then verify each reading as usual · `Alt+Enter` new input line · `o`/`Ctrl+O` opens the photo |
 | 8 Importar | `Enter` focuses the file field (until then `1`-`9`/`Tab` still switch sections) → drag/paste a CSV/TSV/XLSX/XLS/ODS path → `Enter` previews → `Enter`/`y` applies · `Esc` leaves the field |
@@ -143,6 +143,8 @@ Meters can be assigned to a **grupo / ubicación**. Groups are **kind-scoped**: 
   - **Android:** **Ajustes → Grupos** tabs isolate the same rules per kind; renaming/deleting affects only meters of that kind; **＋ Nuevo grupo** creates a group in the active kind. The group lists live in `letocons.json`, are exported/imported in `.letocons.zip`, and immediately feed the kind-scoped group chips, meter dialogs and spreadsheet picker.
 - **Combined group view on Resumen (desktop):** press **`v`** on **1 Resumen** to switch from the selected meter to a combined view of every meter in the currently filtered **kind + group** (`G` cycles kind/group; **Todos** means all meters of that kind). The group view shows cards for that group, daily charts for that kind, and alerts/targets only for meters in that kind/group. Press **`v`** again to return to the single-meter view. **`Shift+↑` / `Shift+↓`** on Resumen moves the selected meter up/down in the list (persisted in `sort_order`, with backup).
 - Custom group names already present on meters of a kind are preserved in that kind's selectors; unknown imported locations become selectable groups in the meter's kind automatically.
+
+- **Left meter list:** **1 Resumen**, **2 Gráficas**, **3 Historial** and **5 Costos** share the same kind/group-scoped **Meters · kind · group · count** panel; clicking any meter in the list switches the selected meter on all of those tabs (and `↑`/`↓`/`[`/`]` keep working where supported).
 
 ### Language (Español / English)
 
@@ -213,7 +215,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.11.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.3.12.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 

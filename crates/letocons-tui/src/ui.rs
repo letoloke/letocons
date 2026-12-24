@@ -1576,6 +1576,12 @@ impl App {
 
     fn draw_costs(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
+        let meters = self.visible_meters();
+        let sel_idx = self.selected_meter_index();
+        let left_w = if area.width >= 120 { 36 } else { 30 };
+        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
+        self.draw_meter_list_panel(frame, cols[0], &t, &meters, sel_idx);
+        let area = cols[1];
         let Some(meter) = self.selected_meter() else { return };
         let tariff = self.db.get_tariff(meter.id).ok().flatten();
         let periods = self.db.list_billing_periods(meter.id).unwrap_or_default();

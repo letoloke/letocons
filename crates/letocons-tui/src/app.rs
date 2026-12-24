@@ -1315,7 +1315,7 @@ impl App {
                         return;
                     }
                 }
-                if matches!(self.screen, Screen::Dashboard | Screen::Charts | Screen::History) {
+                if matches!(self.screen, Screen::Dashboard | Screen::Charts | Screen::History | Screen::Costs) {
                     if let Some((_, _, _, id)) = self.meter_hits.iter().find(|(y, x0, x1, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1) {
                         self.set_meter(*id);
                     }
