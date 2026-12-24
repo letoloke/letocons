@@ -431,7 +431,7 @@ fn groups_crud_and_bundle_roundtrip() {
     let e_ant = db
         .add_meter("Medidor E Demo", MeterKind::Electricity, Some("DEMO-E1"), Some("ZonaX"), "digital", 0, None)
         .unwrap();
-    let e_other = db
+    let _e_other = db
         .add_meter("Medidor E Otro", MeterKind::Electricity, Some("DEMO-E2"), Some("Otra"), "digital", 0, None)
         .unwrap();
     let w_ant = db

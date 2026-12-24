@@ -628,12 +628,6 @@ impl App {
         meters.first().cloned()
     }
 
-    pub fn selected_meter_index(&self) -> usize {
-        let meters = self.visible_meters();
-        let id = self.selected_meter().map(|m| m.id);
-        meters.iter().position(|m| Some(m.id) == id).unwrap_or(0)
-    }
-
     pub fn meters_and_registers(&self) -> Vec<(Meter, Vec<Register>)> {
         self.meters()
             .into_iter()
@@ -1114,30 +1108,26 @@ impl App {
                 if self.screen == Screen::Import {
                     self.import_input.clear();
                 }
-                self.blur_inputs();
                 // Esc always returns to Resumen; it never closes the app (use q / Ctrl+C to quit).
-                self.screen = Screen::Dashboard;
-                self.history_sel = 0;
+                self.set_screen(Screen::Dashboard);
                 return;
             }
             KeyCode::Tab => {
-                self.screen = self.screen.next();
-                self.history_sel = 0;
-                self.blur_inputs();
+                let next = self.screen.next();
+                self.set_screen(next);
                 return;
             }
             KeyCode::BackTab => {
-                self.screen = self.screen.prev();
-                self.history_sel = 0;
-                self.blur_inputs();
+                let prev = self.screen.prev();
+                self.set_screen(prev);
                 return;
             }
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                 if let Some(s) = Screen::from_number(c.to_digit(10).unwrap_or(0) as usize) {
-                    self.screen = s;
-                    self.history_sel = 0;
+                    self.set_screen(s);
+                } else {
+                    self.blur_inputs();
                 }
-                self.blur_inputs();
                 return;
             }
             KeyCode::Char('[') => {
@@ -1167,13 +1157,13 @@ impl App {
                     let msg = if self.dashboard_group_view { "Vista de grupo activada" } else { "Vista de medidor activada" };
                     self.toast(msg, ToastKind::Info);
                 }
-                KeyCode::Enter => self.screen = Screen::Charts,
+                KeyCode::Enter => self.set_screen(Screen::Charts),
                 KeyCode::Char('a') => self.open_add_reading_form(),
-                KeyCode::Char('f') => self.screen = Screen::Photos,
-                KeyCode::Char('g') => self.screen = Screen::Charts,
-                KeyCode::Char('i') => self.screen = Screen::Import,
-                KeyCode::Char('t') => self.screen = Screen::Targets,
-                KeyCode::Char('c') => self.screen = Screen::Costs,
+                KeyCode::Char('f') => self.set_screen(Screen::Photos),
+                KeyCode::Char('g') => self.set_screen(Screen::Charts),
+                KeyCode::Char('i') => self.set_screen(Screen::Import),
+                KeyCode::Char('t') => self.set_screen(Screen::Targets),
+                KeyCode::Char('c') => self.set_screen(Screen::Costs),
                 _ => {}
             },
             Screen::Charts => match key.code {
@@ -1188,6 +1178,8 @@ impl App {
                     };
                 }
                 KeyCode::Char('c') => self.compare = !self.compare,
+                KeyCode::Up | KeyCode::Char('k') => self.cycle_meter(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.cycle_meter(1),
                 KeyCode::Left | KeyCode::Char('h') => self.chart_offset = self.chart_offset.saturating_add(1).min(1200),
                 KeyCode::Right | KeyCode::Char('l') => self.chart_offset = (self.chart_offset - 1).max(0),
                 KeyCode::Home => self.chart_offset = 0,
@@ -1199,8 +1191,10 @@ impl App {
                     self.handle_sheet_key(key);
                 } else {
                     match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => self.history_sel = self.history_sel.saturating_sub(1),
-                        KeyCode::Down | KeyCode::Char('j') => self.history_sel = self.history_sel.saturating_add(1),
+                        KeyCode::Up => self.cycle_meter(-1),
+                        KeyCode::Down => self.cycle_meter(1),
+                        KeyCode::Char('k') => self.history_sel = self.history_sel.saturating_sub(1),
+                        KeyCode::Char('j') => self.history_sel = self.history_sel.saturating_add(1),
                         KeyCode::PageUp => self.history_sel = self.history_sel.saturating_sub(10),
                         KeyCode::PageDown => self.history_sel = self.history_sel.saturating_add(10),
                         KeyCode::Home => self.history_sel = 0,
@@ -1319,15 +1313,16 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if ev.row == 1 {
                     if let Some((_, _, _, screen)) = self.tab_hits.iter().find(|(y, x0, x1, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1) {
-                        self.screen = *screen;
-                        self.history_sel = 0;
-                        self.blur_inputs();
+                        self.set_screen(*screen);
                         return;
                     }
                 }
-                if matches!(self.screen, Screen::Dashboard | Screen::Charts | Screen::History | Screen::Costs) {
+                if matches!(self.screen, Screen::Dashboard | Screen::Charts | Screen::History | Screen::Meters | Screen::Costs) {
                     if let Some((_, _, _, id)) = self.meter_hits.iter().find(|(y, x0, x1, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1) {
                         self.set_meter(*id);
+                        if self.screen == Screen::Meters {
+                            self.meters_focus_meters = true;
+                        }
                     }
                 }
             }
@@ -1384,6 +1379,13 @@ impl App {
     fn blur_inputs(&mut self) {
         self.photo_input_focus = false;
         self.import_input_focus = false;
+    }
+
+    fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.history_sel = 0;
+        self.meters_focus_meters = true;
+        self.blur_inputs();
     }
 
     fn handle_photos_key(&mut self, key: KeyEvent) {

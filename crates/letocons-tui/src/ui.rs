@@ -477,12 +477,12 @@ impl App {
         let _ = t;
         match self.screen {
             Screen::Dashboard => " ↑↓/[ ] medidor · Shift+↑↓ ordenar · v grupo/medidor · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · Esc Resumen · ? ayuda · q salir".into(),
-            Screen::Charts => " g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · [ ] medidor · a lectura · ? ayuda".into(),
+            Screen::Charts => " ↑↓/[ ] medidor · g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · a lectura · ? ayuda".into(),
             Screen::History => {
                 if self.history_sheet {
                     " Hoja: ↑↓←→ mover · Enter editar · a nueva fila · d borrar · s volver a lista · r registro · [ ] medidor · Esc salir".into()
                 } else {
-                    " ↑↓ mover · a añadir · e editar · d borrar · s hoja de cálculo · r registro · [ ] medidor · ? ayuda".into()
+                    " ↑↓/[ ] medidor · k/j/PgUp/PgDn lectura · a añadir · e editar · d borrar · s hoja de cálculo · r registro · ? ayuda".into()
                 }
             }
             Screen::Meters => " ←→ panel · ↑↓ elegir · g gestionar grupos · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
@@ -510,10 +510,10 @@ impl App {
 
     /// Shared always-visible meter tree (Kind → Group → Meter) used by Resumen, Gráficas,
     /// Historial and Costos. Every active meter is listed regardless of kind/group.
-    fn draw_meter_list_panel(&mut self, frame: &mut Frame, area: Rect, t: &Theme) {
+    fn draw_meter_list_panel(&mut self, frame: &mut Frame, area: Rect, t: &Theme, active: bool) {
         let rows = self.tree_rows();
         let total = rows.iter().filter(|r| matches!(r, MeterTreeRow::Meter(_))).count();
-        let block = panel(format!("Medidores · {total}"), t, true);
+        let block = panel(format!("Medidores · {total}"), t, active);
         let li = inner(area);
         frame.render_widget(block, area);
         self.meter_hits.clear();
@@ -543,8 +543,9 @@ impl App {
                 }
                 MeterTreeRow::Meter(m) => {
                     let selected = Some(m.id) == sel_id;
-                    let style = if selected { sel_style(t) } else { fg(t, t.fg) };
-                    if selected {
+                    let row_sel = selected && active;
+                    let style = if row_sel { sel_style(t) } else { fg(t, t.fg) };
+                    if row_sel {
                         frame.buffer_mut().set_string(li.x, y, " ".repeat(li.width as usize), Style::default().bg(t.sel_bg));
                     }
                     let dot_color = kind_dot_color(t, m.kind);
@@ -554,7 +555,7 @@ impl App {
                         li.x + 4,
                         y,
                         "●",
-                        Style::default().fg(dot_color).bg(if selected { t.sel_bg } else { t.bg }),
+                        Style::default().fg(dot_color).bg(if row_sel { t.sel_bg } else { t.bg }),
                     );
                     let name_room = (li.width as usize).saturating_sub(6);
                     let right_opt = if li.width >= 32 {
@@ -578,7 +579,7 @@ impl App {
                             li.x + li.width - rw,
                             y,
                             &r,
-                            fg(t, if selected { t.sel_fg } else { t.muted }),
+                            fg(t, if row_sel { t.sel_fg } else { t.muted }),
                         );
                     }
                     self.meter_hits.push((y, li.x, li.x + li.width - 1, m.id));
@@ -591,7 +592,7 @@ impl App {
         let t = self.theme().clone();
         let left_w = if area.width >= 120 { 36 } else { 30 };
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
-        self.draw_meter_list_panel(frame, cols[0], &t);
+        self.draw_meter_list_panel(frame, cols[0], &t, true);
         // Right side: combined group view or single selected meter.
         if self.dashboard_group_view {
             self.draw_dashboard_group(frame, cols[1], &t);
@@ -1027,7 +1028,7 @@ impl App {
         let t = self.theme().clone();
         let left_w = if area.width >= 120 { 36 } else { 30 };
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
-        self.draw_meter_list_panel(frame, cols[0], &t);
+        self.draw_meter_list_panel(frame, cols[0], &t, true);
         let area = cols[1];
         let Some(meter) = self.selected_meter() else { return };
         let regs = self.db.list_registers(meter.id).unwrap_or_default();
@@ -1315,7 +1316,7 @@ impl App {
         let t = self.theme().clone();
         let left_w = if area.width >= 120 { 36 } else { 30 };
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
-        self.draw_meter_list_panel(frame, cols[0], &t);
+        self.draw_meter_list_panel(frame, cols[0], &t, true);
         let area = cols[1];
         if self.history_sheet {
             self.draw_history_sheet(frame, area, &t);
@@ -1529,31 +1530,9 @@ impl App {
 
     fn draw_meters(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
-        let meters = self.visible_meters();
-        let sel_idx = self.selected_meter_index();
         let left_w = if area.width >= 120 { 40 } else { 34 };
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(36)]).split(area);
-        frame.render_widget(panel(&format!("Medidores · {} (← editar)", meters.len()), &t, self.meters_focus_meters), cols[0]);
-        let li = inner(cols[0]);
-        if meters.is_empty() {
-            put(frame.buffer_mut(), li, li.x, li.y, "Sin medidores. Pulsa a para crear uno.", fg(&t, t.muted));
-        } else {
-            let visible = li.height as usize;
-            let offset = if sel_idx >= visible { sel_idx + 1 - visible } else { 0 };
-            for (row, (i, m)) in meters.iter().enumerate().skip(offset).take(visible).enumerate() {
-                let y = li.y + row as u16;
-                let selected = i == sel_idx;
-                if selected && self.meters_focus_meters {
-                    frame.buffer_mut().set_string(li.x, y, " ".repeat(li.width as usize), Style::default().bg(t.sel_bg));
-                }
-                let style = if selected && self.meters_focus_meters { sel_style(&t) } else { fg(&t, t.fg) };
-                let dot = kind_dot_color(&t, m.kind);
-                put(frame.buffer_mut(), li, li.x, y, "●", Style::default().fg(dot).bg(if selected && self.meters_focus_meters { t.sel_bg } else { t.bg }));
-                let group = m.location.as_deref().map(str::trim).filter(|g| !g.is_empty()).unwrap_or("Sin grupo");
-                let text = format!("[{}] {}  ·  {}", group, m.name, m.kind.label());
-                put(frame.buffer_mut(), li, li.x + 2, y, &clip(&text, (li.width as usize).saturating_sub(2)), style);
-            }
-        }
+        self.draw_meter_list_panel(frame, cols[0], &t, self.meters_focus_meters);
         let Some(meter) = self.selected_meter() else { return };
         let regs = self.db.list_registers(meter.id).unwrap_or_default();
         self.registers_sel = self.registers_sel.min(regs.len().saturating_sub(1));
@@ -1615,7 +1594,7 @@ impl App {
         let t = self.theme().clone();
         let left_w = if area.width >= 120 { 36 } else { 30 };
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
-        self.draw_meter_list_panel(frame, cols[0], &t);
+        self.draw_meter_list_panel(frame, cols[0], &t, true);
         let area = cols[1];
         let Some(meter) = self.selected_meter() else { return };
         let tariff = self.db.get_tariff(meter.id).ok().flatten();
