@@ -186,7 +186,15 @@ fn series_color(t: &Theme, idx: usize) -> Color {
     t.series.get(idx % t.series.len().max(1)).copied().unwrap_or(t.highlight)
 }
 
-fn render_grid(frame: &mut Frame, area: Rect, t: &Theme, grid: &BrailleGrid) {
+/// Bar color by meter kind: electricity orange (#EFB18B), water keeps its blue (theme series[0]).
+fn kind_bar_color(kind: MeterKind) -> Option<Color> {
+    match kind {
+        MeterKind::Electricity => Some(Color::Rgb(0xEF, 0xB1, 0x8B)),
+        MeterKind::Water => None,
+    }
+}
+
+fn render_grid(frame: &mut Frame, area: Rect, t: &Theme, grid: &BrailleGrid, color_override: Option<Color>) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -203,7 +211,11 @@ fn render_grid(frame: &mut Frame, area: Rect, t: &Theme, grid: &BrailleGrid) {
             let col = colors.get(r).and_then(|row| row.get(c)).copied().flatten();
             if cur_color != col {
                 if !buf.is_empty() {
-                    let color = cur_color.map(|i| series_color(t, i)).unwrap_or(t.fg);
+                    let color = match (color_override, cur_color) {
+                        (Some(c), Some(_)) => c,
+                        (None, Some(i)) => series_color(t, i),
+                        _ => t.fg,
+                    };
                     spans.push(Span::styled(std::mem::take(&mut buf), Style::default().fg(color).bg(t.bg)));
                 }
                 cur_color = col;
@@ -211,7 +223,11 @@ fn render_grid(frame: &mut Frame, area: Rect, t: &Theme, grid: &BrailleGrid) {
             buf.push(ch);
         }
         if !buf.is_empty() {
-            let color = cur_color.map(|i| series_color(t, i)).unwrap_or(t.fg);
+            let color = match (color_override, cur_color) {
+                (Some(c), Some(_)) => c,
+                (None, Some(i)) => series_color(t, i),
+                _ => t.fg,
+            };
             spans.push(Span::styled(buf, Style::default().fg(color).bg(t.bg)));
         }
         lines.push(Line::from(spans));
@@ -228,6 +244,7 @@ fn draw_chart(
     labels: &[String],
     mode: ChartMode,
     max: f64,
+    bar_color: Option<Color>,
 ) {
     let t = app.theme();
     if area.width < 14 || area.height < 3 {
@@ -249,7 +266,8 @@ fn draw_chart(
         width: chart_w as u16,
         height: chart_h as u16,
     };
-    render_grid(frame, chart_rect, t, &grid);
+    let color_override = if mode == ChartMode::Bars && series.len() == 1 { bar_color } else { None };
+    render_grid(frame, chart_rect, t, &grid, color_override);
     // y-axis labels
     let labels_y = [format!("{}", fmt_qty(max, 1)), fmt_qty(max / 2.0, 1), "0".to_string()];
     let mid = if chart_h > 2 { 1 + (chart_h - 1) / 2 } else { 1 };
@@ -661,7 +679,7 @@ impl App {
                 fmt_dm(chart_window_start + Duration::days(3)).to_string(),
                 fmt_dm(today).to_string(),
             ];
-            draw_chart(frame, ci, self, &[vals], &xlabels, ChartMode::Bars, nice_max(max_v * 1.05));
+            draw_chart(frame, ci, self, &[vals], &xlabels, ChartMode::Bars, nice_max(max_v * 1.05), kind_bar_color(kind));
         }
 
         // Alerts box.
@@ -836,7 +854,8 @@ impl App {
             let max_v = chart_series.iter().flat_map(|s| s.values.iter().filter_map(|v| *v)).fold(0.0f64, f64::max).max(0.001);
             let series: Vec<Vec<Option<f64>>> = chart_series.iter().map(|s| s.values.clone()).collect();
             let mode = if self.compare { ChartMode::Line } else { self.chart_mode };
-            draw_chart(frame, ci, self, &series, &labels, mode, nice_max(max_v * 1.08));
+            let bar_color = if self.compare { None } else { kind_bar_color(meter.kind) };
+            draw_chart(frame, ci, self, &series, &labels, mode, nice_max(max_v * 1.08), bar_color);
         }
         if show_cal {
             let cal_area = mid_cols[1];
@@ -1433,7 +1452,7 @@ impl App {
                 let vals: Vec<Option<f64>> = (0..n).map(|i| cost.by_day.get(&(c.start + Duration::days(i))).copied()).collect();
                 let max_v = vals.iter().filter_map(|v| *v).fold(0.0f64, f64::max).max(0.01);
                 let labels = vec![fmt_dm(c.start).to_string(), fmt_dm(end).to_string()];
-                draw_chart(frame, ci, self, &[vals], &labels, ChartMode::Bars, nice_max(max_v * 1.05));
+                draw_chart(frame, ci, self, &[vals], &labels, ChartMode::Bars, nice_max(max_v * 1.05), kind_bar_color(meter.kind));
             } else {
                 frame.render_widget(Paragraph::new(tr_text("Sin costos diarios aún en este ciclo.")).style(fg(&t, t.muted)), ci);
             }
