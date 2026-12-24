@@ -633,21 +633,21 @@ impl App {
         }
         draw_card(frame, cards[3], "Ciclo actual", c4, &t);
 
-        // Daily chart: last 30 days.
-        let chart_window_start = today - Duration::days(29);
-        let mut vals: Vec<Option<f64>> = (0..30)
+        // Daily chart: last 7 days, bars by default on Resumen.
+        let chart_window_start = today - Duration::days(6);
+        let mut vals: Vec<Option<f64>> = (0..7)
             .map(|i| {
                 let d = chart_window_start + Duration::days(i);
                 pts.iter().find(|p| p.date == d).and_then(|p| p.consumption)
             })
             .collect();
         if vals.iter().all(|v| v.is_none()) && pts.iter().any(|p| p.consumption.is_some()) {
-            // Fall back to the last 30 available days so old data is not hidden.
-            let avail: Vec<&DailyPoint> = pts.iter().filter(|p| p.consumption.is_some()).rev().take(30).collect();
+            // Fall back to the last 7 available days so old data is not hidden.
+            let avail: Vec<&DailyPoint> = pts.iter().filter(|p| p.consumption.is_some()).rev().take(7).collect();
             vals = avail.into_iter().rev().map(|p| p.consumption).collect();
         }
         let chart_area = rows[2];
-        let chart_block = panel(format!("Consumo diario · últimos 30 días · {}", reg.name), &t, false);
+        let chart_block = panel(format!("Consumo diario · últimos 7 días · {}", reg.name), &t, false);
         let ci = inner(chart_area);
         frame.render_widget(chart_block, chart_area);
         let any = vals.iter().any(|v| v.is_some());
@@ -658,10 +658,10 @@ impl App {
             let max_v = vals.iter().filter_map(|v| *v).fold(0.0f64, f64::max).max(0.001);
             let xlabels = vec![
                 fmt_dm(chart_window_start).to_string(),
-                fmt_dm(chart_window_start + Duration::days(15)).to_string(),
+                fmt_dm(chart_window_start + Duration::days(3)).to_string(),
                 fmt_dm(today).to_string(),
             ];
-            draw_chart(frame, ci, self, &[vals], &xlabels, ChartMode::Line, nice_max(max_v * 1.05));
+            draw_chart(frame, ci, self, &[vals], &xlabels, ChartMode::Bars, nice_max(max_v * 1.05));
         }
 
         // Alerts box.
