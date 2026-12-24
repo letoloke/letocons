@@ -194,6 +194,11 @@ fn kind_bar_color(kind: MeterKind) -> Option<Color> {
     }
 }
 
+/// Dot color matching the kind's bar color (electricity yellow/orange #EFB18B, water blue series[0]).
+fn kind_dot_color(t: &Theme, kind: MeterKind) -> Color {
+    kind_bar_color(kind).unwrap_or_else(|| series_color(t, 0))
+}
+
 fn render_grid(frame: &mut Frame, area: Rect, t: &Theme, grid: &BrailleGrid, color_override: Option<Color>) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -542,7 +547,7 @@ impl App {
                     if selected {
                         frame.buffer_mut().set_string(li.x, y, " ".repeat(li.width as usize), Style::default().bg(t.sel_bg));
                     }
-                    let dot_color = if m.kind == MeterKind::Water { t.series[1] } else { t.series[0] };
+                    let dot_color = kind_dot_color(t, m.kind);
                     put(
                         frame.buffer_mut(),
                         li,
@@ -1542,7 +1547,7 @@ impl App {
                     frame.buffer_mut().set_string(li.x, y, " ".repeat(li.width as usize), Style::default().bg(t.sel_bg));
                 }
                 let style = if selected && self.meters_focus_meters { sel_style(&t) } else { fg(&t, t.fg) };
-                let dot = if m.kind == MeterKind::Water { t.series[1] } else { t.series[0] };
+                let dot = kind_dot_color(&t, m.kind);
                 put(frame.buffer_mut(), li, li.x, y, "●", Style::default().fg(dot).bg(if selected && self.meters_focus_meters { t.sel_bg } else { t.bg }));
                 let group = m.location.as_deref().map(str::trim).filter(|g| !g.is_empty()).unwrap_or("Sin grupo");
                 let text = format!("[{}] {}  ·  {}", group, m.name, m.kind.label());
