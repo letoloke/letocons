@@ -80,6 +80,14 @@ pub enum ChartMode {
     Bars,
 }
 
+/// Flat rows of the always-expanded meter tree: kind → group → meter.
+#[derive(Debug, Clone)]
+pub enum MeterTreeRow {
+    Kind { kind: MeterKind, count: usize },
+    Group { name: Option<String>, count: usize },
+    Meter(Meter),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
@@ -489,21 +497,80 @@ impl App {
         self.db.list_meters(false).unwrap_or_default()
     }
 
-    /// Active meters of `group_kind`, filtered by the group/location selection inside that kind.
-    /// Water and electricity meters are never mixed in the same filtered view.
-    pub fn visible_meters(&self) -> Vec<Meter> {
-        let all: Vec<Meter> = self.meters().into_iter().filter(|m| m.kind == self.group_kind).collect();
-        match self.group_filter.as_deref() {
-            None => all,
-            Some("") => all
-                .into_iter()
-                .filter(|m| m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true))
-                .collect(),
-            Some(g) => all
-                .into_iter()
-                .filter(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false))
-                .collect(),
+    /// Every active meter as a flat, always-expanded Kind → Group → Meter tree.
+    /// Empty groups are omitted; every active meter is always visible under its kind and group.
+    pub fn tree_rows(&self) -> Vec<MeterTreeRow> {
+        let active = self.meters();
+        let mut out = Vec::new();
+        for kind in [MeterKind::Electricity, MeterKind::Water] {
+            let of_kind: Vec<Meter> = active.iter().filter(|m| m.kind == kind).cloned().collect();
+            if of_kind.is_empty() {
+                continue;
+            }
+            out.push(MeterTreeRow::Kind { kind, count: of_kind.len() });
+            let mut group_names: Vec<String> = self
+                .db
+                .list_groups(kind)
+                .unwrap_or_else(|_| seed::METER_GROUPS.iter().map(|s| (*s).to_string()).collect());
+            for m in &of_kind {
+                if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !group_names.iter().any(|g| g.eq_ignore_ascii_case(loc)) {
+                        group_names.push(loc.to_string());
+                    }
+                }
+            }
+            for g in group_names {
+                let ms: Vec<Meter> = of_kind
+                    .iter()
+                    .filter(|m| m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(&g)).unwrap_or(false))
+                    .cloned()
+                    .collect();
+                if ms.is_empty() {
+                    continue;
+                }
+                out.push(MeterTreeRow::Group { name: Some(g), count: ms.len() });
+                for m in ms {
+                    out.push(MeterTreeRow::Meter(m));
+                }
+            }
+            let ungrouped: Vec<Meter> = of_kind
+                .iter()
+                .filter(|m| m.location.as_deref().map(|l| l.trim().is_empty()).unwrap_or(true))
+                .cloned()
+                .collect();
+            if !ungrouped.is_empty() {
+                out.push(MeterTreeRow::Group { name: None, count: ungrouped.len() });
+                for m in ungrouped {
+                    out.push(MeterTreeRow::Meter(m));
+                }
+            }
         }
+        out
+    }
+
+    /// All active meters in tree order (both kinds, all groups).
+    pub fn visible_meters(&self) -> Vec<Meter> {
+        self.tree_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                MeterTreeRow::Meter(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Meters in the selected meter's kind/group context (used only by the optional `v` group view).
+    pub fn context_meters(&self) -> Vec<Meter> {
+        let kind = self.group_kind;
+        self.meters()
+            .into_iter()
+            .filter(|m| m.kind == kind)
+            .filter(|m| match self.group_filter.as_deref() {
+                None => true,
+                Some("") => m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
+                Some(g) => m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
+            })
+            .collect()
     }
 
     pub fn group_filter_label(&self) -> String {
@@ -594,12 +661,7 @@ impl App {
     pub fn set_meter(&mut self, id: i64) {
         self.selected_meter_id = Some(id);
         if let Some(m) = self.db.get_meter(id).ok().flatten() {
-            if m.kind != self.group_kind {
-                self.group_kind = m.kind;
-                self.group_filter = None;
-            } else if !self.meter_in_current_filter(&m) {
-                self.group_filter = None;
-            }
+            self.sync_group_context(&m);
         }
         let regs = self.db.list_registers(id).unwrap_or_default();
         self.register_idx = regs
@@ -623,15 +685,16 @@ impl App {
         self.sheet_new_note.clear();
     }
 
-    fn meter_in_current_filter(&self, m: &Meter) -> bool {
-        if m.kind != self.group_kind {
-            return false;
-        }
-        match self.group_filter.as_deref() {
-            None => true,
-            Some("") => m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
-            Some(g) => m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
-        }
+    fn sync_group_context(&mut self, m: &Meter) {
+        self.group_kind = m.kind;
+        self.group_filter = Some(
+            m.location
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+        );
     }
 
     pub fn cycle_meter(&mut self, delta: isize) {
@@ -639,7 +702,10 @@ impl App {
         if meters.is_empty() {
             return;
         }
-        let cur = self.selected_meter_index() as isize;
+        let cur = self
+            .selected_meter()
+            .and_then(|sm| meters.iter().position(|m| m.id == sm.id))
+            .unwrap_or(0) as isize;
         let next = (cur + delta).rem_euclid(meters.len() as isize) as usize;
         self.set_meter(meters[next].id);
     }
@@ -689,58 +755,6 @@ impl App {
             format!("{} movido {}", moved_name, if delta < 0 { "hacia arriba" } else { "hacia abajo" }),
             ToastKind::Info,
         );
-    }
-
-    /// Cycle the visible kind + group: Electricity (Todos → groups → Sin grupo) then
-    /// Water (Todos → groups → Sin grupo). Kinds are never mixed under one group.
-    pub fn cycle_group_filter(&mut self) {
-        let all = self.meters();
-        let mut choices: Vec<(MeterKind, Option<String>)> = Vec::new();
-        for kind in [MeterKind::Electricity, MeterKind::Water] {
-            let of_kind: Vec<&Meter> = all.iter().filter(|m| m.kind == kind).collect();
-            if of_kind.is_empty() {
-                continue;
-            }
-            choices.push((kind, None));
-            let stored = self.db.list_groups(kind).unwrap_or_else(|_| {
-                seed::METER_GROUPS.iter().map(|s| (*s).to_string()).collect()
-            });
-            for g in stored {
-                if of_kind.iter().any(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(&g)).unwrap_or(false)) {
-                    if !choices.iter().any(|(k, c)| *k == kind && c.as_deref().map(|x| x.eq_ignore_ascii_case(&g)).unwrap_or(false)) {
-                        choices.push((kind, Some(g)));
-                    }
-                }
-            }
-            for m in &of_kind {
-                if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if !choices.iter().any(|(k, c)| *k == kind && c.as_deref().map(|x| x.eq_ignore_ascii_case(loc)).unwrap_or(false)) {
-                        choices.push((kind, Some(loc.to_string())));
-                    }
-                }
-            }
-            if of_kind.iter().any(|m| m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)) {
-                choices.push((kind, Some(String::new())));
-            }
-        }
-        if choices.is_empty() {
-            return;
-        }
-        let cur = choices.iter().position(|(k, c)| *k == self.group_kind && c == &self.group_filter).unwrap_or(usize::MAX);
-        let next = if cur == usize::MAX { 0 } else { (cur + 1) % choices.len() };
-        let (kind, filter) = choices[next].clone();
-        self.group_kind = kind;
-        self.group_filter = filter;
-        let visible = self.visible_meters();
-        if let Some(id) = visible.first().map(|m| m.id) {
-            if !visible.iter().any(|m| Some(m.id) == self.selected_meter_id) {
-                self.set_meter(id);
-            }
-        } else {
-            self.selected_meter_id = None;
-        }
-        let label = self.group_filter_label();
-        self.toast(format!("Grupo: {label}"), ToastKind::Info);
     }
 
     pub fn cycle_register(&mut self, delta: isize) {
@@ -1077,10 +1091,6 @@ impl App {
         }
         // Global keys.
         match key.code {
-            KeyCode::Char('G') => {
-                self.cycle_group_filter();
-                return;
-            }
             KeyCode::Char('q') => {
                 self.should_quit = true;
                 return;
@@ -1554,7 +1564,10 @@ impl App {
         let fallback_idx = if meters.is_empty() {
             0
         } else {
-            self.selected_meter_index().min(meters.len() - 1)
+            self.selected_meter()
+                .and_then(|sm| meters.iter().position(|m| m.id == sm.id))
+                .unwrap_or(0)
+                .min(meters.len() - 1)
         };
         let meter_idx = auto_meter_id
             .and_then(|id| meters.iter().position(|m| m.id == id))
@@ -1697,7 +1710,12 @@ impl App {
         }
         let meter_idx = assigned_id
             .and_then(|id| meters.iter().position(|m| m.id == id))
-            .unwrap_or_else(|| self.selected_meter_index().min(meters.len() - 1));
+            .unwrap_or_else(|| {
+                self.selected_meter()
+                    .and_then(|sm| meters.iter().position(|m| m.id == sm.id))
+                    .unwrap_or(0)
+                    .min(meters.len() - 1)
+            });
         let ocr = match ocr::ocr_photo_rotated(Path::new(&path), rotation) {
             Ok(r) => r,
             Err(e) => {
@@ -2378,7 +2396,7 @@ impl App {
                 Field::text("Nombre", "", "Ej. CFE Casa, Agua patio"),
                 Field::select("Tipo", &["Electricidad", "Agua"], 0, "Electricidad = kWh, Agua = m³"),
                 Field::text("Serie", "", "Serial del medidor (opcional)"),
-                Field::select("Grupo", &group_refs, group_idx, "Grupo / ubicación del medidor (G filtra por grupo)"),
+                Field::select("Grupo", &group_refs, group_idx, "Grupo / ubicación del medidor"),
                 Field::select(
                     "Medidor",
                     &["digital", "bidirectional", "analog", "mechanical"],
@@ -2979,17 +2997,7 @@ impl App {
                 let notes = trimmed(6);
                 m.notes = if notes.is_empty() { None } else { Some(notes) };
                 self.db.update_meter(&m)?;
-                if m.kind != self.group_kind {
-                    self.group_kind = m.kind;
-                    self.group_filter = None;
-                } else {
-                    let still_visible = match self.group_filter.as_deref() {
-                        None => true,
-                        Some("") => m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
-                        Some(g) => m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
-                    };
-                    if !still_visible { self.group_filter = None; }
-                }
+                self.sync_group_context(&m);
                 self.backup_after_change();
                 Ok(format!("Medidor '{}' actualizado", m.name))
             }
@@ -3440,17 +3448,7 @@ impl App {
                 self.sheet_edit = None;
                 if col == 1 {
                     if let Some(now_m) = self.db.get_meter(meter.id).ok().flatten() {
-                        if now_m.kind != self.group_kind {
-                            self.group_kind = now_m.kind;
-                            self.group_filter = None;
-                        } else {
-                            let still_visible = match self.group_filter.as_deref() {
-                                None => true,
-                                Some("") => now_m.location.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true),
-                                Some(g) => now_m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false),
-                            };
-                            if !still_visible { self.group_filter = None; }
-                        }
+                        self.sync_group_context(&now_m);
                     }
                 }
                 self.backup_after_change();
