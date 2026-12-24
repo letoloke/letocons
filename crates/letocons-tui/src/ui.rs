@@ -313,30 +313,56 @@ fn draw_chart(
             put(frame.buffer_mut(), area, area.x, area.y + row as u16, &s, fg(t, t.muted));
         }
     }
-    // x-axis labels: first, middle and last (when they fit).
+    // x-axis labels: first, last, and as many intermediate dates as fit with spacing.
     let xrow = area.y + chart_h as u16;
     let x0 = area.x + y_w;
     if labels.is_empty() {
         return;
     }
-    let first = clip(&labels[0], chart_w);
-    put(frame.buffer_mut(), area, x0, xrow, &first, fg(t, t.muted));
-    if labels.len() > 1 {
-        let last = clip(&labels[labels.len() - 1], chart_w);
-        let lw = last.width() as u16;
-        if chart_w as u16 >= lw + first.width() as u16 + 2 {
-            put(frame.buffer_mut(), area, area.x + area.width - lw, xrow, &last, fg(t, t.muted));
+    let n = labels.len();
+    let max_w = chart_w.max(1);
+    let translated: Vec<String> = labels.iter().map(|l| i18n::tr(l).trim_end().to_string()).collect();
+    let clipped: Vec<String> = translated.iter().map(|l| clip(l, max_w)).collect();
+    let widths: Vec<usize> = clipped.iter().map(|s| s.width()).collect();
+    let pos_for = |i: usize, w: usize| -> usize {
+        if n <= 1 {
+            0
+        } else {
+            let span = max_w.saturating_sub(w);
+            (i * span + (n - 1) / 2) / (n - 1)
         }
-        if labels.len() > 2 {
-            let mid_label = clip(&labels[labels.len() / 2], chart_w / 3);
-            let mw = mid_label.width() as u16;
-            let mstart = x0 + (chart_w as u16).saturating_sub(mw) / 2;
-            let left_end = x0 + first.width() as u16;
-            let right_start = area.x + area.width - lw;
-            if mstart > left_end + 1 && mstart + mw + 1 < right_start {
-                put(frame.buffer_mut(), area, mstart, xrow, &mid_label, fg(t, t.muted));
+    };
+    let mut shown: Vec<(usize, usize)> = vec![(0, 0)];
+    if n > 1 {
+        let last_i = n - 1;
+        let last_pos = pos_for(last_i, widths[last_i]);
+        let first_w = widths[0];
+        let show_last = last_pos >= first_w + 1 && last_pos + widths[last_i] <= max_w;
+        let mut prev_end = first_w;
+        for i in 1..last_i {
+            let w = widths[i];
+            if w == 0 {
+                continue;
+            }
+            let pos = pos_for(i, w);
+            let fits = if show_last {
+                pos >= prev_end + 1 && pos + w + 1 <= last_pos
+            } else {
+                pos >= prev_end + 1 && pos + w <= max_w
+            };
+            if fits {
+                shown.push((i, pos));
+                prev_end = pos + w;
             }
         }
+        if show_last {
+            shown.push((last_i, last_pos));
+        }
+    }
+    for (i, off) in shown {
+        frame
+            .buffer_mut()
+            .set_string(x0 + off as u16, xrow, &clipped[i], fg(t, t.muted));
     }
 }
 
@@ -776,11 +802,7 @@ impl App {
             frame.render_widget(Paragraph::new(tr_text(msg)).style(fg(&t, t.muted)).alignment(Alignment::Center).wrap(Wrap { trim: true }), ci);
         } else {
             let max_v = vals.iter().filter_map(|v| *v).fold(0.0f64, f64::max).max(0.001);
-            let xlabels = vec![
-                fmt_dm(chart_window_start).to_string(),
-                fmt_dm(chart_window_start + Duration::days(3)).to_string(),
-                fmt_dm(today).to_string(),
-            ];
+            let xlabels: Vec<String> = (0..7).map(|i| fmt_dm(chart_window_start + Duration::days(i))).collect();
             draw_chart(frame, ci, self, &[vals], &xlabels, ChartMode::Bars, nice_max(max_v * 1.05), kind_bar_color(kind));
         }
 
@@ -1014,11 +1036,7 @@ impl App {
             return;
         }
         let max_v = vals.iter().filter_map(|v| *v).fold(0.0f64, f64::max).max(0.001);
-        let labels = vec![
-            fmt_dm(start).to_string(),
-            fmt_dm(start + Duration::days(3)).to_string(),
-            fmt_dm(today).to_string(),
-        ];
+        let labels: Vec<String> = (0..7).map(|i| fmt_dm(start + Duration::days(i))).collect();
         draw_chart(frame, ci, self, &[vals], &labels, ChartMode::Bars, nice_max(max_v * 1.05), kind_bar_color(kind));
     }
 
@@ -1744,7 +1762,7 @@ impl App {
             if n > 0 && !cost.by_day.is_empty() {
                 let vals: Vec<Option<f64>> = (0..n).map(|i| cost.by_day.get(&(c.start + Duration::days(i))).copied()).collect();
                 let max_v = vals.iter().filter_map(|v| *v).fold(0.0f64, f64::max).max(0.01);
-                let labels = vec![fmt_dm(c.start).to_string(), fmt_dm(end).to_string()];
+                let labels: Vec<String> = (0..n).map(|i| fmt_dm(c.start + Duration::days(i))).collect();
                 draw_chart(frame, ci, self, &[vals], &labels, ChartMode::Bars, nice_max(max_v * 1.05), kind_bar_color(meter.kind));
             } else {
                 frame.render_widget(Paragraph::new(tr_text("Sin costos diarios aún en este ciclo.")).style(fg(&t, t.muted)), ci);
