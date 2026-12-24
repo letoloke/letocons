@@ -876,6 +876,7 @@ fun AddReadingDialog(
 fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onReload: () -> Unit) {
     val ctx = LocalContext.current
     val active = data.meters.filter { !it.archived }
+    val scope = rememberCoroutineScope()
 
     // Batch state: idle -> assign (serial -> meter, one photo at a time) -> verify (readings as usual).
     var batch by remember { mutableStateOf<List<Uri>>(emptyList()) }
@@ -888,6 +889,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var photoTaken by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrLoading by remember { mutableStateOf(false) }
+    var rerotating by remember { mutableStateOf(false) }
     var savedCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
@@ -905,6 +907,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         photoTaken = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
+        rerotating = false
         notice = null
     }
 
@@ -954,6 +957,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         photoTaken = emptyMap()
         ocrErrors = emptyMap()
         savedCount = 0
+        rerotating = false
         notice = if (done > 0) "Lote detenido: $done lectura(s) guardadas; el resto se canceló." else "Lote cancelado; no se guardó ninguna lectura."
         if (done > 0) onReload()
     }
@@ -988,6 +992,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 photoTaken = emptyMap()
                 ocrErrors = emptyMap()
                 savedCount = 0
+                rerotating = false
                 notice = "Lote completado: $saved/$total lecturas guardadas y verificadas."
                 onReload()
                 Toast.makeText(ctx, "Lote completado: $saved/$total lecturas guardadas", Toast.LENGTH_SHORT).show()
@@ -1082,6 +1087,32 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 assignedMeterId = assigned[index],
                                 photoTakenAt = photoTaken[index]?.takeIf { it.isNotBlank() },
                                 focus = ocrFocus[index] ?: PhotoFocus(0.5f, 0.62f, 2f),
+                                rerotating = rerotating,
+                                onRotate = {
+                                    if (!rerotating) {
+                                        val idx = index
+                                        val nextRot = ((ocrRotations[idx] ?: 0) + 90) % 360
+                                        rerotating = true
+                                        // Rotate the preview immediately, then OCR the already-rotated image
+                                        // and re-center/zoom on the reading digits.
+                                        ocrRotations = ocrRotations + (idx to nextRot)
+                                        ocrFocus = ocrFocus + (idx to PhotoFocus(0.5f, 0.62f, 2f))
+                                        scope.launch {
+                                            try {
+                                                val outcome = recognizeRotatedText(ctx, uri, nextRot)
+                                                ocrTexts = ocrTexts + (idx to outcome.text)
+                                                ocrRotations = ocrRotations + (idx to outcome.rotation)
+                                                ocrFocus = ocrFocus + (idx to outcome.focus)
+                                                ocrErrors = ocrErrors - idx
+                                            } catch (e: Exception) {
+                                                ocrTexts = ocrTexts + (idx to "")
+                                                ocrErrors = ocrErrors + (idx to (e.message ?: "error"))
+                                            } finally {
+                                                rerotating = false
+                                            }
+                                        }
+                                    }
+                                },
                                 onSave = { m, r, d, v, note, topValue, topDigits -> saveCurrent(m, r, d, v, note, topValue, topDigits) },
                                 onCancel = { cancelBatch() },
                             )
@@ -1225,6 +1256,52 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
         if (texts.isEmpty() && bestText.isNotBlank()) texts.add(bestText)
         val focus = readingFocus(fullResult, upright.width, upright.height) ?: PhotoFocus(0.5f, 0.62f, 2f)
         return OcrOutcome(texts.joinToString("\n"), bestRot, focus)
+    } finally {
+        try { recognizer.close() } catch (_: Exception) {}
+    }
+}
+
+/** Re-run reading OCR on the photo already rotated clockwise by `rotationDegrees` (manual 90° steps). */
+private suspend fun recognizeRotatedText(ctx: Context, uri: Uri, rotationDegrees: Int): OcrOutcome {
+    val rot = ((rotationDegrees % 360) + 360) % 360
+    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    try {
+        val base = withContext(Dispatchers.IO) { loadNormalizedBitmap(ctx, uri) }
+        if (base == null || base.width <= 50 || base.height <= 50) return OcrOutcome("", rot, PhotoFocus(0.5f, 0.62f, 2f))
+        val upright = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, rot) }
+
+        suspend fun bandText(y0f: Float, y1f: Float, targetW: Int): String {
+            return withContext(Dispatchers.IO) {
+                try {
+                    val y0 = (upright.height * y0f).toInt().coerceIn(0, upright.height - 1)
+                    val y1 = (upright.height * y1f).toInt().coerceIn(y0 + 1, upright.height)
+                    val crop = android.graphics.Bitmap.createBitmap(upright, 0, y0, upright.width, y1 - y0)
+                    val scale = (targetW.toFloat() / crop.width).coerceIn(1f, 3f)
+                    val scaled = if (scale > 1.01f) android.graphics.Bitmap.createScaledBitmap(
+                        crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
+                    ) else crop
+                    recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult().text
+                } catch (_: Exception) { "" }
+            }
+        }
+
+        val texts = ArrayList<String>()
+        val fullResult = withContext(Dispatchers.IO) {
+            try { recognizer.process(InputImage.fromBitmap(upright, 0)).awaitResult() } catch (_: Exception) { null }
+        }
+        val full = fullResult?.text ?: ""
+        if (full.isNotBlank()) texts.add(full)
+        val passes = listOf(
+            Triple(0.00f, 0.66f, 2400),
+            Triple(0.06f, 0.42f, 2800),
+            Triple(0.20f, 0.55f, 2800),
+        )
+        for ((y0, y1, w) in passes) {
+            val t = bandText(y0, y1, w)
+            if (t.isNotBlank()) texts.add(t)
+        }
+        val focus = readingFocus(fullResult, upright.width, upright.height) ?: PhotoFocus(0.5f, 0.62f, 2f)
+        return OcrOutcome(texts.joinToString("\n"), rot, focus)
     } finally {
         try { recognizer.close() } catch (_: Exception) {}
     }
@@ -1558,6 +1635,8 @@ private fun BatchVerifyStep(
     assignedMeterId: Long?,
     photoTakenAt: String? = null,
     focus: PhotoFocus,
+    rerotating: Boolean = false,
+    onRotate: (() -> Unit)? = null,
     onSave: (Meter, Register, LocalDate, Double, String, Double?, String?) -> String?,
     onCancel: () -> Unit,
 ) {
@@ -1590,7 +1669,21 @@ private fun BatchVerifyStep(
 
     val reviewPreviewH = (LocalConfiguration.current.screenHeightDp * 0.47f).dp
     Column(Modifier.fillMaxWidth()) {
-        PhotoPreview(uri, rotation, Modifier.fillMaxWidth().height(reviewPreviewH), focus)
+        Box(Modifier.fillMaxWidth().height(reviewPreviewH)) {
+            PhotoPreview(uri, rotation, Modifier.fillMaxSize(), focus)
+            if (onRotate != null) {
+                Box(
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SurfaceCol.copy(alpha = 0.9f))
+                        .border(1.dp, Accent, RoundedCornerShape(8.dp))
+                        .clickable(enabled = !rerotating) { onRotate() }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Mono(if (rerotating) "…" else "⟳ 90°", color = if (rerotating) Muted else Accent, size = 14, bold = true)
+                }
+            }
+        }
         Spacer(Modifier.height(4.dp))
         Mono("Foto ${index + 1}/$total" + (if (rotation != 0) " · rotada ${rotation}°" else "") + " · ${formMeter?.name ?: "sin medidor"} · ${formReg?.name ?: "sin registro"} · zoom ${"%.1f".format(focus.zoom)}× (pellizca/arrastra)", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Captura el valor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
