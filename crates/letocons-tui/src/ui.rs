@@ -417,12 +417,12 @@ impl App {
         }
         frame.render_widget(Paragraph::new(tr_text(Line::from(tabs))).style(Style::default().bg(t.bg)), tab_row);
 
-        let footer_h = 1u16;
+        let footer_h = 2u16;
         let main = Rect {
             x: area.x,
             y: area.y + 2,
             width: area.width,
-            height: area.height.saturating_sub(3),
+            height: area.height.saturating_sub(2 + footer_h),
         };
         match self.screen {
             Screen::Dashboard => self.draw_dashboard(frame, main),
@@ -435,10 +435,20 @@ impl App {
             Screen::Import => self.draw_import(frame, main),
             Screen::Settings => self.draw_settings(frame, main),
         }
-        // Footer: hints left, toast right.
-        let footer = Rect { x: area.x, y: area.y + area.height - footer_h, width: area.width, height: footer_h };
+        // Footer: two wrapped hint lines, toast on the bottom-right.
+        let footer = Rect {
+            x: area.x,
+            y: area.y + area.height.saturating_sub(footer_h),
+            width: area.width,
+            height: footer_h.min(area.height),
+        };
         let hints = if self.overlay.is_some() { String::new() } else { self.footer_hints() };
-        put(frame.buffer_mut(), footer, footer.x, footer.y, &hints, fg(&t, t.muted));
+        if !hints.is_empty() && footer.height > 0 {
+            let p = Paragraph::new(tr_text(hints))
+                .style(Style::default().bg(t.bg).fg(t.muted))
+                .wrap(Wrap { trim: true });
+            frame.render_widget(p, footer);
+        }
         if let Some(toast) = self.active_toast() {
             let color = match toast.kind {
                 ToastKind::Info => t.highlight,
@@ -449,7 +459,8 @@ impl App {
             let text = clip(&toast.text, area.width.saturating_sub(4) as usize);
             let tw = text.width() as u16 + 2;
             let x = area.x + area.width.saturating_sub(tw + 1);
-            put(frame.buffer_mut(), footer, x, footer.y, &format!(" {text} "), Style::default().fg(color).bg(t.sel_bg).add_modifier(Modifier::BOLD));
+            let toast_y = footer.y + footer.height.saturating_sub(1);
+            put(frame.buffer_mut(), footer, x, toast_y, &format!(" {text} "), Style::default().fg(color).bg(t.sel_bg).add_modifier(Modifier::BOLD));
         }
         if let Some(overlay) = &self.overlay {
             self.draw_overlay(frame, area, overlay);
@@ -480,20 +491,14 @@ impl App {
 
     // ================================================================ DASHBOARD
 
-    fn draw_dashboard(&mut self, frame: &mut Frame, area: Rect) {
-        let t = self.theme().clone();
-        let meters = self.visible_meters();
-        let sel_idx = self.selected_meter_index();
-        let left_w = if area.width >= 120 { 36 } else { 30 };
-        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
-        // Meter list.
-        let list_area = cols[0];
-        let block = panel(format!("Medidores · {} · {}", self.group_filter_label(), meters.len()), &t, true);
-        let li = inner(list_area);
-        frame.render_widget(block, list_area);
+    /// Shared left-hand meter list used by Resumen, Gráficas and Historial.
+    fn draw_meter_list_panel(&mut self, frame: &mut Frame, area: Rect, t: &Theme, meters: &[Meter], sel_idx: usize) {
+        let block = panel(format!("Medidores · {} · {}", self.group_filter_label(), meters.len()), t, true);
+        let li = inner(area);
+        frame.render_widget(block, area);
         self.meter_hits.clear();
         if meters.is_empty() {
-            let p = Paragraph::new(tr_text("Sin medidores.\nVe a Medidores (4) y pulsa a.")).style(fg(&t, t.muted));
+            let p = Paragraph::new(tr_text("Sin medidores.\nVe a Medidores (4) y pulsa a.")).style(fg(t, t.muted));
             frame.render_widget(p, li);
         } else {
             let visible = li.height as usize;
@@ -501,7 +506,7 @@ impl App {
             for (row, (i, m)) in meters.iter().enumerate().skip(offset).take(visible).enumerate() {
                 let y = li.y + row as u16;
                 let selected = i == sel_idx;
-                let style = if selected { sel_style(&t) } else { fg(&t, t.fg) };
+                let style = if selected { sel_style(t) } else { fg(t, t.fg) };
                 let base = if selected { Style::default().bg(t.sel_bg) } else { Style::default().bg(t.bg) };
                 frame.buffer_mut().set_string(li.x, y, " ".repeat(li.width as usize), base);
                 let dot_color = if m.kind == MeterKind::Water { t.series[1] } else { t.series[0] };
@@ -518,13 +523,22 @@ impl App {
                         let right = format!("{} · {}", fmt_num(v, decimals_for(m.kind)), fmt_dm(d));
                         let rw = right.width() as u16;
                         if li.x + 2 + name.width() as u16 + 2 + rw <= li.x + li.width {
-                            put(frame.buffer_mut(), li, li.x + li.width - rw, y, &right, fg(&t, if selected { t.sel_fg } else { t.muted }));
+                            put(frame.buffer_mut(), li, li.x + li.width - rw, y, &right, fg(t, if selected { t.sel_fg } else { t.muted }));
                         }
                     }
                 }
                 self.meter_hits.push((y, li.x, li.x + li.width - 1, m.id));
             }
         }
+    }
+
+    fn draw_dashboard(&mut self, frame: &mut Frame, area: Rect) {
+        let t = self.theme().clone();
+        let meters = self.visible_meters();
+        let sel_idx = self.selected_meter_index();
+        let left_w = if area.width >= 120 { 36 } else { 30 };
+        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
+        self.draw_meter_list_panel(frame, cols[0], &t, &meters, sel_idx);
         // Right side: combined group view or single selected meter.
         if self.dashboard_group_view {
             self.draw_dashboard_group(frame, cols[1], &t);
@@ -958,6 +972,12 @@ impl App {
 
     fn draw_charts(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
+        let meters = self.visible_meters();
+        let sel_idx = self.selected_meter_index();
+        let left_w = if area.width >= 120 { 36 } else { 30 };
+        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
+        self.draw_meter_list_panel(frame, cols[0], &t, &meters, sel_idx);
+        let area = cols[1];
         let Some(meter) = self.selected_meter() else { return };
         let regs = self.db.list_registers(meter.id).unwrap_or_default();
         if regs.is_empty() {
@@ -1242,6 +1262,12 @@ impl App {
 
     fn draw_history(&mut self, frame: &mut Frame, area: Rect) {
         let t = self.theme().clone();
+        let meters = self.visible_meters();
+        let sel_idx = self.selected_meter_index();
+        let left_w = if area.width >= 120 { 36 } else { 30 };
+        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Length(left_w), Constraint::Min(40)]).split(area);
+        self.draw_meter_list_panel(frame, cols[0], &t, &meters, sel_idx);
+        let area = cols[1];
         if self.history_sheet {
             self.draw_history_sheet(frame, area, &t);
             return;
