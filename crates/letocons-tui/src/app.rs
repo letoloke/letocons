@@ -441,11 +441,26 @@ impl App {
         }
         // Housekeeping: remove audit photos older than 90 days.
         let purged = app.purge_photos_internal(&Utc::now().to_rfc3339());
-        if purged > 0 {
+        let mut daily_done = false;
+        if app.config.daily_backup {
+            match app.run_daily_backup_if_due() {
+                Ok(true) => {
+                    daily_done = true;
+                    app.toast("Respaldo diario automático creado", ToastKind::Ok);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    app.toast(format!("No se pudo crear el respaldo diario: {e}"), ToastKind::Err);
+                }
+            }
+        }
+        if purged > 0 && !daily_done {
             let _ = app.backup_db();
         }
         if seeded_now {
-            let _ = app.backup_db();
+            if !daily_done {
+                let _ = app.backup_db();
+            }
             app.toast("Datos de demostración cargados: 4 medidores", ToastKind::Ok);
         }
         app.notify_pending();
@@ -777,6 +792,37 @@ impl App {
     fn backup_after_change(&mut self) {
         if let Err(e) = self.backup_db() {
             self.toast(format!("No se pudo respaldar: {e}"), ToastKind::Err);
+        }
+    }
+
+    /// Automatic daily backup on app open: at most once per local calendar day, save a full
+    /// SQLite snapshot and mirror all local audit photos into the configured backup folder.
+    /// Returns Ok(true) when a new backup was created, Ok(false) if already done today.
+    pub fn run_daily_backup_if_due(&self) -> anyhow::Result<bool> {
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        if self.db.get_meta("last_daily_backup")?.as_deref() == Some(today.as_str()) {
+            return Ok(false);
+        }
+        self.backup_db()?;
+        self.mirror_photos_to_backup()?;
+        self.db.set_meta("last_daily_backup", &today)?;
+        Ok(true)
+    }
+
+    pub fn toggle_daily_backup(&mut self) {
+        self.config.daily_backup = !self.config.daily_backup;
+        if let Err(e) = save_config(&self.paths.config_path, &self.config) {
+            self.toast(format!("No se pudo guardar la configuración: {e}"), ToastKind::Err);
+            return;
+        }
+        if self.config.daily_backup {
+            match self.run_daily_backup_if_due() {
+                Ok(true) => self.toast("Respaldo diario automático activado · respaldo diario creado", ToastKind::Ok),
+                Ok(false) => self.toast("Respaldo diario automático: activado", ToastKind::Info),
+                Err(e) => self.toast(format!("No se pudo crear el respaldo diario: {e}"), ToastKind::Err),
+            }
+        } else {
+            self.toast("Respaldo diario automático: desactivado", ToastKind::Info);
         }
     }
 
@@ -1139,6 +1185,7 @@ impl App {
             },
             Screen::Settings => match key.code {
                 KeyCode::Char('l') => self.toggle_language(),
+                KeyCode::Char('d') => self.toggle_daily_backup(),
                 KeyCode::Char('g') => {
                     self.group_sel = 0;
                     self.overlay = Some(Overlay::Groups);

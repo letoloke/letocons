@@ -79,7 +79,7 @@ Keys (also in `?` inside the app):
 | 6 Metas | `↑`/`↓` choose · `a` new target, `e` edit, `d` delete · alerts at 90% and 100% |
 | 7 Fotos | drag one or more photos/folder into the terminal or paste paths → `Enter` starts the batch · per photo: verify serial/meter (`←`/`→`, `Enter`) · then verify each reading as usual · `Alt+Enter` new input line · `o`/`Ctrl+O` opens the photo |
 | 8 Importar | drag/paste a CSV/TSV/XLSX/XLS/ODS path → `Enter` previews → `Enter`/`y` applies |
-| 9 Ajustes | `b` backup folder · `k` snapshots kept · `t` notifications · `l` language (Español/English) · `c` backup now · `p` purge old photos · `e` export CSV · `z` export bundle · `i` import bundle |
+| 9 Ajustes | `b` backup folder · `k` snapshots kept · `t` notifications · `d` daily automatic backup on open · `l` language (Español/English) · `c` backup now · `p` purge old photos · `e` export CSV · `z` export bundle · `i` import bundle |
 
 ### Batch photos, serial identification and reading confirmation
 
@@ -195,7 +195,8 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 ### Backups and photo retention
 
-- After every confirmed change the SQLite database is snapshotted with `VACUUM INTO` into the backup folder (default `<data>/backups`, change with `Ajustes → b`). The newest `backup_keep` snapshots are kept (default 120, `k`).
+- **Automatic daily backup on app open:** when `daily_backup = true` in `config.toml` (default), every time the TUI opens it checks the local date and — at most once per day — creates a complete backup in the user-specified backup folder: a fresh SQLite snapshot (`VACUUM INTO`) plus a mirror of all local audit photos in `<backup_dir>/photos`. The last backed-up date is stored in DB meta (`last_daily_backup`), so reopening the app the same day does not duplicate the snapshot. Toggle it in **Ajustes (9) → `d`**; choose the destination folder with **`b`** (`backup_dir` in `config.toml`). The snapshot/photo retention rules below still apply.
+- After every confirmed change the SQLite database is also snapshotted with `VACUUM INTO` into the backup folder (default `<data>/backups`, change with `Ajustes → b`). The newest `backup_keep` snapshots are kept (default 120, `k`).
 - New audit photos are mirrored once into `<backup>/photos`.
 - Photos older than 90 days are deleted from `<data>/photos` and `<backup>/photos`; the reading stays and loses the photo reference. Purge runs at startup, after photo confirmations and from `Ajustes → p` / `letocons purge-photos`.
 - The backup folder can be any directory the user chooses; it is not a substitute for an off-machine backup.
@@ -212,7 +213,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.6.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.3.7.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 

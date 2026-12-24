@@ -13,6 +13,10 @@ pub struct Config {
     pub backup_keep: usize,
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// Create a full daily backup (SQLite snapshot + all local photos) when the app opens,
+    /// at most once per calendar day.
+    #[serde(default = "default_true")]
+    pub daily_backup: bool,
     /// UI language: "es" (default) or "en".
     #[serde(default = "default_language")]
     pub language: String,
@@ -34,6 +38,7 @@ impl Default for Config {
             backup_dir: None,
             backup_keep: default_keep(),
             notifications: true,
+            daily_backup: true,
             language: default_language(),
         }
     }

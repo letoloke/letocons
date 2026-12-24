@@ -474,7 +474,7 @@ impl App {
             Screen::Targets => " ↑↓ elegir · a nueva meta · e editar · d borrar · ? ayuda".into(),
             Screen::Photos => " Arrastra varias fotos o una carpeta · Alt+Enter otra línea · Enter analizar lote · Esc volver · Ctrl+U limpiar".into(),
             Screen::Import => " Pega/arrastra CSV/Excel y Enter para previsualizar · Esc volver · Ctrl+U limpiar".into(),
-            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
+            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · d respaldo diario · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
         }
     }
 
@@ -1907,7 +1907,7 @@ impl App {
         let m_count = self.meters().len();
         let r_count = self.db.list_all_readings().unwrap_or_default().len();
         let p_count = self.db.list_photos().unwrap_or_default().len();
-        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(12), Constraint::Min(8)]).split(i);
+        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(13), Constraint::Min(8)]).split(i);
         let kv = |k: &str, v: String| -> Line<'static> {
             Line::from(vec![Span::styled(format!("  {:<26}", k), fg(&t, t.muted)), Span::styled(v, fg(&t, t.fg))])
         };
@@ -1925,6 +1925,7 @@ impl App {
                 Span::styled(format!("  (cambia con b)"), fg(&t, t.muted)),
             ]),
             kv("Snapshots", format!("{} guardados · se conservan {} (k)  [c respaldar ahora]", self.fmt_backup_count(), if self.config.backup_keep == 0 { "todos".into() } else { self.config.backup_keep.to_string() })),
+            kv("Respaldo diario", format!("{}  (d cambia) · último: {}", if self.config.daily_backup { "activado" } else { "desactivado" }, self.db.get_meta("last_daily_backup").ok().flatten().unwrap_or_else(|| "—".into()))),
             kv("Avisos de escritorio", format!("{}  (t cambia)  ·  faltantes, metas y saltos anómalos", if self.config.notifications { "activados" } else { "desactivados" })),
             kv("Idioma", format!("{}  (l cambia: Español / English)", crate::i18n::language_display())),
             kv("Retención de fotos", format!("90 días · purgar ahora con p  ({} en archivo)", p_count)),
@@ -1933,6 +1934,7 @@ impl App {
         let actions = vec![
             Line::from(Span::styled("Acciones e intercambio", bold(&t, t.accent))),
             Line::from(Span::styled("  c  Crear un respaldo ahora (snapshot SQLite + fotos nuevas)", fg(&t, t.fg))),
+            Line::from(Span::styled("  d  Respaldo diario automático: al abrir la app (una vez al día) guarda snapshot SQLite + todas las fotos en la carpeta de respaldo", fg(&t, t.fg))),
             Line::from(Span::styled("  e  Exportar todas las lecturas a CSV", fg(&t, t.fg))),
             Line::from(Span::styled("  z  Exportar paquete .letocons.zip para Android (medidores, lecturas, tarifas, metas, fotos)", fg(&t, t.fg))),
             Line::from(Span::styled("  i  Importar paquete .letocons.zip desde Android (previsualiza antes de aplicar)", fg(&t, t.fg))),
@@ -2302,7 +2304,7 @@ impl App {
                 "  Paso 2: con todos los medidores asignados verifica cada lectura como siempre (valor, registro, fecha) → Enter guarda y avanza",
                 "  Alt+Enter añade otra línea de ruta · Ctrl+U limpia · Esc cancela el lote (las lecturas ya guardadas se conservan)",
                 "Importar: ruta CSV/Excel → Enter → previsualiza → Enter/y aplica",
-                "Ajustes: b carpeta respaldo · k conservar · t notificaciones · c respaldar · g grupos",
+                "Ajustes: b carpeta respaldo · k conservar · t notificaciones · d respaldo diario · c respaldar · g grupos",
                 "         e exportar CSV · z exportar paquete Android · i importar paquete · p purgar fotos · l idioma",
             ]),
             ("Cálculos", &[
