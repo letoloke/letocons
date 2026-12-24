@@ -3,6 +3,8 @@ package com.letobank.letocons
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 import java.time.LocalDate
 
@@ -168,11 +170,11 @@ class LogicTest {
         val m1 = Store.addMeter(data, "Medidor A", "electricity", null, null, "digital", 0, null)
         val m2 = Store.addMeter(data, "Medidor B", "water", null, firstPreset, "mechanical", 3, null)
         val m3 = Store.addMeter(data, "Medidor C", "electricity", null, "Grupo propio", "digital", 0, null)
-        val opts = meterGroupOptions(data.meters)
+        val opts = meterGroupOptions(data)
         assertEquals(UNGROUPED, opts.first())
         assertTrue(opts.contains(firstPreset))
         assertTrue(opts.contains("Grupo propio"))
-        val activeGroups = orderedActiveGroups(data.meters)
+        val activeGroups = orderedActiveGroups(data.meters, data.groups)
         assertEquals(listOf(firstPreset, "Grupo propio", UNGROUPED), activeGroups)
         assertEquals(firstPreset, groupName(m2))
         assertEquals(UNGROUPED, groupName(m1))
@@ -191,5 +193,23 @@ class LogicTest {
         assertEquals(null, photo.meterId)
         assertEquals(null, photo.registerId)
         assertEquals(null, photo.readingDate)
+    }
+
+    @Test fun groupCrudRenamesAndUnassignsMeters() {
+        val data = AppData(groups = mutableListOf("Casa", "Oficina"))
+        val m1 = Store.addMeter(data, "Medidor A", "electricity", null, "Casa", "digital", 0, null)
+        val m2 = Store.addMeter(data, "Medidor B", "water", null, "Oficina", "mechanical", 3, null)
+        assertEquals("Ya existe un grupo con ese nombre", addGroup(data, "casa"))
+        assertNull(addGroup(data, "  Jardín  "))
+        assertTrue(data.groups.contains("Jardín"))
+        assertNull(renameGroup(data, "Casa", "Casa Nueva"))
+        assertEquals("Casa Nueva", m1.location)
+        assertTrue(data.groups.contains("Casa Nueva") && !data.groups.contains("Casa"))
+        assertEquals("Oficina", m2.location)
+        assertEquals("Ya existe un grupo con ese nombre", renameGroup(data, "Oficina", "Casa Nueva"))
+        deleteGroup(data, "Casa Nueva")
+        assertFalse(data.groups.contains("Casa Nueva"))
+        assertNull(m1.location)
+        assertEquals("Oficina", m2.location)
     }
 }

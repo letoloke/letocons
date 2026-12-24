@@ -402,3 +402,33 @@ fn chart_smoke() {
     assert_eq!(heat_level(0.1, 10.0), 1);
     assert_eq!(heat_level(10.0, 10.0), 4);
 }
+
+#[test]
+fn groups_crud_and_bundle_roundtrip() {
+    let db = Db::open_in_memory().unwrap();
+    let mut groups = db.list_groups().unwrap();
+    assert!(!groups.is_empty());
+    let custom = "Grupo Prueba";
+    let groups2 = db.add_group(custom).unwrap();
+    assert!(groups2.iter().any(|g| g == custom));
+    let mid = db
+        .add_meter("Medidor Grupo", MeterKind::Electricity, Some("DEMO-GRP"), Some(custom), "digital", 0, None)
+        .unwrap();
+    groups = db.rename_group(custom, "Grupo Renombrado").unwrap();
+    assert!(groups.iter().any(|g| g == "Grupo Renombrado"));
+    assert!(!groups.iter().any(|g| g == custom));
+    let m = db.get_meter(mid).unwrap().unwrap();
+    assert_eq!(m.location.as_deref(), Some("Grupo Renombrado"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let zpath = dir.path().join("groups.letocons.zip");
+    export_bundle(&db, dir.path(), &zpath, None).unwrap();
+    let db2 = Db::open_in_memory().unwrap();
+    import_bundle(&db2, dir.path(), &zpath, false).unwrap();
+    assert!(db2.list_groups().unwrap().iter().any(|g| g == "Grupo Renombrado"));
+    assert!(db2.list_meters(false).unwrap().iter().any(|x| x.location.as_deref() == Some("Grupo Renombrado")));
+
+    let left = db.delete_group("Grupo Renombrado").unwrap();
+    assert!(!left.iter().any(|g| g == "Grupo Renombrado"));
+    assert_eq!(db.get_meter(mid).unwrap().unwrap().location, None);
+}

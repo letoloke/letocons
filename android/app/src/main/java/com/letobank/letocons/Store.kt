@@ -111,6 +111,7 @@ data class AppData(
     var meters: MutableList<Meter> = mutableListOf(),
     var photos: MutableList<PhotoAsset> = mutableListOf(),
     var nextId: Long = 1,
+    var groups: MutableList<String> = mutableListOf(),
 )
 
 data class ImportReport(
@@ -188,6 +189,7 @@ object Store {
         val data = AppData()
         try {
             ctx.assets.open("seed.letocons.zip").use { importBundle(ctx, data, it, "seed.letocons.zip") }
+            if (data.groups.isEmpty()) data.groups = initialGroups(data)
             purgeExpired(ctx, data)
             save(ctx, data)
         } catch (_: Exception) {
@@ -298,6 +300,7 @@ object Store {
         m.registers.add(reg)
         m.tariff = defaultTariff(kind)
         data.meters.add(m)
+        ensureGroup(data, m.location)
         return m
     }
 
@@ -380,6 +383,9 @@ object Store {
     private fun appDataToJson(data: AppData): JSONObject {
         val root = JSONObject()
         root.put("nextId", data.nextId)
+        val groups = JSONArray()
+        for (g in normalizeGroupList(data.groups)) groups.put(g)
+        root.put("groups", groups)
         val meters = JSONArray()
         for (m in data.meters) meters.put(meterToJson(m, data))
         root.put("meters", meters)
@@ -395,6 +401,15 @@ object Store {
         for (i in 0 until meters.length()) data.meters.add(meterFromJson(meters.getJSONObject(i)))
         val photos = root.optJSONArray("photos") ?: JSONArray()
         for (i in 0 until photos.length()) data.photos.add(photoFromJson(photos.getJSONObject(i)))
+        val savedGroups = root.optJSONArray("groups")
+        if (savedGroups != null) {
+            val items = ArrayList<String>()
+            for (i in 0 until savedGroups.length()) items.add(savedGroups.optString(i))
+            data.groups = normalizeGroupList(items)
+            for (m in data.meters) ensureGroup(data, m.location)
+        } else {
+            data.groups = initialGroups(data)
+        }
         if (data.nextId <= 1) data.nextId = (data.meters.flatMap { m -> listOf(m.id) + m.registers.flatMap { r -> listOf(r.id) + r.readings.map { it.id } } } + data.photos.map { it.id }).maxOrNull() ?: 1
         return data
     }
@@ -568,6 +583,8 @@ object Store {
     fun buildBundle(data: AppData): JSONObject {
         val root = JSONObject()
         root.put("format", "letocons-bundle").put("version", 1).put("exported_at", nowIso())
+        val groups = JSONArray(); for (g in normalizeGroupList(data.groups)) groups.put(g)
+        root.put("groups", groups)
         val meters = JSONArray(); for (m in data.meters) meters.put(bundleMeterToJson(m)); root.put("meters", meters)
         val photos = JSONArray(); for (p in data.photos) photos.put(bundlePhotoToJson(p, data)); root.put("photos", photos)
         return root
@@ -607,6 +624,12 @@ object Store {
         if (bundle.optString("format") != "letocons-bundle") throw IllegalStateException("No es un paquete letocons")
         val report = ImportReport(sourceName = sourceName)
         val photosDir = photosDir(ctx)
+        val incomingGroups = bundle.optJSONArray("groups")
+        if (incomingGroups != null) {
+            val items = ArrayList<String>()
+            for (i in 0 until incomingGroups.length()) items.add(incomingGroups.optString(i))
+            data.groups = normalizeGroupList(items)
+        }
 
         val bms = bundle.optJSONArray("meters") ?: JSONArray()
         for (i in 0 until bms.length()) {
@@ -762,6 +785,11 @@ object Store {
             }
         }
         data.meters.sortBy { it.sortOrder }
+        if (data.groups.isEmpty() && data.meters.isNotEmpty()) {
+            data.groups = initialGroups(data)
+        } else {
+            for (m in data.meters) ensureGroup(data, m.location)
+        }
         return report
     }
 }

@@ -173,6 +173,136 @@ impl Db {
         Ok(())
     }
 
+    // ---------------------------------------------------------------- meter groups
+
+    fn clean_group_list(items: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in items {
+            let name = raw.trim();
+            if name.is_empty() || name.eq_ignore_ascii_case("sin grupo") || name.eq_ignore_ascii_case("ungrouped") {
+                continue;
+            }
+            if !out.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    /// Ordered list of editable meter groups/locations. On first use it is initialized from the
+    /// preset list plus any locations already stored on meters.
+    pub fn list_groups(&self) -> Result<Vec<String>> {
+        if let Some(raw) = self.get_meta("groups")? {
+            if let Ok(v) = serde_json::from_str::<Vec<String>>(&raw) {
+                return Ok(Self::clean_group_list(v));
+            }
+        }
+        let mut init: Vec<String> = crate::seed::METER_GROUPS.iter().map(|s| s.to_string()).collect();
+        for m in self.list_meters(true)? {
+            if let Some(loc) = m.location {
+                let t = loc.trim();
+                if !t.is_empty() && !init.iter().any(|g| g.eq_ignore_ascii_case(t)) {
+                    init.push(t.to_string());
+                }
+            }
+        }
+        self.save_groups(&init)
+    }
+
+    pub fn save_groups(&self, groups: &[String]) -> Result<Vec<String>> {
+        let clean = Self::clean_group_list(groups.iter().cloned());
+        self.set_meta("groups", &serde_json::to_string(&clean)?)?;
+        Ok(clean)
+    }
+
+    pub fn ensure_group(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("sin grupo") || name.eq_ignore_ascii_case("ungrouped") {
+            return Ok(());
+        }
+        let mut groups = self.list_groups()?;
+        if !groups.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+            groups.push(name.to_string());
+            self.save_groups(&groups)?;
+        }
+        Ok(())
+    }
+
+    /// Add a new empty group. Returns the updated ordered list.
+    pub fn add_group(&self, name: &str) -> Result<Vec<String>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CoreError::Invalid("el nombre del grupo es obligatorio".into()));
+        }
+        if name.eq_ignore_ascii_case("sin grupo") || name.eq_ignore_ascii_case("ungrouped") {
+            return Err(CoreError::Invalid("ese nombre de grupo está reservado".into()));
+        }
+        let mut groups = self.list_groups()?;
+        if groups.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+            return Err(CoreError::Invalid("ya existe un grupo con ese nombre".into()));
+        }
+        groups.push(name.to_string());
+        self.save_groups(&groups)
+    }
+
+    /// Rename a group and update every meter currently assigned to it.
+    pub fn rename_group(&self, old: &str, new: &str) -> Result<Vec<String>> {
+        let old = old.trim();
+        let new = new.trim();
+        if new.is_empty() {
+            return Err(CoreError::Invalid("el nombre del grupo es obligatorio".into()));
+        }
+        if new.eq_ignore_ascii_case("sin grupo") || new.eq_ignore_ascii_case("ungrouped") {
+            return Err(CoreError::Invalid("ese nombre de grupo está reservado".into()));
+        }
+        let mut groups = self.list_groups()?;
+        let Some(pos) = groups.iter().position(|g| g.eq_ignore_ascii_case(old)) else {
+            return Err(CoreError::Invalid("grupo no encontrado".into()));
+        };
+        if groups.iter().enumerate().any(|(i, g)| i != pos && g.eq_ignore_ascii_case(new)) {
+            return Err(CoreError::Invalid("ya existe un grupo con ese nombre".into()));
+        }
+        groups[pos] = new.to_string();
+        let saved = self.save_groups(&groups)?;
+        let now = now_iso();
+        let ms = self.list_meters(true)?;
+        for mut m in ms {
+            let matches = m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(old)).unwrap_or(false);
+            if matches {
+                m.location = Some(new.to_string());
+                self.conn.execute(
+                    "UPDATE meters SET location=?1, updated_at=?2 WHERE id=?3",
+                    params![m.location, now, m.id],
+                )?;
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Delete a group; meters assigned to it become ungrouped (`location = NULL`).
+    pub fn delete_group(&self, name: &str) -> Result<Vec<String>> {
+        let name = name.trim();
+        let mut groups = self.list_groups()?;
+        let before = groups.len();
+        groups.retain(|g| !g.eq_ignore_ascii_case(name));
+        if groups.len() == before {
+            return Err(CoreError::Invalid("grupo no encontrado".into()));
+        }
+        let saved = self.save_groups(&groups)?;
+        let now = now_iso();
+        let ms = self.list_meters(true)?;
+        for m in ms {
+            let matches = m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(name)).unwrap_or(false);
+            if matches {
+                self.conn.execute(
+                    "UPDATE meters SET location=NULL, updated_at=?1 WHERE id=?2",
+                    params![now, m.id],
+                )?;
+            }
+        }
+        Ok(saved)
+    }
+
     /// Snapshot the database to `dest`, creating parent directories. Uses VACUUM INTO, which is
     /// transactionally consistent even while WAL mode is active.
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
@@ -246,6 +376,9 @@ impl Db {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
             params![name, kind.as_str(), serial, location, meter_type, reading_decimals, notes, order, now],
         )?;
+        if let Some(loc) = location {
+            self.ensure_group(loc)?;
+        }
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -269,6 +402,9 @@ impl Db {
                 m.id
             ],
         )?;
+        if let Some(loc) = m.location.as_deref() {
+            self.ensure_group(loc)?;
+        }
         Ok(())
     }
 

@@ -908,27 +908,96 @@ val METER_GROUPS = listOf("Casa", "Oficina", "Local", "Jardín")
 
 fun groupName(m: Meter): String = m.location?.trim()?.takeIf { it.isNotEmpty() } ?: UNGROUPED
 
-/** Group selector options: "Sin grupo", preset groups, custom groups already on meters. */
-fun meterGroupOptions(meters: List<Meter> = emptyList()): List<String> {
+fun isReservedGroupName(name: String): Boolean =
+    name.trim().isEmpty() || name.trim().equals(UNGROUPED, ignoreCase = true) || name.trim().equals("ungrouped", ignoreCase = true)
+
+fun normalizeGroupList(items: List<String>): MutableList<String> {
+    val out = ArrayList<String>()
+    for (raw in items) {
+        val t = raw.trim()
+        if (isReservedGroupName(t)) continue
+        if (out.none { it.equals(t, ignoreCase = true) }) out.add(t)
+    }
+    return out
+}
+
+/** Default groups for a dataset: preset list plus any locations already present on meters. */
+fun initialGroups(data: AppData): MutableList<String> {
+    val list = ArrayList<String>(METER_GROUPS)
+    for (m in data.meters) m.location?.takeIf { it.isNotBlank() }?.let { list.add(it) }
+    return normalizeGroupList(list)
+}
+
+/** Ensure a non-empty, non-reserved group name is present on the dataset. */
+fun ensureGroup(data: AppData, name: String?) {
+    val t = name?.trim().orEmpty()
+    if (isReservedGroupName(t)) return
+    if (data.groups.none { it.equals(t, ignoreCase = true) }) data.groups.add(t)
+}
+
+fun addGroup(data: AppData, name: String): String? {
+    val t = name.trim()
+    if (t.isEmpty()) return "El nombre del grupo es obligatorio"
+    if (isReservedGroupName(t)) return "Ese nombre de grupo está reservado"
+    if (data.groups.any { it.equals(t, ignoreCase = true) }) return "Ya existe un grupo con ese nombre"
+    data.groups.add(t)
+    return null
+}
+
+fun renameGroup(data: AppData, old: String, newName: String): String? {
+    val fresh = newName.trim()
+    if (fresh.isEmpty()) return "El nombre del grupo es obligatorio"
+    if (isReservedGroupName(fresh)) return "Ese nombre de grupo está reservado"
+    val idx = data.groups.indexOfFirst { it.equals(old.trim(), ignoreCase = true) }
+    if (idx < 0) return "Grupo no encontrado"
+    if (data.groups.withIndex().any { (i, g) -> i != idx && g.equals(fresh, ignoreCase = true) }) return "Ya existe un grupo con ese nombre"
+    data.groups[idx] = fresh
+    val now = nowIso()
+    for (m in data.meters) {
+        if (m.location?.trim()?.equals(old.trim(), ignoreCase = true) == true) {
+            m.location = fresh
+            m.updatedAt = now
+        }
+    }
+    return null
+}
+
+fun deleteGroup(data: AppData, name: String) {
+    data.groups.removeAll { it.equals(name.trim(), ignoreCase = true) }
+    val now = nowIso()
+    for (m in data.meters) {
+        if (m.location?.trim()?.equals(name.trim(), ignoreCase = true) == true) {
+            m.location = null
+            m.updatedAt = now
+        }
+    }
+}
+
+/** Group selector options: "Sin grupo", editable groups, and any custom locations on meters. */
+fun meterGroupOptions(data: AppData): List<String> {
     val out = ArrayList<String>()
     fun add(raw: String) {
         val t = raw.trim()
         if (t.isNotEmpty() && out.none { it.equals(t, ignoreCase = true) }) out.add(t)
     }
     add(UNGROUPED)
-    for (g in METER_GROUPS) add(g)
-    for (m in meters) m.location?.let { add(it) }
+    for (g in data.groups) add(g)
+    for (m in data.meters) m.location?.let { add(it) }
     return out
 }
 
-/** Non-empty groups present on active meters, in preset order; "Sin grupo" last. */
-fun orderedActiveGroups(meters: List<Meter>): List<String> {
+/** Non-empty groups present on active meters, in configured order; "Sin grupo" last. */
+fun orderedActiveGroups(meters: List<Meter>, groups: List<String> = METER_GROUPS): List<String> {
     val active = meters.filter { !it.archived }
     val present = active.map { groupName(it) }.distinct()
-    val opts = meterGroupOptions(active)
-    val named = opts.filter { !it.equals(UNGROUPED, ignoreCase = true) }.mapNotNull { g ->
-        present.firstOrNull { it.equals(g, ignoreCase = true) }
+    val opts = ArrayList<String>()
+    fun add(raw: String) {
+        val t = raw.trim()
+        if (t.isNotEmpty() && opts.none { it.equals(t, ignoreCase = true) }) opts.add(t)
     }
+    for (g in groups) add(g)
+    for (m in active) m.location?.let { add(it) }
+    val named = opts.mapNotNull { g -> present.firstOrNull { it.equals(g, ignoreCase = true) } }
     val ungrouped = if (present.any { it == UNGROUPED }) listOf(UNGROUPED) else emptyList()
     return (named + ungrouped).distinct()
 }

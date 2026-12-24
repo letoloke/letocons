@@ -598,6 +598,9 @@ pub struct Bundle {
     pub meters: Vec<BundleMeter>,
     #[serde(default)]
     pub photos: Vec<BundlePhoto>,
+    /// Editable meter groups/locations (absent in older bundles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -779,6 +782,7 @@ pub fn build_bundle(db: &Db, since: Option<NaiveDate>) -> Result<Bundle> {
         exported_at: now_iso(),
         meters: Vec::new(),
         photos: Vec::new(),
+        groups: Some(db.list_groups().unwrap_or_default()),
     };
     for m in db.list_meters(true)? {
         let mut bm = BundleMeter {
@@ -964,6 +968,11 @@ pub fn import_bundle(db: &Db, data_dir: &Path, zip_path: &Path, dry_run: bool) -
         )));
     }
     let mut report = BundleImportReport::default();
+    if !dry_run {
+        if let Some(incoming) = &bundle.groups {
+            db.save_groups(incoming)?;
+        }
+    }
     let mut meter_map: HashMap<String, i64> = HashMap::new();
     if let Some(m) = bundle.meters.first() {
         let _ = m;
@@ -1238,6 +1247,13 @@ pub fn import_bundle(db: &Db, data_dir: &Path, zip_path: &Path, dry_run: bool) -
                 }
             } else {
                 db.link_photo_meter(photo_id, mid)?;
+            }
+        }
+    }
+    if !dry_run {
+        for m in db.list_meters(true)? {
+            if let Some(loc) = m.location.as_deref() {
+                db.ensure_group(loc)?;
             }
         }
     }

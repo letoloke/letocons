@@ -174,6 +174,8 @@ pub enum FormAction {
     EditReading { id: i64, register_id: i64, date: NaiveDate },
     AddMeter,
     AddMeterFromBatch { batch_index: usize },
+    AddGroup,
+    RenameGroup { old: String },
     EditMeter { id: i64 },
     AddRegister { meter_id: i64 },
     EditRegister { id: i64 },
@@ -229,6 +231,7 @@ pub enum ConfirmAction {
     DeleteMeter { id: i64, label: String },
     DeleteRegister { id: i64, label: String },
     DeleteTarget { id: i64, label: String },
+    DeleteGroup { name: String },
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +243,7 @@ pub enum Overlay {
     Assign(AssignConfirm),
     ImportConfirm { path: String, report: ImportReport },
     BundleConfirm { path: String, report: BundleImportReport },
+    Groups,
     Help,
     Message { title: String, body: String },
 }
@@ -364,6 +368,7 @@ pub struct App {
     pub pending_assign: Option<AssignConfirm>,
     /// Meter group/location filter (`None` = all, `Some("")` = ungrouped).
     pub group_filter: Option<String>,
+    pub group_sel: usize,
     /// Spreadsheet-style editor inside 3 Historial.
     pub history_sheet: bool,
     pub sheet_row: usize,
@@ -407,6 +412,7 @@ impl App {
             batch: None,
             pending_assign: None,
             group_filter: None,
+            group_sel: 0,
             history_sheet: false,
             sheet_row: 0,
             sheet_col: 0,
@@ -481,8 +487,12 @@ impl App {
     /// meters, and the current value if it is not already listed. Returns (labels, current index).
     pub fn group_options(&self, current: Option<&str>) -> (Vec<String>, usize) {
         let mut out: Vec<String> = vec!["Sin grupo".into()];
-        for g in seed::METER_GROUPS {
-            out.push((*g).to_string());
+        let stored = self
+            .db
+            .list_groups()
+            .unwrap_or_else(|_| seed::METER_GROUPS.iter().map(|s| (*s).to_string()).collect());
+        for g in stored {
+            out.push(g);
         }
         for m in self.db.list_meters(true).unwrap_or_default() {
             if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -582,9 +592,13 @@ impl App {
     pub fn cycle_group_filter(&mut self) {
         let all = self.meters();
         let mut choices: Vec<Option<String>> = vec![None];
-        for g in seed::METER_GROUPS {
-            if all.iter().any(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(g)).unwrap_or(false)) {
-                choices.push(Some((*g).to_string()));
+        let stored = self
+            .db
+            .list_groups()
+            .unwrap_or_else(|_| seed::METER_GROUPS.iter().map(|s| (*s).to_string()).collect());
+        for g in stored {
+            if all.iter().any(|m| m.location.as_deref().map(|s| s.trim().eq_ignore_ascii_case(&g)).unwrap_or(false)) {
+                choices.push(Some(g));
             }
         }
         for m in &all {
@@ -1022,6 +1036,10 @@ impl App {
                 }
             }
             Screen::Meters => match key.code {
+                KeyCode::Char('g') => {
+                    self.group_sel = 0;
+                    self.overlay = Some(Overlay::Groups);
+                }
                 KeyCode::Left | KeyCode::Char('h') => self.meters_focus_meters = true,
                 KeyCode::Right | KeyCode::Char('l') => self.meters_focus_meters = false,
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -1064,6 +1082,10 @@ impl App {
             },
             Screen::Settings => match key.code {
                 KeyCode::Char('l') => self.toggle_language(),
+                KeyCode::Char('g') => {
+                    self.group_sel = 0;
+                    self.overlay = Some(Overlay::Groups);
+                }
                 KeyCode::Char('b') => self.open_backup_dir_form(),
                 KeyCode::Char('k') => self.open_backup_keep_form(),
                 KeyCode::Char('t') => {
@@ -1892,9 +1914,12 @@ impl App {
                 self.overlay = Some(Overlay::Assign(ac));
                 self.handle_assign_key(key);
             }
+            Overlay::Groups => self.handle_groups_overlay_key(key),
             Overlay::Form(mut form) => match key.code {
                 KeyCode::Esc => {
-                    if let Some(ac) = self.pending_assign.take() {
+                    if matches!(form.action, FormAction::AddGroup | FormAction::RenameGroup { .. }) {
+                        self.overlay = Some(Overlay::Groups);
+                    } else if let Some(ac) = self.pending_assign.take() {
                         self.overlay = Some(Overlay::Assign(ac));
                     } else {
                         self.close_overlay();
@@ -2004,6 +2029,21 @@ impl App {
 
     fn execute_confirm(&mut self, action: ConfirmAction) {
         match action {
+            ConfirmAction::DeleteGroup { name } => {
+                match self.db.delete_group(&name) {
+                    Ok(groups) => {
+                        self.backup_after_change();
+                        self.group_sel = self.group_sel.min(groups.len().saturating_sub(1));
+                        if self.group_filter.as_deref().map(|g| !g.is_empty() && g.eq_ignore_ascii_case(&name)).unwrap_or(false) {
+                            self.group_filter = None;
+                        }
+                        self.toast(format!("Grupo '{}' eliminado", name), ToastKind::Ok);
+                    }
+                    Err(e) => self.toast(format!("Error al borrar grupo: {e}"), ToastKind::Err),
+                }
+                self.close_overlay();
+                return;
+            }
             ConfirmAction::DeleteReading { id, .. } => {
                 if let Err(e) = self.db.delete_reading(id) {
                     self.toast(format!("Error al borrar: {e}"), ToastKind::Err);
@@ -2434,18 +2474,95 @@ impl App {
     }
 
     fn submit_form(&mut self, form: Form) {
+        let reopen_groups = matches!(form.action, FormAction::AddGroup | FormAction::RenameGroup { .. });
         let keep_next_overlay = matches!(form.action, FormAction::AddMeterFromBatch { .. });
         let result = self.apply_form(&form);
         match result {
             Ok(msg) => {
                 // Batch meter creation already opened the next assignment/verification dialog.
-                if !keep_next_overlay {
+                if reopen_groups {
+                    self.overlay = Some(Overlay::Groups);
+                } else if !keep_next_overlay {
                     self.overlay = None;
                 }
                 self.pending_assign = None;
                 self.toast(msg, ToastKind::Ok);
             }
             Err(e) => self.form_error(form, e.to_string()),
+        }
+    }
+
+    fn open_add_group_form(&mut self) {
+        self.overlay = Some(Overlay::Form(Form {
+            title: "Nuevo grupo".into(),
+            fields: vec![Field::text("Nombre", "", "Ej. Casa, Oficina, Local")],
+            focus: 0,
+            action: FormAction::AddGroup,
+            error: None,
+        }));
+    }
+
+    fn open_rename_group_form(&mut self, old: &str) {
+        self.overlay = Some(Overlay::Form(Form {
+            title: format!("Renombrar grupo · {old}"),
+            fields: vec![Field::text("Nombre", old, "Nuevo nombre del grupo")],
+            focus: 0,
+            action: FormAction::RenameGroup { old: old.to_string() },
+            error: None,
+        }));
+    }
+
+    fn handle_groups_overlay_key(&mut self, key: KeyEvent) {
+        let groups = self.db.list_groups().unwrap_or_default();
+        if groups.is_empty() {
+            self.group_sel = 0;
+        } else {
+            self.group_sel = self.group_sel.min(groups.len() - 1);
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.group_sel = self.group_sel.saturating_sub(1);
+                self.overlay = Some(Overlay::Groups);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !groups.is_empty() {
+                    self.group_sel = (self.group_sel + 1).min(groups.len() - 1);
+                }
+                self.overlay = Some(Overlay::Groups);
+            }
+            KeyCode::Home => {
+                self.group_sel = 0;
+                self.overlay = Some(Overlay::Groups);
+            }
+            KeyCode::End => {
+                self.group_sel = groups.len().saturating_sub(1);
+                self.overlay = Some(Overlay::Groups);
+            }
+            KeyCode::Char('a') | KeyCode::Char('n') => self.open_add_group_form(),
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(old) = groups.get(self.group_sel) {
+                    self.open_rename_group_form(old);
+                } else {
+                    self.toast("Aún no hay grupos; pulsa a para crear uno", ToastKind::Info);
+                    self.overlay = Some(Overlay::Groups);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(name) = groups.get(self.group_sel) {
+                    self.overlay = Some(Overlay::Confirm {
+                        title: "Borrar grupo".into(),
+                        message: format!(
+                            "¿Borrar el grupo '{}'? Los medidores de ese grupo quedarán en Sin grupo.",
+                            name
+                        ),
+                        action: ConfirmAction::DeleteGroup { name: name.clone() },
+                    });
+                } else {
+                    self.overlay = Some(Overlay::Groups);
+                }
+            }
+            _ => self.overlay = Some(Overlay::Groups),
         }
     }
 
@@ -2503,6 +2620,26 @@ impl App {
                 )?;
                 self.backup_after_change();
                 Ok(format!("Lectura del {} actualizada a {}", date.format("%d %b %Y"), fmt_num(value, 3)))
+            }
+            FormAction::AddGroup => {
+                let name = trimmed(0);
+                let groups = self.db.add_group(&name)?;
+                self.group_sel = groups.len().saturating_sub(1);
+                self.backup_after_change();
+                Ok(format!("Grupo '{}' creado", name.trim()))
+            }
+            FormAction::RenameGroup { old } => {
+                let new_name = trimmed(0);
+                let old_name = old.clone();
+                let groups = self.db.rename_group(&old_name, &new_name)?;
+                if let Some(pos) = groups.iter().position(|g| g.eq_ignore_ascii_case(new_name.trim())) {
+                    self.group_sel = pos;
+                }
+                if self.group_filter.as_deref().map(|g| !g.is_empty() && g.eq_ignore_ascii_case(&old_name)).unwrap_or(false) {
+                    self.group_filter = Some(new_name.trim().to_string());
+                }
+                self.backup_after_change();
+                Ok(format!("Grupo '{}' renombrado a '{}'", old_name, new_name.trim()))
             }
             FormAction::AddMeter => {
                 let name = trimmed(0);

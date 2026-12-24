@@ -421,12 +421,12 @@ impl App {
                     " ↑↓ mover · a añadir · e editar · d borrar · s hoja de cálculo · r registro · [ ] medidor · ? ayuda".into()
                 }
             }
-            Screen::Meters => " ←→ panel · ↑↓ elegir · G grupo · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
+            Screen::Meters => " ←→ panel · ↑↓ elegir · G filtrar grupo · g gestionar grupos · a medidor · n registro · e editar · d borrar · ? ayuda".into(),
             Screen::Costs => " ↑↓/[ ] medidor · t editar tarifa · p periodo facturado · 6 metas · ? ayuda".into(),
             Screen::Targets => " ↑↓ elegir · a nueva meta · e editar · d borrar · ? ayuda".into(),
             Screen::Photos => " Arrastra varias fotos o una carpeta · Alt+Enter otra línea · Enter analizar lote · Esc volver · Ctrl+U limpiar".into(),
             Screen::Import => " Pega/arrastra CSV/Excel y Enter para previsualizar · Esc volver · Ctrl+U limpiar".into(),
-            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · l idioma · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
+            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
         }
     }
 
@@ -1727,7 +1727,47 @@ impl App {
             }
             Overlay::Photo(pc) => self.draw_photo_confirm(frame, area, pc, &t),
             Overlay::Assign(ac) => self.draw_assign_overlay(frame, area, ac, &t),
+            Overlay::Groups => self.draw_groups_overlay(frame, area, &t),
         }
+    }
+
+    fn draw_groups_overlay(&self, frame: &mut Frame, area: Rect, t: &Theme) {
+        let pop = centered(area, 64, 60, 44, 12);
+        frame.render_widget(Clear, pop);
+        frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
+        let groups = self.db.list_groups().unwrap_or_default();
+        frame.render_widget(panel(format!("Grupos / ubicaciones · {}", groups.len()), t, true), pop);
+        let pi = inner(pop);
+        if pi.height < 3 || pi.width < 24 {
+            return;
+        }
+        let meters = self.meters();
+        let list_h = pi.height.saturating_sub(2) as usize;
+        let sel = self.group_sel.min(groups.len().saturating_sub(1));
+        let offset = if groups.is_empty() || sel < list_h { 0 } else { sel + 1 - list_h };
+        if groups.is_empty() {
+            put(frame.buffer_mut(), pi, pi.x, pi.y, &clip("Sin grupos. Pulsa a para crear el primero.", pi.width as usize), fg(t, t.muted));
+        } else {
+            for (row, (i, g)) in groups.iter().enumerate().skip(offset).take(list_h).enumerate() {
+                let y = pi.y + row as u16;
+                let count = meters.iter().filter(|m| m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(g)).unwrap_or(false)).count();
+                let selected = i == sel;
+                if selected {
+                    frame.buffer_mut().set_string(pi.x, y, " ".repeat(pi.width as usize), Style::default().bg(t.sel_bg));
+                }
+                let line = format!(" {:<28} {} medidor(es)", clip(g, 28), count);
+                put(frame.buffer_mut(), pi, pi.x, y, &clip(&line, pi.width as usize), if selected { sel_style(t) } else { fg(t, t.fg) });
+            }
+        }
+        let hint = "↑↓ elegir · a nuevo grupo · e/Enter renombrar · d borrar · Esc cerrar";
+        put(
+            frame.buffer_mut(),
+            pi,
+            pi.x,
+            pi.y + pi.height.saturating_sub(1),
+            &clip(hint, pi.width as usize),
+            fg(t, t.muted),
+        );
     }
 
     fn draw_assign_overlay(&self, frame: &mut Frame, area: Rect, ac: &AssignConfirm, t: &Theme) {
@@ -1991,6 +2031,7 @@ impl App {
                 "← →                     alternar panel Medidores ↔ Registros",
                 "↑↓                     elegir medidor o registro",
                 "a                       nuevo medidor (crea registro Consumo y tarifa por defecto)",
+                "g                       gestionar grupos/ubicaciones (añadir, renombrar, borrar)",
                 "G                       cambiar grupo/ubicación visible (Todos → grupos → Sin grupo)",
                 "n                       nuevo registro en el medidor (p. ej. exportación)",
                 "e / d                   editar / borrar el elemento del panel activo",
@@ -2005,7 +2046,7 @@ impl App {
                 "  Paso 2: con todos los medidores asignados verifica cada lectura como siempre (valor, registro, fecha) → Enter guarda y avanza",
                 "  Alt+Enter añade otra línea de ruta · Ctrl+U limpia · Esc cancela el lote (las lecturas ya guardadas se conservan)",
                 "Importar: ruta CSV/Excel → Enter → previsualiza → Enter/y aplica",
-                "Ajustes: b carpeta respaldo · k conservar · t notificaciones · c respaldar",
+                "Ajustes: b carpeta respaldo · k conservar · t notificaciones · c respaldar · g grupos",
                 "         e exportar CSV · z exportar paquete Android · i importar paquete · p purgar fotos · l idioma",
             ]),
             ("Cálculos", &[

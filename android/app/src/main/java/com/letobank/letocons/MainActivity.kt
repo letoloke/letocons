@@ -168,10 +168,10 @@ fun Panel(title: String? = null, modifier: Modifier = Modifier, content: @Compos
 }
 
 @Composable
-fun MeterChips(meters: List<Meter>, selectedId: Long?, onSelect: (Long) -> Unit) {
+fun MeterChips(meters: List<Meter>, configuredGroups: List<String> = METER_GROUPS, selectedId: Long?, onSelect: (Long) -> Unit) {
     val active = meters.filter { !it.archived }
     if (active.isEmpty()) return
-    val groups = orderedActiveGroups(active)
+    val groups = orderedActiveGroups(active, configuredGroups)
     val current = active.firstOrNull { it.id == selectedId }?.let { groupName(it) } ?: groups.firstOrNull() ?: UNGROUPED
     val curCanon = groups.firstOrNull { it.equals(current, ignoreCase = true) } ?: current
     Column(modifier = Modifier.padding(bottom = 2.dp)) {
@@ -445,7 +445,7 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
     val daysMissing = lastDate?.let { ChronoUnit.DAYS.between(it, today).coerceAtLeast(0L).toInt() }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-        MeterChips(active, meter.id, onSelectMeter)
+        MeterChips(active, data.groups, meter.id, onSelectMeter)
         RegisterChips(meter, reg?.id) { selectedRegId = it }
         Panel("Medidor") {
             Mono("${meter.name} · ${groupName(meter)} · ${if (meter.kind == "water") "Agua" else "Electricidad"} · ${meter.meterType}", color = Accent, size = 14, bold = true)
@@ -633,7 +633,7 @@ fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
     val allNone = chartSeries.all { s -> s.values.all { it == null } }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-        MeterChips(active, meter.id, onSelectMeter)
+        MeterChips(active, data.groups, meter.id, onSelectMeter)
         RegisterChips(meter, reg?.id) { selectedRegId = it }
         Panel {
             Mono("Medidor: ${meter.name}" + if (compare) " · comparando ${chartSeries.size} registro(s) de ${if (kind == "water") "agua" else "electricidad"}" else " · ${reg?.name ?: ""}", color = Accent, size = 12, bold = true)
@@ -750,7 +750,7 @@ fun HistoryScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, o
     val rows = reg?.readings?.sortedByDescending { it.date } ?: emptyList()
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-        MeterChips(active, meter.id, onSelectMeter)
+        MeterChips(active, data.groups, meter.id, onSelectMeter)
         RegisterChips(meter, reg?.id) { selectedRegId = it }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Mono("Historial · ${rows.size} lectura(s)", color = Accent, size = 13, bold = true, modifier = Modifier.weight(1f))
@@ -1514,7 +1514,7 @@ private fun AddMeterFromBatchDialog(
                 }
                 Mono("Grupo / ubicación", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    for (g in meterGroupOptions(data.meters)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
+                    for (g in meterGroupOptions(data)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
                 }
                 OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text(tr("Notas (opcional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
@@ -1663,6 +1663,9 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var showSheet by remember { mutableStateOf(false) }
     var editingMeter by remember { mutableStateOf<Meter?>(null) }
     var deletingMeter by remember { mutableStateOf<Meter?>(null) }
+    var showAddGroup by remember { mutableStateOf(false) }
+    var editingGroup by remember { mutableStateOf<String?>(null) }
+    var deletingGroup by remember { mutableStateOf<String?>(null) }
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -1722,6 +1725,22 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp),
             )
         }
+        Panel("Grupos") {
+            if (data.groups.isEmpty()) Mono("Sin grupos. Añade uno para organizar tus medidores.", color = Muted, size = 12)
+            val activeForGroups = data.meters.filter { !it.archived }
+            for (g in data.groups) {
+                val count = activeForGroups.count { groupName(it).equals(g, ignoreCase = true) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Mono("▸ $g", color = Accent, size = 12, bold = true, modifier = Modifier.weight(1f))
+                    Mono("$count medidor(es)", color = Muted, size = 11, modifier = Modifier.padding(end = 4.dp))
+                    TextButton(onClick = { editingGroup = g }) { Mono("Editar", color = Accent, size = 11, bold = true) }
+                    TextButton(onClick = { deletingGroup = g }) { Mono("Borrar", color = Red, size = 11, bold = true) }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            OutlinedButton(onClick = { showAddGroup = true }, modifier = Modifier.fillMaxWidth()) { Mono("＋ Nuevo grupo", color = Fg, size = 12) }
+            Mono("Los grupos organizan los medidores y aparecen en los chips de Inicio/Gráficas/Historial/Foto. Renombrar actualiza sus medidores; borrar los deja en Sin grupo.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
+        }
         Panel("Datos") {
             Mono("${data.meters.count { !it.archived }} medidores activos · ${data.meters.sumOf { it.registers.sumOf { r -> r.readings.size } }} lecturas · ${data.photos.size} fotos", color = Fg, size = 12, bold = true)
             Mono("Almacenamiento privado de la app (sin servidor). Las fotos de auditoría se purgan a los 90 días; las lecturas se conservan.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
@@ -1741,7 +1760,7 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
         }
         Panel("Medidores y grupos") {
             val activeMeters = data.meters.filter { !it.archived }
-            for (g in meterGroupOptions(data.meters)) {
+            for (g in meterGroupOptions(data)) {
                 val ms = activeMeters.filter { groupName(it).equals(g, ignoreCase = true) }
                 Mono("▸ $g (${ms.size})", color = if (ms.isEmpty()) Muted else Accent, size = 12, bold = true, modifier = Modifier.padding(top = 4.dp))
                 for (m in ms) {
@@ -1818,6 +1837,61 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             dismissButton = { TextButton(onClick = { deletingMeter = null }) { Mono("Cancelar", color = Muted, size = 13) } },
         )
     }
+    if (showAddGroup) {
+        GroupDialog(data, initial = null, onDismiss = { showAddGroup = false }, onSaved = { msg ->
+            Store.save(ctx, data); showAddGroup = false; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+        })
+    }
+    editingGroup?.let { old ->
+        GroupDialog(data, initial = old, onDismiss = { editingGroup = null }, onSaved = { msg ->
+            Store.save(ctx, data); editingGroup = null; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+        })
+    }
+    deletingGroup?.let { g ->
+        AlertDialog(
+            onDismissRequest = { deletingGroup = null }, containerColor = SurfaceCol,
+            title = { Mono("Borrar grupo", color = Accent, size = 16, bold = true) },
+            text = { Mono("¿Borrar el grupo '$g'? Los medidores de ese grupo quedarán en Sin grupo.", color = Fg, size = 12) },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteGroup(data, g)
+                    Store.save(ctx, data)
+                    deletingGroup = null
+                    onReload()
+                    Toast.makeText(ctx, "Grupo eliminado", Toast.LENGTH_SHORT).show()
+                }) { Mono("Borrar", color = Red, size = 13, bold = true) }
+            },
+            dismissButton = { TextButton(onClick = { deletingGroup = null }) { Mono("Cancelar", color = Muted, size = 13) } },
+        )
+    }
+}
+
+@Composable
+fun GroupDialog(
+    data: AppData,
+    initial: String?,
+    onDismiss: () -> Unit,
+    onSaved: (String) -> Unit,
+) {
+    var name by remember(initial) { mutableStateOf(initial ?: "") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = SurfaceCol,
+        title = { Mono(if (initial == null) "Nuevo grupo" else "Renombrar grupo", color = Accent, size = 16, bold = true) },
+        text = {
+            Column {
+                OutlinedTextField(value = name, onValueChange = { name = it; error = null }, label = { Text(tr("Nombre del grupo")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (error != null) Mono("✖ $error", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val err = if (initial == null) addGroup(data, name) else renameGroup(data, initial, name)
+                if (err != null) error = err else onSaved(if (initial == null) "Grupo creado" else "Grupo renombrado")
+            }) { Mono("Guardar", color = Accent, size = 13, bold = true) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Mono("Cancelar", color = Muted, size = 13) } },
+    )
 }
 
 @Composable
@@ -1851,7 +1925,7 @@ fun EditMeterDialog(
                 Spacer(Modifier.height(6.dp))
                 Mono("Grupo / ubicación", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    for (g in meterGroupOptions(data.meters)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
+                    for (g in meterGroupOptions(data)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
                 }
                 Mono("Tipo de medidor", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -1872,6 +1946,7 @@ fun EditMeterDialog(
                 meter.kind = kind
                 meter.serial = serial.trim().ifEmpty { null }
                 meter.location = if (group.equals(UNGROUPED, ignoreCase = true)) null else group.trim().ifEmpty { null }
+                ensureGroup(data, meter.location)
                 meter.meterType = meterType
                 meter.readingDecimals = decimals.toIntOrNull() ?: meter.readingDecimals
                 meter.notes = notes.trim().ifEmpty { null }
@@ -1913,7 +1988,7 @@ fun AddMeterDialog(data: AppData, onDismiss: () -> Unit, onSaved: (String) -> Un
                 Spacer(Modifier.height(6.dp))
                 Mono("Grupo / ubicación", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    for (g in meterGroupOptions(data.meters)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
+                    for (g in meterGroupOptions(data)) Chip(g, group.equals(g, ignoreCase = true)) { group = g }
                 }
                 Mono("Tipo de medidor", color = Muted, size = 11)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
