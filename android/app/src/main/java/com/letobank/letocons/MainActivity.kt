@@ -1,5 +1,7 @@
 package com.letobank.letocons
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -1569,6 +1571,7 @@ private fun BatchAssignStep(
     onConfirm: (Long) -> Unit,
     onCancel: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     var chosenNumberIdx by remember(index, ocrText, numbers) { mutableStateOf(-1) }
     val chosenNumber = numbers.getOrNull(chosenNumberIdx)
     val serialSource = chosenNumber?.text ?: ocrText
@@ -1594,6 +1597,12 @@ private fun BatchAssignStep(
                     val pct = if (n.confidence > 0f) (n.confidence.coerceAtMost(1f) * 100f).toInt() else 0
                     Chip("${n.text} · $pct%", i == chosenNumberIdx) {
                         chosenNumberIdx = i
+                        try {
+                            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("letocons serial", n.text))
+                            Toast.makeText(ctx, tr("Número copiado: ${n.text}"), Toast.LENGTH_SHORT).show()
+                        } catch (_: Exception) {
+                        }
                         val r = matchSerialText(n.text, active)
                         if (r.confidentMeterId != null) {
                             selectedId = r.confidentMeterId
