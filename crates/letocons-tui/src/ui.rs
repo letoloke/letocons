@@ -550,7 +550,7 @@ impl App {
             Screen::Charts => " ↑↓/[ ] medidor · g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · a lectura · ? ayuda".into(),
             Screen::History => {
                 if self.history_sheet {
-                    " Hoja: ↑↓←→ mover · Enter editar · a nueva fila · d borrar · s volver a lista · r registro · [ ] medidor · Esc salir".into()
+                    " Hoja: ↑↓←→ mover · Enter editar · a nueva fila · d borrar · s/Esc volver a Historial · r registro · [ ] medidor".into()
                 } else {
                     " ↑↓/[ ] medidor · k/j/PgUp/PgDn lectura · a añadir · e editar · d borrar · s hoja de cálculo · r registro · ? ayuda".into()
                 }

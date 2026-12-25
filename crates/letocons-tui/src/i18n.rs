@@ -446,6 +446,7 @@ pub const PAIRS: &[(&str, &str)] = &[
     ("lo coloca en valor", "places it in Value"),
     ("números detectados", "detected numbers"),
     ("número copiado: {}", "Number copied: {}"),
+    ("volver a historial", "back to History"),
     ("grupo / ubicación", "group / location"),
     ("guardar y asignar", "save and assign"),
     ("▦ hoja de cálculo", "▦ spreadsheet"),

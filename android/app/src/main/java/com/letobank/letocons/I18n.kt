@@ -404,6 +404,7 @@ val TRANSLATION_PAIRS: List<Pair<String, String>> = listOf(
     "lo coloca en valor" to "places it in Value",
     "números detectados" to "detected numbers",
     "número copiado: {}" to "Number copied: {}",
+    "volver a historial" to "back to History",
     "grupo / ubicación" to "group / location",
     "guardar y asignar" to "save and assign",
     "▦ hoja de cálculo" to "▦ spreadsheet",

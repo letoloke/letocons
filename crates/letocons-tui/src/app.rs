@@ -1105,8 +1105,11 @@ impl App {
             }
             KeyCode::Esc => {
                 if self.screen == Screen::History && self.history_sheet {
+                    // First Esc closes the sheet and returns to the History list/meter tree;
+                    // another Esc from there returns to Resumen.
                     self.history_sheet = false;
                     self.reset_sheet_state();
+                    return;
                 }
                 if self.screen == Screen::Photos {
                     self.photo_input.clear();
@@ -1114,7 +1117,7 @@ impl App {
                 if self.screen == Screen::Import {
                     self.import_input.clear();
                 }
-                // Esc always returns to Resumen; it never closes the app (use q / Ctrl+C to quit).
+                // Esc returns to Resumen; it never closes the app (use q / Ctrl+C to quit).
                 self.set_screen(Screen::Dashboard);
                 return;
             }
