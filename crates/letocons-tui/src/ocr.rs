@@ -13,6 +13,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 
+/// Any numeric-looking token found during a full "scan all numbers" pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanNumber {
+    /// Raw OCR text, lightly cleaned for display (keeps hyphens/dots/spaces).
+    pub text: String,
+    /// Digits only (OCR-confusable letters mapped), suitable as a reading value.
+    pub digits: String,
+    /// Numeric string for pre-filling the reading field (keeps a decimal point/comma).
+    pub value_text: String,
+    pub confidence: f64,
+    pub left_pct: u32,
+    pub top_pct: u32,
+    pub variants: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrCandidate {
     pub digits: String,
@@ -520,6 +535,131 @@ fn run_tesseract_text(png: &Path, psm: u32) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn clean_scan_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.' && c != ',')
+        .to_string()
+}
+
+fn scan_digits(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        let d = match ch {
+            '0'..='9' => Some(ch),
+            'O' | 'o' | 'Q' | 'D' => Some('0'),
+            'I' | 'l' | 'i' | '|' | '!' => Some('1'),
+            'Z' | 'z' => Some('2'),
+            'S' | 's' => Some('5'),
+            'G' | 'b' => Some('6'),
+            'T' | 't' | '?' => Some('7'),
+            'B' => Some('8'),
+            'g' | 'q' => Some('9'),
+            _ => None,
+        };
+        if let Some(d) = d {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn scan_value_text(raw: &str, digits: &str) -> String {
+    let t = raw.trim().replace(',', ".");
+    if !t.is_empty()
+        && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && t.matches('.').count() <= 1
+        && !t.starts_with('.')
+        && !t.ends_with('.')
+    {
+        t
+    } else {
+        digits.to_string()
+    }
+}
+
+/// Scan the photo and return every numeric-looking OCR token, deduplicated and ranked by
+/// confidence. Used so the human can pick which token is the serial and which is the reading.
+pub fn scan_numbers_at(path: &Path, rotation: u32) -> Result<Vec<ScanNumber>> {
+    if !path.exists() {
+        return Err(anyhow!("la foto no existe: {}", path.display()));
+    }
+    let img = load_image(path)?;
+    let gray = rotate_gray(&fit_max_dim(&img.to_luma8(), 1800), rotation);
+    let (w, h) = gray.dimensions();
+    let tmp = tempfile::tempdir().context("no se pudo crear un directorio temporal")?;
+    let full = auto_level(&gray);
+    let bin = otsu(&full);
+    let variants: [(&str, &GrayImage, u32); 3] = [
+        ("scan-full-11", &full, 11),
+        ("scan-full-6", &full, 6),
+        ("scan-bin-11", &bin, 11),
+    ];
+    let mut found: HashMap<String, ScanNumber> = HashMap::new();
+    for (i, (_, image, psm)) in variants.iter().enumerate() {
+        let png = save_png(image, tmp.path(), &format!("scan{i}"))?;
+        let words = match run_tesseract(&png, *psm) {
+            Ok(w) => w,
+            Err(e) => return Err(e),
+        };
+        for word in words {
+            let raw = clean_scan_token(&word.text);
+            if raw.is_empty() || word.conf < 5.0 {
+                continue;
+            }
+            let digits = scan_digits(&raw);
+            let actual_digits = raw.chars().filter(|c| c.is_ascii_digit()).count();
+            if digits.len() < 2 || actual_digits == 0 {
+                continue;
+            }
+            let key: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            if key.is_empty() {
+                continue;
+            }
+            let left_pct = ((word.left as f64 / w.max(1) as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
+            let top_pct = ((word.top as f64 / h.max(1) as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
+            let value_text = scan_value_text(&raw, &digits);
+            match found.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(ScanNumber {
+                        text: raw,
+                        digits,
+                        value_text,
+                        confidence: word.conf,
+                        left_pct,
+                        top_pct,
+                        variants: 1,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let entry = o.get_mut();
+                    entry.variants += 1;
+                    if word.conf > entry.confidence {
+                        entry.text = raw;
+                        entry.digits = digits;
+                        entry.value_text = value_text;
+                        entry.confidence = word.conf;
+                        entry.left_pct = left_pct;
+                        entry.top_pct = top_pct;
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<ScanNumber> = found.into_values().collect();
+    out.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.digits.len().cmp(&a.digits.len()))
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    out.truncate(40);
+    Ok(out)
+}
+
 /// OCR the printed label text of a meter photo at a given clockwise rotation.
 ///
 /// `quick = true` runs a single whole-image pass (used to screen the four orientations);
@@ -1000,4 +1140,14 @@ mod tests {
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
         assert_eq!(parse_exif_bytes(&jpeg).unwrap(), "2026:12:14 16:49:28");
     }
+    #[test]
+    fn scan_number_helpers() {
+        assert_eq!(clean_scan_token("*25-15207403*"), "25-15207403");
+        assert_eq!(scan_digits("25-15207403"), "2515207403");
+        assert_eq!(scan_digits("O6G"), "066");
+        assert_eq!(scan_value_text("620.6", "6206"), "620.6");
+        assert_eq!(scan_value_text("620,6", "6206"), "620.6");
+        assert_eq!(scan_value_text("25-15207403", "2515207403"), "2515207403");
+    }
+
 }

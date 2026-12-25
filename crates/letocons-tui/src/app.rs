@@ -1,7 +1,7 @@
 //! Application state, form/modal logic and key/mouse handling for the TUI.
 
 use crate::config::{save_config, Config, Paths};
-use crate::ocr::{self, adjusted_score, best_valid_candidate, candidate_is_valid, OcrCandidate, OcrResult};
+use crate::ocr::{self, adjusted_score, best_valid_candidate, candidate_is_valid, OcrCandidate, OcrResult, ScanNumber};
 use crate::theme::{Theme, ThemeWatcher};
 use chrono::{Datelike, Duration, Local, NaiveDate, Utc};
 use letocons_core::analysis::*;
@@ -270,6 +270,9 @@ pub struct PhotoConfirm {
     /// Set when the value field was edited by hand; selector changes then leave it alone.
     pub value_touched: bool,
     pub top_candidates: Vec<(OcrCandidate, bool)>,
+    /// Every numeric-looking token found in the photo by the all-numbers scan.
+    pub numbers: Vec<ScanNumber>,
+    pub number_sel: usize,
     pub error: Option<String>,
     /// `Some((actual, total))` while verifying a photo batch.
     pub batch_progress: Option<(usize, usize)>,
@@ -291,6 +294,9 @@ pub struct AssignConfirm {
     pub meter_idx: usize,
     /// Unique exact/confusable serial match (preselected); `None` means the human must choose.
     pub auto_meter_id: Option<i64>,
+    /// Every numeric-looking token found in the photo, so the user can pick the serial.
+    pub numbers: Vec<ScanNumber>,
+    pub number_sel: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1574,6 +1580,25 @@ impl App {
         let meter_idx = auto_meter_id
             .and_then(|id| meters.iter().position(|m| m.id == id))
             .unwrap_or(fallback_idx);
+        let numbers = ocr::scan_numbers_at(Path::new(&path), rotation).unwrap_or_default();
+        let number_sel = if numbers.is_empty() {
+            0
+        } else {
+            numbers
+                .iter()
+                .position(|n| {
+                    let nr = match_serial_text(&n.text, &meters);
+                    if let Some(id) = result.confident_meter_id {
+                        nr.confident_meter_id == Some(id)
+                    } else if let Some(g) = result.best() {
+                        nr.guesses.first().map(|x| x.meter_id) == Some(g.meter_id)
+                            || normalize_serial(&n.text).contains(&normalize_serial(&g.matched_text))
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(0)
+        };
         self.overlay = Some(Overlay::Assign(AssignConfirm {
             batch_index: index,
             total,
@@ -1584,6 +1609,8 @@ impl App {
             result,
             meter_idx,
             auto_meter_id,
+            numbers,
+            number_sel,
         }));
     }
 
@@ -1628,6 +1655,20 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Tab | KeyCode::Char('s') => {
+                if !ac.numbers.is_empty() {
+                    ac.number_sel = (ac.number_sel + 1) % ac.numbers.len();
+                    self.apply_assign_serial_number(&mut ac);
+                }
+                self.overlay = Some(Overlay::Assign(ac));
+            }
+            KeyCode::BackTab | KeyCode::Char('S') => {
+                if !ac.numbers.is_empty() {
+                    ac.number_sel = (ac.number_sel + ac.numbers.len() - 1) % ac.numbers.len();
+                    self.apply_assign_serial_number(&mut ac);
+                }
+                self.overlay = Some(Overlay::Assign(ac));
+            }
             KeyCode::Left | KeyCode::Up | KeyCode::Char('h') | KeyCode::Char('k') => {
                 let n = self.meters().len();
                 if n > 0 {
@@ -1644,6 +1685,20 @@ impl App {
             }
             _ => {
                 self.overlay = Some(Overlay::Assign(ac));
+            }
+        }
+    }
+
+    fn apply_assign_serial_number(&self, ac: &mut AssignConfirm) {
+        let Some(n) = ac.numbers.get(ac.number_sel) else { return };
+        let meters = self.meters();
+        ac.serial_text = n.text.clone();
+        ac.serial_error = None;
+        ac.result = match_serial_text(&ac.serial_text, &meters);
+        ac.auto_meter_id = ac.result.confident_meter_id;
+        if let Some(id) = ac.auto_meter_id {
+            if let Some(pos) = meters.iter().position(|m| m.id == id) {
+                ac.meter_idx = pos;
             }
         }
     }
@@ -1725,7 +1780,8 @@ impl App {
                 OcrResult::default()
             }
         };
-        if let Some(pc) = self.make_photo_confirm(path, ocr, meter_idx, None, Some((index + 1, total))) {
+        let numbers = ocr::scan_numbers_at(Path::new(&path), rotation).unwrap_or_default();
+        if let Some(pc) = self.make_photo_confirm(path, ocr, numbers, meter_idx, None, Some((index + 1, total))) {
             self.overlay = Some(Overlay::Photo(pc));
         } else {
             self.batch = None;
@@ -1739,6 +1795,7 @@ impl App {
         &self,
         path: String,
         ocr: OcrResult,
+        numbers: Vec<ScanNumber>,
         meter_idx: usize,
         register_id: Option<i64>,
         batch_progress: Option<(usize, usize)>,
@@ -1761,6 +1818,10 @@ impl App {
         let date = ocr::photo_taken_date(Path::new(&path))
             .or_else(|| date_from_filename(filename))
             .unwrap_or(self.today);
+        let number_sel = ocr
+            .top()
+            .and_then(|c| numbers.iter().position(|n| n.digits == c.digits))
+            .unwrap_or(0);
         let mut pc = PhotoConfirm {
             path,
             ocr,
@@ -1773,6 +1834,8 @@ impl App {
             focus: 0,
             value_touched: false,
             top_candidates: Vec::new(),
+            numbers,
+            number_sel,
             error: None,
             batch_progress,
         };
@@ -1871,14 +1934,14 @@ impl App {
             }
             KeyCode::Tab | KeyCode::Down => {
                 let was_date = pc.focus == 2;
-                pc.focus = (pc.focus + 1) % 5;
+                pc.focus = (pc.focus + 1) % 6;
                 if was_date {
                     self.recompute_photo_candidates(&mut pc, true);
                 }
             }
             KeyCode::BackTab | KeyCode::Up => {
                 let was_date = pc.focus == 2;
-                pc.focus = (pc.focus + 4) % 5;
+                pc.focus = (pc.focus + 5) % 6;
                 if was_date {
                     self.recompute_photo_candidates(&mut pc, true);
                 }
@@ -1898,6 +1961,7 @@ impl App {
                         self.recompute_photo_candidates(&mut pc, true);
                     }
                 }
+                5 => Self::cycle_photo_number(&mut pc, -1),
                 _ => {}
             },
             KeyCode::Right => match pc.focus {
@@ -1915,6 +1979,7 @@ impl App {
                         self.recompute_photo_candidates(&mut pc, true);
                     }
                 }
+                5 => Self::cycle_photo_number(&mut pc, 1),
                 _ => {}
             },
             KeyCode::Backspace => self.photo_backspace_in(&mut pc),
@@ -1941,6 +2006,19 @@ impl App {
             _ => {}
         }
         self.overlay = Some(Overlay::Photo(pc));
+    }
+
+    fn cycle_photo_number(pc: &mut PhotoConfirm, delta: isize) {
+        if pc.numbers.is_empty() {
+            return;
+        }
+        let n = pc.numbers.len() as isize;
+        pc.number_sel = ((pc.number_sel as isize + delta).rem_euclid(n)) as usize;
+        if let Some(sn) = pc.numbers.get(pc.number_sel) {
+            pc.value = sn.value_text.clone();
+            pc.value_touched = true;
+            pc.error = None;
+        }
     }
 
     fn photo_switch_meter(&self, pc: &mut PhotoConfirm) {

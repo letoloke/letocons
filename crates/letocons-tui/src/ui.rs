@@ -2256,6 +2256,40 @@ impl App {
 
         // Meter selector near the bottom so long candidate lists have room.
         let select_y = (pi.y + pi.height.saturating_sub(5)).max(y + 1).min(pi.y + pi.height.saturating_sub(3));
+        // All scanned numbers: the user can choose which token is the serial.
+        if !ac.numbers.is_empty() && select_y.saturating_sub(y) >= 2 {
+            put(
+                frame.buffer_mut(),
+                pi,
+                pi.x,
+                y,
+                &clip(&format!("Números detectados ({}) · Tab/Shift+Tab elige la serie:", ac.numbers.len()), w),
+                bold(t, t.accent),
+            );
+            y += 1;
+            let rows = select_y.saturating_sub(y) as usize;
+            let total = ac.numbers.len();
+            let sel = ac.number_sel.min(total.saturating_sub(1));
+            let offset = if rows == 0 || sel < rows { 0 } else { sel + 1 - rows };
+            let end = total.min(offset + rows);
+            for (vis, i) in (offset..end).enumerate() {
+                let yy = y + vis as u16;
+                let n = &ac.numbers[i];
+                let selected = i == sel;
+                if selected {
+                    frame.buffer_mut().set_string(pi.x, yy, " ".repeat(w), Style::default().bg(t.sel_bg));
+                }
+                let line = format!(
+                    "{} {:<22} {:>3.0}%  x{:>2}% y{:>2}%",
+                    if selected { "▸" } else { " " },
+                    clip(&n.text, 22),
+                    n.confidence,
+                    n.left_pct,
+                    n.top_pct
+                );
+                put(frame.buffer_mut(), pi, pi.x, yy, &clip(&line, w), if selected { sel_style(t) } else { fg(t, t.fg) });
+            }
+        }
         let mut sy = select_y;
         put(frame.buffer_mut(), pi, pi.x, sy, "Medidor asignado:", bold(t, t.accent));
         sy += 1;
@@ -2290,7 +2324,7 @@ impl App {
             pi,
             pi.x,
             pi.y + pi.height.saturating_sub(1),
-            &clip("←→ medidor · Enter confirmar · n nuevo medidor · o abrir foto · Esc cancelar lote", w),
+            &clip("←→ medidor · Tab/Shift+Tab número de serie · Enter confirmar · n nuevo medidor · o abrir foto · Esc cancelar lote", w),
             fg(t, t.muted),
         );
     }
@@ -2529,7 +2563,23 @@ impl App {
             &clip("✓ = válida frente a la lectura anterior (no retrocede y es plausible); ✗ = descartada como propuesta.", pi.width as usize),
             fg(t, t.muted),
         );
-        y += 2;
+        y += 1;
+        if !pc.numbers.is_empty() {
+            let sel_digits = pc.numbers.get(pc.number_sel.min(pc.numbers.len().saturating_sub(1))).map(|n| n.digits.as_str()).unwrap_or("");
+            let tokens: Vec<String> = pc
+                .numbers
+                .iter()
+                .take(12)
+                .map(|n| format!("{}{}", if n.digits == sel_digits { "▸" } else { "" }, n.text))
+                .collect();
+            let mut list = format!("Números detectados: {}", tokens.join(" · "));
+            if pc.numbers.len() > 12 {
+                list.push_str(&format!(" · +{}", pc.numbers.len() - 12));
+            }
+            put(frame.buffer_mut(), pi, pi.x, y, &clip(&list, pi.width as usize), fg(t, t.muted));
+            y += 1;
+        }
+        y += 1;
         let label_w = 12usize;
         let value_w = (pi.width as usize).saturating_sub(label_w + 2).max(8);
         let mut cursor: Option<(u16, u16)> = None;
@@ -2570,6 +2620,13 @@ impl App {
         draw_row(frame.buffer_mut(), 2, "Fecha", &pc.date, false);
         draw_row(frame.buffer_mut(), 3, "Valor", &pc.value, false);
         draw_row(frame.buffer_mut(), 4, "Nota", &pc.note, false);
+        let num_label = if pc.numbers.is_empty() {
+            "(sin números detectados)".to_string()
+        } else {
+            let n = &pc.numbers[pc.number_sel.min(pc.numbers.len() - 1)];
+            format!("{} · {:.0}% x{}% y{}%", n.text, n.confidence, n.left_pct, n.top_pct)
+        };
+        draw_row(frame.buffer_mut(), 5, "Número OCR", &num_label, !pc.numbers.is_empty());
         // Hint / error.
         let hint = match pc.focus {
             0 | 1 => "← → cambia la selección; la propuesta OCR se recalcula.",
@@ -2581,7 +2638,8 @@ impl App {
                     "Revisa los dígitos contra la foto. El valor propuesto es solo una sugerencia."
                 }
             }
-            _ => "Opcional.",
+            4 => "Opcional.",
+            _ => "← → elige un número detectado y lo coloca en Valor; también puedes escribirlo manualmente.",
         };
         put(frame.buffer_mut(), pi, pi.x, y, &clip(hint, pi.width as usize), fg(t, t.muted));
         y += 1;
@@ -2595,7 +2653,7 @@ impl App {
                 pi,
                 pi.x,
                 pi.y + pi.height - 1,
-                &clip("Tab/↑↓ campo · ←→ selector · Ctrl+U borrar campo · Ctrl+O abrir foto · Enter guardar · Esc cancelar", pi.width as usize),
+                &clip("Tab/↑↓ campo · ←→ selector/número OCR · Ctrl+U borrar campo · Ctrl+O abrir foto · Enter guardar · Esc cancelar", pi.width as usize),
                 fg(t, t.muted),
             );
         }
