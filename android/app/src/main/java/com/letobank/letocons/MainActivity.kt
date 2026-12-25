@@ -470,7 +470,7 @@ fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickC
         // Header.
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Mono("▌letocons", color = Accent, size = 18, bold = true, modifier = Modifier.weight(1f))
-            Mono(fmtDateEs(LocalDate.now()), color = Muted, size = 11)
+            Mono("${fmtDateEs(LocalDate.now())} · v${BuildConfig.VERSION_NAME}", color = Muted, size = 11)
         }
         Box(modifier = Modifier.weight(1f)) {
             when (tab) {
