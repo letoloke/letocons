@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
@@ -263,6 +264,89 @@ fun extractOcrCandidates(text: String, expected: Int): List<OcrCandidate> {
         if (prev == null || cand.score > prev.score) agg[digits] = cand
     }
     return agg.values.sortedByDescending { it.score }.take(12)
+}
+
+data class ScanNumber(
+    val text: String,
+    val digits: String,
+    val valueText: String,
+    val confidence: Float,
+    val leftPct: Int,
+    val topPct: Int,
+)
+
+private fun cleanScanToken(raw: String): String =
+    raw.trim { !it.isLetterOrDigit() && it != '-' && it != '.' && it != ',' }
+
+private fun scanDigitsOf(raw: String): String {
+    val sb = StringBuilder()
+    for (ch in raw) {
+        val d = when (ch) {
+            in '0'..'9' -> ch
+            'O', 'o', 'Q', 'D' -> '0'
+            'I', 'l', 'i', '|', '!' -> '1'
+            'Z', 'z' -> '2'
+            'S', 's' -> '5'
+            'G', 'b' -> '6'
+            'T', 't', '?' -> '7'
+            'B' -> '8'
+            'g', 'q' -> '9'
+            else -> null
+        }
+        if (d != null) sb.append(d)
+    }
+    return sb.toString()
+}
+
+private fun scanValueText(raw: String, digits: String): String {
+    val t = raw.trim().replace(',', '.')
+    val valid = t.isNotEmpty() && t.all { it.isDigit() || it == '.' } &&
+        t.count { it == '.' } <= 1 && !t.startsWith('.') && !t.endsWith('.')
+    return if (valid) t else digits
+}
+
+/** Collect every numeric-looking ML Kit element with rough position/confidence. */
+private fun extractScanNumbers(
+    result: Text?,
+    imgW: Int,
+    imgH: Int,
+    topBaseFrac: Float = 0f,
+    topSpanFrac: Float = 1f,
+): List<ScanNumber> {
+    if (result == null || imgW <= 0 || imgH <= 0) return emptyList()
+    val found = LinkedHashMap<String, ScanNumber>()
+    for (block in result.textBlocks) {
+        for (line in block.lines) {
+            for (el in line.elements) {
+                val raw = cleanScanToken(el.text)
+                if (raw.isEmpty()) continue
+                val digits = scanDigitsOf(raw)
+                val actual = raw.count { it.isDigit() }
+                if (digits.length < 2 || actual == 0) continue
+                val key = raw.filter { it.isLetterOrDigit() }.uppercase()
+                if (key.isEmpty()) continue
+                val box = el.boundingBox ?: continue
+                val leftPct = ((box.exactCenterX() / imgW) * 100f).toInt().coerceIn(0, 100)
+                val topPct = ((topBaseFrac + (box.exactCenterY() / imgH) * topSpanFrac) * 100f).toInt().coerceIn(0, 100)
+                val conf = if (el.confidence > 0f) el.confidence.coerceAtMost(1f) else 0f
+                val cand = ScanNumber(raw, digits, scanValueText(raw, digits), conf, leftPct, topPct)
+                val prev = found[key]
+                if (prev == null || cand.confidence > prev.confidence) found[key] = cand
+            }
+        }
+    }
+    return found.values.sortedWith(compareByDescending<ScanNumber> { it.confidence }.thenByDescending { it.digits.length }).take(40)
+}
+
+private fun mergeScanNumbers(items: List<ScanNumber>): List<ScanNumber> {
+    val found = LinkedHashMap<String, ScanNumber>()
+    for (n in items) {
+        val key = n.text.filter { it.isLetterOrDigit() }.uppercase()
+        if (key.isEmpty()) continue
+        val prev = found[key]
+        if (prev == null || n.confidence > prev.confidence) found[key] = n
+    }
+    return found.values.sortedWith(compareByDescending<ScanNumber> { it.confidence }.thenByDescending { it.digits.length }).take(40)
 }
 
 fun validCandidate(c: OcrCandidate, prev: Double?, days: Long): Boolean {
@@ -887,6 +971,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var index by remember { mutableIntStateOf(0) }
     var assigned by remember { mutableStateOf<Map<Int, Long>>(emptyMap()) }
     var ocrTexts by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var ocrNumbers by remember { mutableStateOf<Map<Int, List<ScanNumber>>>(emptyMap()) }
     var ocrRotations by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
     var ocrFocus by remember { mutableStateOf<Map<Int, PhotoFocus>>(emptyMap()) }
     var photoTaken by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
@@ -905,6 +990,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         index = 0
         assigned = emptyMap()
         ocrTexts = emptyMap()
+        ocrNumbers = emptyMap()
         ocrRotations = emptyMap()
         ocrFocus = emptyMap()
         photoTaken = emptyMap()
@@ -936,11 +1022,13 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
             photoTaken = photoTaken + (index to (taken ?: ""))
             val outcome = recognizeMeterText(ctx, uri, active)
             ocrTexts = ocrTexts + (index to outcome.text)
+            ocrNumbers = ocrNumbers + (index to outcome.numbers)
             ocrRotations = ocrRotations + (index to outcome.rotation)
             ocrFocus = ocrFocus + (index to outcome.focus)
         } catch (e: Exception) {
             ocrErrors = ocrErrors + (index to (e.message ?: "error"))
             ocrTexts = ocrTexts + (index to "")
+            ocrNumbers = ocrNumbers + (index to emptyList())
             ocrRotations = ocrRotations + (index to 0)
             ocrFocus = ocrFocus + (index to PhotoFocus(0.5f, 0.62f, 2f))
         } finally {
@@ -955,6 +1043,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         index = 0
         assigned = emptyMap()
         ocrTexts = emptyMap()
+        ocrNumbers = emptyMap()
         ocrRotations = emptyMap()
         ocrFocus = emptyMap()
         photoTaken = emptyMap()
@@ -990,6 +1079,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 index = 0
                 assigned = emptyMap()
                 ocrTexts = emptyMap()
+                ocrNumbers = emptyMap()
                 ocrRotations = emptyMap()
                 ocrFocus = emptyMap()
                 photoTaken = emptyMap()
@@ -1058,6 +1148,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 index = index,
                                 total = total,
                                 ocrText = text,
+                                numbers = ocrNumbers[index] ?: emptyList(),
                                 ocrError = ocrErrors[index],
                                 rotation = ocrRotations[index] ?: 0,
                                 defaultMeterId = meter?.id,
@@ -1085,6 +1176,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 index = index,
                                 total = total,
                                 ocrText = text,
+                                numbers = ocrNumbers[index] ?: emptyList(),
                                 ocrError = ocrErrors[index],
                                 rotation = ocrRotations[index] ?: 0,
                                 assignedMeterId = assigned[index],
@@ -1104,11 +1196,13 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                             try {
                                                 val outcome = recognizeRotatedText(ctx, uri, nextRot)
                                                 ocrTexts = ocrTexts + (idx to outcome.text)
+                                                ocrNumbers = ocrNumbers + (idx to outcome.numbers)
                                                 ocrRotations = ocrRotations + (idx to outcome.rotation)
                                                 ocrFocus = ocrFocus + (idx to outcome.focus)
                                                 ocrErrors = ocrErrors - idx
                                             } catch (e: Exception) {
                                                 ocrTexts = ocrTexts + (idx to "")
+                                                ocrNumbers = ocrNumbers + (idx to emptyList())
                                                 ocrErrors = ocrErrors + (idx to (e.message ?: "error"))
                                             } finally {
                                                 rerotating = false
@@ -1129,7 +1223,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
 
 private data class PhotoFocus(val x: Float = 0.5f, val y: Float = 0.62f, val zoom: Float = 2f)
 
-private data class OcrOutcome(val text: String, val rotation: Int, val focus: PhotoFocus = PhotoFocus())
+private data class OcrOutcome(val text: String, val rotation: Int, val focus: PhotoFocus = PhotoFocus(), val numbers: List<ScanNumber> = emptyList())
 
 /** Find the OCR line that most looks like the LCD reading digits and use its box to zoom the preview. */
 private fun readingFocus(result: com.google.mlkit.vision.text.Text?, imgW: Int, imgH: Int): PhotoFocus? {
@@ -1210,7 +1304,12 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
         val base = withContext(Dispatchers.IO) { loadNormalizedBitmap(ctx, uri) } ?: return OcrOutcome("", 0)
         if (base.width <= 50 || base.height <= 50) return OcrOutcome("", 0)
 
-        suspend fun bandText(bmp: android.graphics.Bitmap, y0f: Float, y1f: Float, targetW: Int): String {
+        suspend fun bandPass(
+            bmp: android.graphics.Bitmap,
+            y0f: Float,
+            y1f: Float,
+            targetW: Int,
+        ): Pair<String, List<ScanNumber>> {
             return withContext(Dispatchers.IO) {
                 try {
                     val y0 = (bmp.height * y0f).toInt().coerceIn(0, bmp.height - 1)
@@ -1220,8 +1319,9 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
                     val scaled = if (scale > 1.01f) android.graphics.Bitmap.createScaledBitmap(
                         crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
                     ) else crop
-                    recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult().text
-                } catch (_: Exception) { "" }
+                    val result = recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult()
+                    result.text to extractScanNumbers(result, scaled.width, scaled.height, y0f, y1f - y0f)
+                } catch (_: Exception) { "" to emptyList() }
             }
         }
 
@@ -1230,7 +1330,7 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
         var bestKey = Long.MIN_VALUE
         for (rot in listOf(0, 90, 180, 270)) {
             val rb = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, rot) }
-            val qt = bandText(rb, 0.05f, 0.44f, 2400)
+            val (qt, _) = bandPass(rb, 0.05f, 0.44f, 2400)
             val qm = matchSerialText(qt, meters)
             val top = qm.guesses.firstOrNull()?.score ?: 0
             val tier = if (qm.confidentMeterId != null) 2 else if (qm.guesses.isNotEmpty()) 1 else 0
@@ -1242,23 +1342,26 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
 
         val upright = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, bestRot) }
         val texts = ArrayList<String>()
+        val allNumbers = ArrayList<ScanNumber>()
         val fullResult = withContext(Dispatchers.IO) {
             try { recognizer.process(InputImage.fromBitmap(upright, 0)).awaitResult() } catch (_: Exception) { null }
         }
         val full = fullResult?.text ?: ""
         if (full.isNotBlank()) texts.add(full)
+        allNumbers.addAll(extractScanNumbers(fullResult, upright.width, upright.height))
         val passes = listOf(
             Triple(0.00f, 0.66f, 2400),
             Triple(0.06f, 0.42f, 2800),
             Triple(0.20f, 0.55f, 2800),
         )
         for ((y0, y1, w) in passes) {
-            val t = bandText(upright, y0, y1, w)
+            val (t, nums) = bandPass(upright, y0, y1, w)
             if (t.isNotBlank()) texts.add(t)
+            allNumbers.addAll(nums)
         }
         if (texts.isEmpty() && bestText.isNotBlank()) texts.add(bestText)
         val focus = readingFocus(fullResult, upright.width, upright.height) ?: PhotoFocus(0.5f, 0.62f, 2f)
-        return OcrOutcome(texts.joinToString("\n"), bestRot, focus)
+        return OcrOutcome(texts.joinToString("\n"), bestRot, focus, mergeScanNumbers(allNumbers))
     } finally {
         try { recognizer.close() } catch (_: Exception) {}
     }
@@ -1273,7 +1376,7 @@ private suspend fun recognizeRotatedText(ctx: Context, uri: Uri, rotationDegrees
         if (base == null || base.width <= 50 || base.height <= 50) return OcrOutcome("", rot, PhotoFocus(0.5f, 0.62f, 2f))
         val upright = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, rot) }
 
-        suspend fun bandText(y0f: Float, y1f: Float, targetW: Int): String {
+        suspend fun bandPass(y0f: Float, y1f: Float, targetW: Int): Pair<String, List<ScanNumber>> {
             return withContext(Dispatchers.IO) {
                 try {
                     val y0 = (upright.height * y0f).toInt().coerceIn(0, upright.height - 1)
@@ -1283,28 +1386,32 @@ private suspend fun recognizeRotatedText(ctx: Context, uri: Uri, rotationDegrees
                     val scaled = if (scale > 1.01f) android.graphics.Bitmap.createScaledBitmap(
                         crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
                     ) else crop
-                    recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult().text
-                } catch (_: Exception) { "" }
+                    val result = recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult()
+                    result.text to extractScanNumbers(result, scaled.width, scaled.height, y0f, y1f - y0f)
+                } catch (_: Exception) { "" to emptyList() }
             }
         }
 
         val texts = ArrayList<String>()
+        val allNumbers = ArrayList<ScanNumber>()
         val fullResult = withContext(Dispatchers.IO) {
             try { recognizer.process(InputImage.fromBitmap(upright, 0)).awaitResult() } catch (_: Exception) { null }
         }
         val full = fullResult?.text ?: ""
         if (full.isNotBlank()) texts.add(full)
+        allNumbers.addAll(extractScanNumbers(fullResult, upright.width, upright.height))
         val passes = listOf(
             Triple(0.00f, 0.66f, 2400),
             Triple(0.06f, 0.42f, 2800),
             Triple(0.20f, 0.55f, 2800),
         )
         for ((y0, y1, w) in passes) {
-            val t = bandText(y0, y1, w)
+            val (t, nums) = bandPass(y0, y1, w)
             if (t.isNotBlank()) texts.add(t)
+            allNumbers.addAll(nums)
         }
         val focus = readingFocus(fullResult, upright.width, upright.height) ?: PhotoFocus(0.5f, 0.62f, 2f)
-        return OcrOutcome(texts.joinToString("\n"), rot, focus)
+        return OcrOutcome(texts.joinToString("\n"), rot, focus, mergeScanNumbers(allNumbers))
     } finally {
         try { recognizer.close() } catch (_: Exception) {}
     }
@@ -1454,6 +1561,7 @@ private fun BatchAssignStep(
     index: Int,
     total: Int,
     ocrText: String,
+    numbers: List<ScanNumber>,
     ocrError: String?,
     rotation: Int,
     defaultMeterId: Long?,
@@ -1461,9 +1569,12 @@ private fun BatchAssignStep(
     onConfirm: (Long) -> Unit,
     onCancel: () -> Unit,
 ) {
-    val res = remember(ocrText, active) { matchSerialText(ocrText, active) }
+    var chosenNumberIdx by remember(index, ocrText, numbers) { mutableStateOf(-1) }
+    val chosenNumber = numbers.getOrNull(chosenNumberIdx)
+    val serialSource = chosenNumber?.text ?: ocrText
+    val res = remember(serialSource, active) { matchSerialText(serialSource, active) }
     val fallback = active.firstOrNull { it.id == defaultMeterId }?.id ?: active.firstOrNull()?.id ?: -1L
-    var selectedId by remember(index, ocrText) { mutableStateOf(res.confidentMeterId ?: fallback) }
+    var selectedId by remember(index, ocrText) { mutableStateOf(matchSerialText(ocrText, active).confidentMeterId ?: fallback) }
     var chosenManually by remember(index) { mutableStateOf(false) }
     var showNewMeter by remember(index) { mutableStateOf(false) }
     val selectedMeter = active.firstOrNull { it.id == selectedId }
@@ -1475,6 +1586,24 @@ private fun BatchAssignStep(
         val takenLabel = photoTakenAt?.substringBefore('T')?.let { " · fecha $it" } ?: ""
         Mono("Foto ${index + 1} de $total" + takenLabel + (if (rotation != 0) " · corregida ${rotation}° para OCR" else "") + " · pellizca/arrastra para zoom", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Elige el medidor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
+        if (numbers.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Mono("Números detectados (toca uno para usarlo como serie):", color = Muted, size = 11)
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 3.dp)) {
+                for ((i, n) in numbers.withIndex()) {
+                    val pct = if (n.confidence > 0f) (n.confidence.coerceAtMost(1f) * 100f).toInt() else 0
+                    Chip("${n.text} · $pct%", i == chosenNumberIdx) {
+                        chosenNumberIdx = i
+                        val r = matchSerialText(n.text, active)
+                        if (r.confidentMeterId != null) {
+                            selectedId = r.confidentMeterId
+                            chosenManually = false
+                        }
+                    }
+                }
+            }
+            if (chosenNumber != null) Mono("Serie elegida: ${chosenNumber.text}", color = Accent, size = 11, modifier = Modifier.padding(top = 2.dp))
+        }
         Spacer(Modifier.height(6.dp))
         Mono("Serie detectada por OCR", color = Accent, size = 12, bold = true)
         val top = res.guesses.firstOrNull()
@@ -1530,7 +1659,7 @@ private fun BatchAssignStep(
     if (showNewMeter) {
         AddMeterFromBatchDialog(
             data = data,
-            ocrText = ocrText,
+            ocrText = serialSource,
             onDismiss = { showNewMeter = false },
             onCreated = { mid ->
                 showNewMeter = false
@@ -1637,6 +1766,7 @@ private fun BatchVerifyStep(
     index: Int,
     total: Int,
     ocrText: String,
+    numbers: List<ScanNumber>,
     ocrError: String?,
     rotation: Int,
     assignedMeterId: Long?,
@@ -1660,6 +1790,7 @@ private fun BatchVerifyStep(
     var value by remember(index) { mutableStateOf("") }
     var note by remember(index) { mutableStateOf("") }
     var valueTouched by remember(index) { mutableStateOf(false) }
+    var chosenNumberIdx by remember(index, ocrText) { mutableStateOf(-1) }
     var error by remember(index) { mutableStateOf<String?>(null) }
 
     val expected = expectedDigits(formMeter)
@@ -1671,6 +1802,7 @@ private fun BatchVerifyStep(
             val prev = previousBefore(formReg, parsedDate ?: today)
             val best = if (formMeter?.meterType == "analog" || prev == null) null else bestValidCandidate(candidates, expected, prev.first, prev.second)
             value = best?.digits ?: ""
+            chosenNumberIdx = -1
         }
     }
 
@@ -1705,6 +1837,22 @@ private fun BatchVerifyStep(
                     val ok = prev == null || validCandidate(c, prev.first, prev.second)
                     val sel = value.trim() == c.digits
                     Chip("${c.digits} ${if (prev == null) "·" else if (ok) "✓" else "✗"}", sel) { value = c.digits; valueTouched = true; error = null }
+                }
+            }
+        }
+        if (numbers.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Mono("Números detectados (toca el que sea la lectura):", color = Muted, size = 11)
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 3.dp)) {
+                for ((i, n) in numbers.withIndex()) {
+                    val pct = if (n.confidence > 0f) (n.confidence.coerceAtMost(1f) * 100f).toInt() else 0
+                    val selected = i == chosenNumberIdx || (valueTouched && value.trim() == n.valueText)
+                    Chip("${n.text} · $pct%", selected) {
+                        chosenNumberIdx = i
+                        value = n.valueText
+                        valueTouched = true
+                        error = null
+                    }
                 }
             }
         }
