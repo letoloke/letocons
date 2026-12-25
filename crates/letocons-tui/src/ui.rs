@@ -270,60 +270,14 @@ fn sum_map_range(map: &BTreeMap<NaiveDate, f64>, start: NaiveDate, end: NaiveDat
         .sum()
 }
 
-/// Draw a braille chart with a y-axis label column and an x-axis label row.
-fn draw_chart(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    series: &[Vec<Option<f64>>],
-    labels: &[String],
-    mode: ChartMode,
-    max: f64,
-    bar_color: Option<Color>,
-) {
-    let t = app.theme();
-    if area.width < 14 || area.height < 3 {
-        let p = Paragraph::new(tr_text(Span::styled("  (espacio insuficiente para la gráfica)", fg(t, t.muted)))).style(Style::default().bg(t.bg));
-        frame.render_widget(p, area);
-        return;
+/// Pick evenly spaced x-axis label positions (index, x offset) that fit without overlap.
+fn select_x_labels(widths: &[usize], max_w: usize) -> Vec<(usize, usize)> {
+    if widths.is_empty() {
+        return Vec::new();
     }
-    let y_w = if area.width >= 50 { 8u16 } else { 7u16 };
-    let chart_w = (area.width - y_w) as usize;
-    let chart_h = (area.height - 1) as usize;
-    let grid = if mode == ChartMode::Bars && series.len() == 1 {
-        bar_chart(&series[0], chart_w, chart_h, 0.0, max)
-    } else {
-        line_chart(series, chart_w, chart_h, 0.0, max)
-    };
-    let chart_rect = Rect {
-        x: area.x + y_w,
-        y: area.y,
-        width: chart_w as u16,
-        height: chart_h as u16,
-    };
-    let color_override = if mode == ChartMode::Bars && series.len() == 1 { bar_color } else { None };
-    render_grid(frame, chart_rect, t, &grid, color_override);
-    // y-axis labels
-    let labels_y = [format!("{}", fmt_qty(max, 1)), fmt_qty(max / 2.0, 1), "0".to_string()];
-    let mid = if chart_h > 2 { 1 + (chart_h - 1) / 2 } else { 1 };
-    let rows = [(0usize, &labels_y[0]), (mid, &labels_y[1]), (chart_h - 1, &labels_y[2])];
-    for (row, text) in rows {
-        if row < chart_h {
-            let s = format!("{:>width$}", clip(text, y_w as usize - 1), width = y_w as usize - 1);
-            put(frame.buffer_mut(), area, area.x, area.y + row as u16, &s, fg(t, t.muted));
-        }
-    }
-    // x-axis labels: first, last, and as many intermediate dates as fit with spacing.
-    let xrow = area.y + chart_h as u16;
-    let x0 = area.x + y_w;
-    if labels.is_empty() {
-        return;
-    }
-    let n = labels.len();
-    let max_w = chart_w.max(1);
-    let translated: Vec<String> = labels.iter().map(|l| i18n::tr(l).trim_end().to_string()).collect();
-    let clipped: Vec<String> = translated.iter().map(|l| clip(l, max_w)).collect();
-    let widths: Vec<usize> = clipped.iter().map(|s| s.width()).collect();
+    let n = widths.len();
+    let max_w = max_w.max(1);
+    let widths: Vec<usize> = widths.iter().map(|w| (*w).min(max_w)).collect();
     let pos_for = |i: usize, w: usize| -> usize {
         if n <= 1 {
             0
@@ -332,7 +286,7 @@ fn draw_chart(
             (i * span + (n - 1) / 2) / (n - 1)
         }
     };
-    let mut shown: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut shown = vec![(0usize, 0usize)];
     if n > 1 {
         let last_i = n - 1;
         let last_pos = pos_for(last_i, widths[last_i]);
@@ -359,10 +313,100 @@ fn draw_chart(
             shown.push((last_i, last_pos));
         }
     }
-    for (i, off) in shown {
-        frame
-            .buffer_mut()
-            .set_string(x0 + off as u16, xrow, &clipped[i], fg(t, t.muted));
+    shown
+}
+
+/// Draw a braille chart with a y-axis label column and x-axis labels (horizontal or stacked day/month).
+fn draw_chart(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    series: &[Vec<Option<f64>>],
+    labels: &[String],
+    mode: ChartMode,
+    max: f64,
+    bar_color: Option<Color>,
+) {
+    let t = app.theme();
+    if area.width < 14 || area.height < 3 {
+        let p = Paragraph::new(tr_text(Span::styled("  (espacio insuficiente para la gráfica)", fg(t, t.muted)))).style(Style::default().bg(t.bg));
+        frame.render_widget(p, area);
+        return;
+    }
+    let y_w = if area.width >= 50 { 8u16 } else { 7u16 };
+    let chart_w = (area.width - y_w) as usize;
+    let translated: Vec<String> = labels.iter().map(|l| i18n::tr(l).trim_end().to_string()).collect();
+    let split_labels: Vec<(String, String)> = translated
+        .iter()
+        .map(|l| {
+            let mut it = l.split_whitespace();
+            let a = it.next().unwrap_or("").to_string();
+            let b = it.next().unwrap_or("").to_string();
+            (a, b)
+        })
+        .collect();
+    let can_stack = !split_labels.is_empty()
+        && split_labels.iter().all(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains(' '))
+        && translated.iter().all(|l| l.split_whitespace().count() == 2);
+    let vertical = translated.len() > 3 && can_stack && area.height >= 4;
+    let label_rows = if vertical { 2u16 } else { 1u16 };
+    let chart_h = area.height.saturating_sub(label_rows) as usize;
+    if chart_h == 0 {
+        return;
+    }
+    let grid = if mode == ChartMode::Bars && series.len() == 1 {
+        bar_chart(&series[0], chart_w, chart_h, 0.0, max)
+    } else {
+        line_chart(series, chart_w, chart_h, 0.0, max)
+    };
+    let chart_rect = Rect {
+        x: area.x + y_w,
+        y: area.y,
+        width: chart_w as u16,
+        height: chart_h as u16,
+    };
+    let color_override = if mode == ChartMode::Bars && series.len() == 1 { bar_color } else { None };
+    render_grid(frame, chart_rect, t, &grid, color_override);
+    // y-axis labels
+    let labels_y = [format!("{}", fmt_qty(max, 1)), fmt_qty(max / 2.0, 1), "0".to_string()];
+    let mid = if chart_h > 2 { 1 + (chart_h - 1) / 2 } else { 1 };
+    let rows = [(0usize, &labels_y[0]), (mid, &labels_y[1]), (chart_h - 1, &labels_y[2])];
+    for (row, text) in rows {
+        if row < chart_h {
+            let s = format!("{:>width$}", clip(text, y_w as usize - 1), width = y_w as usize - 1);
+            put(frame.buffer_mut(), area, area.x, area.y + row as u16, &s, fg(t, t.muted));
+        }
+    }
+    // x-axis labels: first, last, and as many intermediate dates as fit with spacing.
+    let xrow = area.y + chart_h as u16;
+    let x0 = area.x + y_w;
+    if translated.is_empty() {
+        return;
+    }
+    let max_w = chart_w.max(1);
+    if vertical {
+        let widths: Vec<usize> = split_labels.iter().map(|(a, b)| a.width().max(b.width())).collect();
+        for (i, off) in select_x_labels(&widths, max_w) {
+            let (top, bottom) = &split_labels[i];
+            let room = max_w.saturating_sub(off);
+            if room == 0 {
+                continue;
+            }
+            frame
+                .buffer_mut()
+                .set_string(x0 + off as u16, xrow, &clip(top, room), fg(t, t.muted));
+            frame
+                .buffer_mut()
+                .set_string(x0 + off as u16, xrow + 1, &clip(bottom, room), fg(t, t.muted));
+        }
+    } else {
+        let clipped: Vec<String> = translated.iter().map(|l| clip(l, max_w)).collect();
+        let widths: Vec<usize> = clipped.iter().map(|s| s.width()).collect();
+        for (i, off) in select_x_labels(&widths, max_w) {
+            frame
+                .buffer_mut()
+                .set_string(x0 + off as u16, xrow, &clipped[i], fg(t, t.muted));
+        }
     }
 }
 

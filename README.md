@@ -215,7 +215,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.16.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.3.17.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
