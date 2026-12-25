@@ -584,20 +584,20 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
         }
         Spacer(Modifier.height(4.dp))
 
-        // Last 30 days chart.
-        val windowStart = today.minusDays(29)
-        var vals: List<Double?> = (0..29).map { i -> points.firstOrNull { it.date == windowStart.plusDays(i.toLong()) }?.consumption }
+        // Last 7 days bar chart.
+        val windowStart = today.minusDays(6)
+        var vals: List<Double?> = (0..6).map { i -> points.firstOrNull { it.date == windowStart.plusDays(i.toLong()) }?.consumption }
         if (vals.all { it == null } && points.any { it.consumption != null }) {
-            vals = points.filter { it.consumption != null }.takeLast(30).map { it.consumption }
+            vals = points.filter { it.consumption != null }.takeLast(7).map { it.consumption }
         }
-        Panel("Consumo diario · últimos 30 días") {
+        Panel("Consumo diario · últimos 7 días") {
             if (vals.all { it == null }) {
                 Mono("Aún no hay consumo calculable. Necesitas al menos dos lecturas del registro.", color = Muted, size = 12)
             } else {
                 val maxV = max(0.001, vals.filterNotNull().maxOrNull() ?: 0.0)
                 BrailleChart(
-                    series = listOf(vals), mode = "line", max = niceMax(maxV * 1.05),
-                    labels = listOf(fmtDm(windowStart), fmtDm(windowStart.plusDays(15)), fmtDm(today)),
+                    series = listOf(vals), mode = "bars", max = niceMax(maxV * 1.05),
+                    labels = listOf(fmtDm(windowStart), fmtDm(today)),
                     colors = listOf(Blue),
                 )
             }
