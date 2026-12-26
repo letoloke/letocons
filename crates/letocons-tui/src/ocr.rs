@@ -676,74 +676,206 @@ pub fn bidir_register_role(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn gray_percentile(img: &GrayImage, pct: f64) -> u8 {
+    let hist = hist(img);
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return 128;
+    }
+    let target = (total as f64 * pct.clamp(0.0, 1.0)) as u64;
+    let mut acc = 0u64;
+    for (i, c) in hist.iter().enumerate() {
+        acc += *c;
+        if acc >= target {
+            return i as u8;
+        }
+    }
+    255
+}
+
+fn find_lcd_bbox(gray: &GrayImage) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = gray.dimensions();
+    if w < 100 || h < 100 {
+        return None;
+    }
+    let sw = 450u32;
+    let sh = ((h as f32 * sw as f32 / w as f32).round() as u32).max(1);
+    let small = resize(gray, sw, sh, FilterType::Triangle);
+    let threshold = gray_percentile(&small, 0.15).max(40);
+    let y0 = (sh as f32 * 0.32) as u32;
+    let y1 = (sh as f32 * 0.93) as u32;
+    let x0 = (sw as f32 * 0.02) as u32;
+    let x1 = (sw as f32 * 0.98) as u32;
+    let cw = (x1.saturating_sub(x0)) as usize;
+    let ch = (y1.saturating_sub(y0)) as usize;
+    if cw < 50 || ch < 30 {
+        return None;
+    }
+    let mut mask = vec![false; cw * ch];
+    for yy in 0..ch {
+        for xx in 0..cw {
+            if small.get_pixel(x0 + xx as u32, y0 + yy as u32).0[0] <= threshold {
+                mask[yy * cw + xx] = true;
+            }
+        }
+    }
+    let mut seen = vec![false; cw * ch];
+    let mut best: Option<(u64, u32, u32, u32, u32)> = None;
+    for sy in 0..ch {
+        for sx in 0..cw {
+            let idx = sy * cw + sx;
+            if !mask[idx] || seen[idx] {
+                continue;
+            }
+            let mut q = VecDeque::new();
+            q.push_back((sx, sy));
+            seen[idx] = true;
+            let (mut minx, mut maxx, mut miny, mut maxy) = (sx, sx, sy, sy);
+            let mut area = 0u64;
+            while let Some((cx, cy)) = q.pop_front() {
+                area += 1;
+                minx = minx.min(cx);
+                maxx = maxx.max(cx);
+                miny = miny.min(cy);
+                maxy = maxy.max(cy);
+                if cx + 1 < cw && mask[cy * cw + cx + 1] && !seen[cy * cw + cx + 1] {
+                    seen[cy * cw + cx + 1] = true;
+                    q.push_back((cx + 1, cy));
+                }
+                if cx > 0 && mask[cy * cw + cx - 1] && !seen[cy * cw + cx - 1] {
+                    seen[cy * cw + cx - 1] = true;
+                    q.push_back((cx - 1, cy));
+                }
+                if cy + 1 < ch && mask[(cy + 1) * cw + cx] && !seen[(cy + 1) * cw + cx] {
+                    seen[(cy + 1) * cw + cx] = true;
+                    q.push_back((cx, cy + 1));
+                }
+                if cy > 0 && mask[(cy - 1) * cw + cx] && !seen[(cy - 1) * cw + cx] {
+                    seen[(cy - 1) * cw + cx] = true;
+                    q.push_back((cx, cy - 1));
+                }
+            }
+            let bw = (maxx - minx + 1) as u32;
+            let bh = (maxy - miny + 1) as u32;
+            if bw < (sw as f32 * 0.20) as u32 || bh < (sh as f32 * 0.05) as u32 {
+                continue;
+            }
+            let aspect = bw as f32 / bh.max(1) as f32;
+            if !(1.2..=6.5).contains(&aspect) {
+                continue;
+            }
+            let fill = area as f32 / (bw * bh) as f32;
+            if fill < 0.35 {
+                continue;
+            }
+            if best.as_ref().map(|(a, ..)| area > *a).unwrap_or(true) {
+                best = Some((area, (minx as u32 + x0), (miny as u32 + y0), bw, bh));
+            }
+        }
+    }
+    best.map(|(_, bx, by, bw, bh)| {
+        let sx = w as f32 / sw as f32;
+        let sy = h as f32 / sh as f32;
+        (
+            (bx as f32 * sx).round() as u32,
+            (by as f32 * sy).round() as u32,
+            (bw as f32 * sx).round() as u32,
+            (bh as f32 * sy).round() as u32,
+        )
+    })
+}
+
+fn run_tesseract_digits(png: &Path) -> Option<String> {
+    let out = Command::new("tesseract")
+        .arg(png)
+        .args([
+            "stdout",
+            "--psm",
+            "8",
+            "-l",
+            "eng",
+            "--dpi",
+            "300",
+            "-c",
+            "tessedit_char_whitelist=0123456789",
+        ])
+        .env("OMP_THREAD_LIMIT", "1")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).chars().filter(|c| c.is_ascii_digit()).collect())
+}
+
 /// Best-effort detection of the small bidirectional register code beside the LCD reading.
-/// Only runs a few Tesseract word-box passes; returns the code digits (e.g. "1" or "23").
+/// Finds the LCD dark rectangle, crops its lower-right corner (below `kW`), thresholds it and
+/// OCRs small digits with a digit whitelist. Returns a canonical code from `bidir_register_role`.
 pub fn detect_bidir_code_at(path: &Path, rotation: u32) -> Option<String> {
     if !path.exists() {
         return None;
     }
     let img = load_image(path).ok()?;
     let gray = rotate_gray(&fit_max_dim(&img.to_luma8(), 1800), rotation);
-    let (w, h) = gray.dimensions();
+    let (gw, gh) = gray.dimensions();
+    let (lx, ly, lw, lh) = find_lcd_bbox(&gray)?;
+    // On MIAL CP-20SE-12S the small register code sits below `kW` in the right side of the LCD.
+    let x0 = (lx as f32 + lw as f32 * 0.72).clamp(0.0, gw as f32 - 1.0) as u32;
+    let y0 = (ly as f32 + lh as f32 * 0.62).clamp(0.0, gh as f32 - 1.0) as u32;
+    let x1 = (lx as f32 + lw as f32 * 0.875).clamp(0.0, gw as f32) as u32;
+    let y1 = (ly as f32 + lh as f32 * 0.98).clamp(0.0, gh as f32) as u32;
+    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+        return None;
+    }
+    let crop = auto_level(&crop_imm(&gray, x0, y0, x1 - x0, y1 - y0).to_image());
+    let scale = (900.0 / crop.width().max(1) as f32).clamp(2.0, 5.0);
+    let up = resize(
+        &crop,
+        ((crop.width() as f32 * scale).round() as u32).max(1),
+        ((crop.height() as f32 * scale).round() as u32).max(1),
+        FilterType::Lanczos3,
+    );
     let tmp = tempfile::tempdir().ok()?;
-    let full = auto_level(&gray);
-    let band_y0 = ((h as f32) * 0.28) as u32;
-    let band_h = ((h as f32) * 0.55) as u32;
-    let band_h = band_h.min(h.saturating_sub(band_y0)).max(1);
-    let band = auto_level(&crop_imm(&gray, 0, band_y0, w, band_h).to_image());
-    let band_up = if band.width() < 1600 {
-        let s = 1600.0 / band.width().max(1) as f32;
-        resize(&band, (band.width() as f32 * s) as u32, (band.height() as f32 * s) as u32, FilterType::Lanczos3)
-    } else {
-        band
-    };
-    let variants: [(&GrayImage, u32); 3] = [(&full, 6), (&full, 11), (&band_up, 6)];
-    let mut best: Option<(f64, String)> = None;
-    for (i, (image, psm)) in variants.iter().enumerate() {
-        let png = save_png(image, tmp.path(), &format!("bidir{i}")).ok()?;
-        let words = match run_tesseract(&png, *psm) {
-            Ok(w) => w,
-            Err(_) => continue,
-        };
-        for (ri, read) in words.iter().enumerate() {
-            let rdig = scan_digits(&read.text);
-            let ractual = read.text.chars().filter(|c| c.is_ascii_digit()).count();
-            if rdig.len() < 4 || ractual < 4 || read.height == 0 {
-                continue;
-            }
-            let r_left = read.left as f64;
-            let r_w = read.width.max(1) as f64;
-            let r_h = read.height.max(1) as f64;
-            let r_cy = read.top as f64 + r_h / 2.0;
-            for (ci, code) in words.iter().enumerate() {
-                if ri == ci || code.width == 0 || code.height == 0 {
-                    continue;
-                }
-                let raw = clean_scan_token(&code.text);
-                if raw.is_empty() {
-                    continue;
-                }
-                let cdig = scan_digits(&raw);
-                if bidir_register_role(&cdig).is_none() {
-                    continue;
-                }
-                let c_left = code.left as f64;
-                let c_h = code.height as f64;
-                let c_cy = code.top as f64 + c_h / 2.0;
-                if c_left < r_left + r_w * 0.55 || c_left > r_left + r_w * 2.6 {
-                    continue;
-                }
-                if c_h > r_h * 1.25 || (c_cy - r_cy).abs() > r_h * 1.35 {
-                    continue;
-                }
-                let score = code.conf + 30.0 - ((c_cy - r_cy).abs() / r_h) * 10.0 - ((c_left - (r_left + r_w)) / r_w) * 5.0;
-                if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
-                    best = Some((score, cdig));
-                }
+    let mut votes: HashMap<String, usize> = HashMap::new();
+    let try_threshold = |pct: f32, votes: &mut HashMap<String, usize>| -> Option<()> {
+        let cut = (255.0 * pct).round() as u8;
+        let mut bin = up.clone();
+        for p in bin.pixels_mut() {
+            p.0[0] = if p.0[0] > cut { 255 } else { 0 };
+        }
+        let png = save_png(&bin, tmp.path(), &format!("code{}", (pct * 100.0) as u32)).ok()?;
+        if let Some(digits) = run_tesseract_digits(&png) {
+            if bidir_register_role(&digits).is_some() {
+                *votes.entry(digits).or_insert(0) += 1;
             }
         }
+        Some(())
+    };
+    for pct in [0.30f32, 0.32] {
+        try_threshold(pct, &mut votes)?;
     }
-    best.map(|(_, c)| c)
+    if votes.is_empty() {
+        for pct in [0.28f32, 0.34] {
+            try_threshold(pct, &mut votes)?;
+        }
+    }
+    let mut best: Option<(usize, String)> = None;
+    let mut tie = false;
+    for (code, count) in votes {
+        match &best {
+            Some((bc, _)) if *bc > count => {}
+            Some((bc, _)) if *bc < count => {
+                best = Some((count, code));
+                tie = false;
+            }
+            Some(_) => tie = true,
+            None => best = Some((count, code)),
+        }
+    }
+    if tie {
+        return None;
+    }
+    best.map(|(_, code)| code)
 }
 
 /// OCR the printed label text of a meter photo at a given clockwise rotation.
@@ -799,7 +931,7 @@ pub fn ocr_serial_text(path: &Path) -> Result<String> {
     ocr_serial_text_at(path, 0, false)
 }
 
-/// Convert a token like `O12345`, `l2O`, `S60` into digits. Returns `None` when the token contains
+/// Convert a token like `O26367`, `l2O`, `S60` into digits. Returns `None` when the token contains
 /// characters that cannot plausibly be a register digit.
 fn digits_from_token(raw: &str) -> Option<String> {
     let mut out = String::new();
@@ -1165,22 +1297,22 @@ mod tests {
 
     #[test]
     fn best_valid_candidate_skips_invalid_candidates() {
-        // Previous reading 10000: 009900 would go backwards and 010050 is valid.
+        // Previous reading 26367: 026267 would go backwards and 026367 is valid.
         let res = OcrResult {
-            candidates: vec![cand("009900", 200.0), cand("010050", 180.0)],
+            candidates: vec![cand("026267", 200.0), cand("026367", 180.0)],
             excerpts: vec![],
         };
-        let best = best_valid_candidate(&res, 6, Some(10000.0), 9).unwrap();
-        assert_eq!(best.digits, "010050");
+        let best = best_valid_candidate(&res, 6, Some(26367.0), 9).unwrap();
+        assert_eq!(best.digits, "026367");
     }
 
     #[test]
     fn no_valid_candidate_returns_none() {
         let res = OcrResult {
-            candidates: vec![cand("009900", 200.0)],
+            candidates: vec![cand("026267", 200.0)],
             excerpts: vec![],
         };
-        assert!(best_valid_candidate(&res, 6, Some(10000.0), 9).is_none());
+        assert!(best_valid_candidate(&res, 6, Some(26367.0), 9).is_none());
     }
 
     #[test]
@@ -1245,5 +1377,6 @@ mod tests {
         assert_eq!(bidir_register_role("2"), Some("export"));
         assert_eq!(bidir_register_role("4808"), None);
     }
+
 
 }
