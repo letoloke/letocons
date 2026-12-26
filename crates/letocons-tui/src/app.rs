@@ -273,6 +273,8 @@ pub struct PhotoConfirm {
     /// Every numeric-looking token found in the photo by the all-numbers scan.
     pub numbers: Vec<ScanNumber>,
     pub number_sel: usize,
+    /// Small bidirectional register code detected near the LCD (e.g. "1" or "23").
+    pub bidir_code: Option<String>,
     pub error: Option<String>,
     /// `Some((actual, total))` while verifying a photo batch.
     pub batch_progress: Option<(usize, usize)>,
@@ -1784,7 +1786,13 @@ impl App {
             }
         };
         let numbers = ocr::scan_numbers_at(Path::new(&path), rotation).unwrap_or_default();
-        if let Some(pc) = self.make_photo_confirm(path, ocr, numbers, meter_idx, None, Some((index + 1, total))) {
+        let assigned_bidir = meters.get(meter_idx).map(|m| m.meter_type == "bidirectional").unwrap_or(false);
+        let bidir_code = if assigned_bidir {
+            ocr::detect_bidir_code_at(Path::new(&path), rotation)
+        } else {
+            None
+        };
+        if let Some(pc) = self.make_photo_confirm(path, ocr, numbers, bidir_code, meter_idx, None, Some((index + 1, total))) {
             self.overlay = Some(Overlay::Photo(pc));
         } else {
             self.batch = None;
@@ -1799,6 +1807,7 @@ impl App {
         path: String,
         ocr: OcrResult,
         numbers: Vec<ScanNumber>,
+        bidir_code: Option<String>,
         meter_idx: usize,
         register_id: Option<i64>,
         batch_progress: Option<(usize, usize)>,
@@ -1809,13 +1818,24 @@ impl App {
         if registers.is_empty() {
             return None;
         }
+        let default_register_idx = registers
+            .iter()
+            .position(|r| r.enabled && r.role == RegisterRole::Consumption)
+            .unwrap_or(0);
+        let mapped_role = if meter.meter_type == "bidirectional" {
+            bidir_code
+                .as_deref()
+                .and_then(ocr::bidir_register_role)
+                .and_then(RegisterRole::parse)
+        } else {
+            None
+        };
         let register_idx = register_id
             .and_then(|id| registers.iter().position(|r| r.id == id))
             .unwrap_or_else(|| {
-                registers
-                    .iter()
-                    .position(|r| r.enabled && r.role == RegisterRole::Consumption)
-                    .unwrap_or(0)
+                mapped_role
+                    .and_then(|role| registers.iter().position(|r| r.enabled && r.role == role))
+                    .unwrap_or(default_register_idx)
             });
         let filename = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
         let date = ocr::photo_taken_date(Path::new(&path))
@@ -1839,6 +1859,7 @@ impl App {
             top_candidates: Vec::new(),
             numbers,
             number_sel,
+            bidir_code,
             error: None,
             batch_progress,
         };
@@ -2028,11 +2049,22 @@ impl App {
         let meters = self.meters();
         if let Some(m) = meters.get(pc.meter_idx) {
             pc.registers = self.db.list_registers(m.id).unwrap_or_default();
-            pc.register_idx = pc
+            let default_idx = pc
                 .registers
                 .iter()
                 .position(|r| r.enabled && r.role == RegisterRole::Consumption)
                 .unwrap_or(0);
+            let mapped_role = if m.meter_type == "bidirectional" {
+                pc.bidir_code
+                    .as_deref()
+                    .and_then(ocr::bidir_register_role)
+                    .and_then(RegisterRole::parse)
+            } else {
+                None
+            };
+            pc.register_idx = mapped_role
+                .and_then(|role| pc.registers.iter().position(|r| r.enabled && r.role == role))
+                .unwrap_or(default_idx);
             pc.value_touched = false;
             self.recompute_photo_candidates(pc, true);
         }

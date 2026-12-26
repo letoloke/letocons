@@ -276,6 +276,7 @@ pub const PAIRS: &[(&str, &str)] = &[
     ("purgar fotos con más de 90 días", "purge photos older than 90 days"),
     ("paquete enviado por localsend a", "package sent via LocalSend to"),
     ("no se pudo reordenar el medidor", "Could not reorder meter"),
+    ("código bidireccional detectado:", "Bidirectional register code detected:"),
     ("exportar paquete .letocons.zip", "export .letocons.zip package"),
     ("importar paquete desde archivo", "import package from file"),
     ("＋ nueva meta (consumo o costo)", "＋ new target (usage or cost)"),

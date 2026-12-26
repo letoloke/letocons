@@ -351,6 +351,51 @@ private fun mergeScanNumbers(items: List<ScanNumber>): List<ScanNumber> {
     return found.values.sortedWith(compareByDescending<ScanNumber> { it.confidence }.thenByDescending { it.digits.length }).take(40)
 }
 
+data class BidirCode(val code: String, val role: String)
+
+/** Detect the small bidirectional register code next to the big LCD reading (1/01 vs 23/2/2.8.0). */
+private fun detectBidirCode(result: Text?, imgW: Int, imgH: Int): BidirCode? {
+    if (result == null || imgW <= 0 || imgH <= 0) return null
+    data class El(val text: String, val digits: String, val role: String, val box: android.graphics.Rect)
+    val els = ArrayList<El>()
+    for (block in result.textBlocks) {
+        for (line in block.lines) {
+            for (el in line.elements) {
+                val raw = cleanScanToken(el.text)
+                if (raw.isEmpty()) continue
+                val box = el.boundingBox ?: continue
+                val digits = scanDigitsOf(raw)
+                val role = bidirRegisterRole(digits).orEmpty()
+                els.add(El(raw, digits, role, box))
+            }
+        }
+    }
+    val reads = els.filter { it.digits.length >= 4 && it.text.count { c -> c.isDigit() } >= 4 }
+    var best: BidirCode? = null
+    var bestScore = Double.NEGATIVE_INFINITY
+    for (c in els) {
+        if (c.role.isEmpty()) continue
+        for (r in reads) {
+            if (r === c) continue
+            val rBox = r.box
+            val cBox = c.box
+            if (rBox.width() <= 0 || rBox.height() <= 0 || cBox.width() <= 0 || cBox.height() <= 0) continue
+            if (cBox.left < rBox.right - rBox.width() * 0.15f) continue
+            if (cBox.left > rBox.right + rBox.width() * 1.6f) continue
+            if (cBox.height() > rBox.height() * 1.35f) continue
+            val dy = kotlin.math.abs(cBox.exactCenterY() - rBox.exactCenterY())
+            if (dy > rBox.height() * 1.35f) continue
+            val dx = (cBox.left - rBox.right).coerceAtLeast(0).toDouble() / rBox.width()
+            val score = 100.0 - (dy / rBox.height()) * 30.0 - dx * 20.0 - (cBox.width().toDouble() / rBox.width()) * 5.0
+            if (score > bestScore) {
+                bestScore = score
+                best = BidirCode(c.digits, c.role)
+            }
+        }
+    }
+    return best
+}
+
 fun validCandidate(c: OcrCandidate, prev: Double?, days: Long): Boolean {
     if (prev == null) return true
     val delta = c.value - prev
@@ -974,6 +1019,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var assigned by remember { mutableStateOf<Map<Int, Long>>(emptyMap()) }
     var ocrTexts by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrNumbers by remember { mutableStateOf<Map<Int, List<ScanNumber>>>(emptyMap()) }
+    var ocrBidirCodes by remember { mutableStateOf<Map<Int, BidirCode>>(emptyMap()) }
     var ocrRotations by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
     var ocrFocus by remember { mutableStateOf<Map<Int, PhotoFocus>>(emptyMap()) }
     var photoTaken by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
@@ -993,6 +1039,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         assigned = emptyMap()
         ocrTexts = emptyMap()
         ocrNumbers = emptyMap()
+        ocrBidirCodes = emptyMap()
         ocrRotations = emptyMap()
         ocrFocus = emptyMap()
         photoTaken = emptyMap()
@@ -1025,12 +1072,14 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
             val outcome = recognizeMeterText(ctx, uri, active)
             ocrTexts = ocrTexts + (index to outcome.text)
             ocrNumbers = ocrNumbers + (index to outcome.numbers)
+            if (outcome.bidirCode != null) ocrBidirCodes = ocrBidirCodes + (index to outcome.bidirCode) else ocrBidirCodes = ocrBidirCodes - index
             ocrRotations = ocrRotations + (index to outcome.rotation)
             ocrFocus = ocrFocus + (index to outcome.focus)
         } catch (e: Exception) {
             ocrErrors = ocrErrors + (index to (e.message ?: "error"))
             ocrTexts = ocrTexts + (index to "")
             ocrNumbers = ocrNumbers + (index to emptyList())
+            ocrBidirCodes = ocrBidirCodes - index
             ocrRotations = ocrRotations + (index to 0)
             ocrFocus = ocrFocus + (index to PhotoFocus(0.5f, 0.62f, 2f))
         } finally {
@@ -1046,6 +1095,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         assigned = emptyMap()
         ocrTexts = emptyMap()
         ocrNumbers = emptyMap()
+        ocrBidirCodes = emptyMap()
         ocrRotations = emptyMap()
         ocrFocus = emptyMap()
         photoTaken = emptyMap()
@@ -1082,6 +1132,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 assigned = emptyMap()
                 ocrTexts = emptyMap()
                 ocrNumbers = emptyMap()
+                ocrBidirCodes = emptyMap()
                 ocrRotations = emptyMap()
                 ocrFocus = emptyMap()
                 photoTaken = emptyMap()
@@ -1179,6 +1230,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 total = total,
                                 ocrText = text,
                                 numbers = ocrNumbers[index] ?: emptyList(),
+                                bidirCode = ocrBidirCodes[index],
                                 ocrError = ocrErrors[index],
                                 rotation = ocrRotations[index] ?: 0,
                                 assignedMeterId = assigned[index],
@@ -1199,12 +1251,14 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                                 val outcome = recognizeRotatedText(ctx, uri, nextRot)
                                                 ocrTexts = ocrTexts + (idx to outcome.text)
                                                 ocrNumbers = ocrNumbers + (idx to outcome.numbers)
+                                                if (outcome.bidirCode != null) ocrBidirCodes = ocrBidirCodes + (idx to outcome.bidirCode) else ocrBidirCodes = ocrBidirCodes - idx
                                                 ocrRotations = ocrRotations + (idx to outcome.rotation)
                                                 ocrFocus = ocrFocus + (idx to outcome.focus)
                                                 ocrErrors = ocrErrors - idx
                                             } catch (e: Exception) {
                                                 ocrTexts = ocrTexts + (idx to "")
                                                 ocrNumbers = ocrNumbers + (idx to emptyList())
+                                                ocrBidirCodes = ocrBidirCodes - idx
                                                 ocrErrors = ocrErrors + (idx to (e.message ?: "error"))
                                             } finally {
                                                 rerotating = false
@@ -1225,7 +1279,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
 
 private data class PhotoFocus(val x: Float = 0.5f, val y: Float = 0.62f, val zoom: Float = 2f)
 
-private data class OcrOutcome(val text: String, val rotation: Int, val focus: PhotoFocus = PhotoFocus(), val numbers: List<ScanNumber> = emptyList())
+private data class OcrOutcome(val text: String, val rotation: Int, val focus: PhotoFocus = PhotoFocus(), val numbers: List<ScanNumber> = emptyList(), val bidirCode: BidirCode? = null)
 
 /** Find the OCR line that most looks like the LCD reading digits and use its box to zoom the preview. */
 private fun readingFocus(result: com.google.mlkit.vision.text.Text?, imgW: Int, imgH: Int): PhotoFocus? {
@@ -1311,7 +1365,7 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
             y0f: Float,
             y1f: Float,
             targetW: Int,
-        ): Pair<String, List<ScanNumber>> {
+        ): Triple<String, List<ScanNumber>, BidirCode?> {
             return withContext(Dispatchers.IO) {
                 try {
                     val y0 = (bmp.height * y0f).toInt().coerceIn(0, bmp.height - 1)
@@ -1322,8 +1376,12 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
                         crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
                     ) else crop
                     val result = recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult()
-                    result.text to extractScanNumbers(result, scaled.width, scaled.height, y0f, y1f - y0f)
-                } catch (_: Exception) { "" to emptyList() }
+                    Triple(
+                        result.text,
+                        extractScanNumbers(result, scaled.width, scaled.height, y0f, y1f - y0f),
+                        detectBidirCode(result, scaled.width, scaled.height),
+                    )
+                } catch (_: Exception) { Triple("", emptyList(), null) }
             }
         }
 
@@ -1332,7 +1390,7 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
         var bestKey = Long.MIN_VALUE
         for (rot in listOf(0, 90, 180, 270)) {
             val rb = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, rot) }
-            val (qt, _) = bandPass(rb, 0.05f, 0.44f, 2400)
+            val (qt, _, _) = bandPass(rb, 0.05f, 0.44f, 2400)
             val qm = matchSerialText(qt, meters)
             val top = qm.guesses.firstOrNull()?.score ?: 0
             val tier = if (qm.confidentMeterId != null) 2 else if (qm.guesses.isNotEmpty()) 1 else 0
@@ -1351,19 +1409,21 @@ private suspend fun recognizeMeterText(ctx: Context, uri: Uri, meters: List<Mete
         val full = fullResult?.text ?: ""
         if (full.isNotBlank()) texts.add(full)
         allNumbers.addAll(extractScanNumbers(fullResult, upright.width, upright.height))
+        var bidirCode = detectBidirCode(fullResult, upright.width, upright.height)
         val passes = listOf(
             Triple(0.00f, 0.66f, 2400),
             Triple(0.06f, 0.42f, 2800),
             Triple(0.20f, 0.55f, 2800),
         )
         for ((y0, y1, w) in passes) {
-            val (t, nums) = bandPass(upright, y0, y1, w)
+            val (t, nums, code) = bandPass(upright, y0, y1, w)
             if (t.isNotBlank()) texts.add(t)
             allNumbers.addAll(nums)
+            if (bidirCode == null && code != null) bidirCode = code
         }
         if (texts.isEmpty() && bestText.isNotBlank()) texts.add(bestText)
         val focus = readingFocus(fullResult, upright.width, upright.height) ?: PhotoFocus(0.5f, 0.62f, 2f)
-        return OcrOutcome(texts.joinToString("\n"), bestRot, focus, mergeScanNumbers(allNumbers))
+        return OcrOutcome(texts.joinToString("\n"), bestRot, focus, mergeScanNumbers(allNumbers), bidirCode)
     } finally {
         try { recognizer.close() } catch (_: Exception) {}
     }
@@ -1378,7 +1438,7 @@ private suspend fun recognizeRotatedText(ctx: Context, uri: Uri, rotationDegrees
         if (base == null || base.width <= 50 || base.height <= 50) return OcrOutcome("", rot, PhotoFocus(0.5f, 0.62f, 2f))
         val upright = withContext(Dispatchers.IO) { rotateBitmapClockwise(base, rot) }
 
-        suspend fun bandPass(y0f: Float, y1f: Float, targetW: Int): Pair<String, List<ScanNumber>> {
+        suspend fun bandPass(y0f: Float, y1f: Float, targetW: Int): Triple<String, List<ScanNumber>, BidirCode?> {
             return withContext(Dispatchers.IO) {
                 try {
                     val y0 = (upright.height * y0f).toInt().coerceIn(0, upright.height - 1)
@@ -1389,8 +1449,12 @@ private suspend fun recognizeRotatedText(ctx: Context, uri: Uri, rotationDegrees
                         crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true
                     ) else crop
                     val result = recognizer.process(InputImage.fromBitmap(scaled, 0)).awaitResult()
-                    result.text to extractScanNumbers(result, scaled.width, scaled.height, y0f, y1f - y0f)
-                } catch (_: Exception) { "" to emptyList() }
+                    Triple(
+                        result.text,
+                        extractScanNumbers(result, scaled.width, scaled.height, y0f, y1f - y0f),
+                        detectBidirCode(result, scaled.width, scaled.height),
+                    )
+                } catch (_: Exception) { Triple("", emptyList(), null) }
             }
         }
 
@@ -1402,18 +1466,20 @@ private suspend fun recognizeRotatedText(ctx: Context, uri: Uri, rotationDegrees
         val full = fullResult?.text ?: ""
         if (full.isNotBlank()) texts.add(full)
         allNumbers.addAll(extractScanNumbers(fullResult, upright.width, upright.height))
+        var bidirCode = detectBidirCode(fullResult, upright.width, upright.height)
         val passes = listOf(
             Triple(0.00f, 0.66f, 2400),
             Triple(0.06f, 0.42f, 2800),
             Triple(0.20f, 0.55f, 2800),
         )
         for ((y0, y1, w) in passes) {
-            val (t, nums) = bandPass(y0, y1, w)
+            val (t, nums, code) = bandPass(y0, y1, w)
             if (t.isNotBlank()) texts.add(t)
             allNumbers.addAll(nums)
+            if (bidirCode == null && code != null) bidirCode = code
         }
         val focus = readingFocus(fullResult, upright.width, upright.height) ?: PhotoFocus(0.5f, 0.62f, 2f)
-        return OcrOutcome(texts.joinToString("\n"), rot, focus, mergeScanNumbers(allNumbers))
+        return OcrOutcome(texts.joinToString("\n"), rot, focus, mergeScanNumbers(allNumbers), bidirCode)
     } finally {
         try { recognizer.close() } catch (_: Exception) {}
     }
@@ -1776,6 +1842,7 @@ private fun BatchVerifyStep(
     total: Int,
     ocrText: String,
     numbers: List<ScanNumber>,
+    bidirCode: BidirCode?,
     ocrError: String?,
     rotation: Int,
     assignedMeterId: Long?,
@@ -1790,8 +1857,15 @@ private fun BatchVerifyStep(
     val today = LocalDate.now()
     val initialName = remember(uri) { displayNameOf(ctx, uri) }
     val initialMeter = active.firstOrNull { it.id == assignedMeterId } ?: active.firstOrNull()
+    fun registerFor(m: Meter?): Long {
+        if (m == null) return -1L
+        if (m.meterType == "bidirectional" && bidirCode != null) {
+            m.registers.firstOrNull { it.enabled && it.role == bidirCode.role }?.let { return it.id }
+        }
+        return Store.defaultRegister(m)?.id ?: -1L
+    }
     var meterId by remember(index) { mutableStateOf(initialMeter?.id ?: -1L) }
-    var registerId by remember(index) { mutableStateOf(initialMeter?.let { Store.defaultRegister(it)?.id } ?: -1L) }
+    var registerId by remember(index) { mutableStateOf(registerFor(initialMeter)) }
     val formMeter = active.firstOrNull { it.id == meterId } ?: initialMeter
     val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
     val exifDate = photoTakenAt?.substringBefore('T')?.let { parseDateLoose(it) }
@@ -1805,6 +1879,18 @@ private fun BatchVerifyStep(
     val expected = expectedDigits(formMeter)
     val candidates = remember(ocrText, expected) { extractOcrCandidates(ocrText, expected) }
     val parsedDate = parseDateLoose(date)
+    LaunchedEffect(bidirCode) {
+        if (bidirCode != null) {
+            val m = active.firstOrNull { it.id == meterId }
+            if (m?.meterType == "bidirectional") {
+                val r = m.registers.firstOrNull { it.enabled && it.role == bidirCode.role }
+                if (r != null && r.id != registerId) {
+                    registerId = r.id
+                    value = ""; valueTouched = false; error = null
+                }
+            }
+        }
+    }
 
     LaunchedEffect(formMeter?.id, formReg?.id, date, ocrText) {
         if (!valueTouched) {
@@ -1865,12 +1951,16 @@ private fun BatchVerifyStep(
                 }
             }
         }
+        if (formMeter?.meterType == "bidirectional" && bidirCode != null) {
+            val roleLabel = if (bidirCode.role == "export") "Exportación" else "Consumo"
+            Mono("Código bidireccional detectado: ${bidirCode.code} → $roleLabel", color = Green, size = 11, modifier = Modifier.padding(top = 4.dp))
+        }
         Spacer(Modifier.height(6.dp))
         Mono("Medidor (asignado en el paso 1; puedes corregirlo)", color = Muted, size = 11)
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             for (m in active) Chip(m.name, m.id == formMeter?.id) {
                 meterId = m.id
-                registerId = Store.defaultRegister(m)?.id ?: -1L
+                registerId = registerFor(m)
                 value = ""; valueTouched = false; error = null
             }
         }

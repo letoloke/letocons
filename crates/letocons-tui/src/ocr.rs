@@ -660,6 +660,92 @@ pub fn scan_numbers_at(path: &Path, rotation: u32) -> Result<Vec<ScanNumber>> {
     Ok(out)
 }
 
+/// Map a small CFE bidirectional LCD register code (under `kW` on MIAL CP-20SE-12S etc.)
+/// to a register role. 1/01 = received/consumed, 23 (or 2/2.8.0) = delivered/exported.
+pub fn bidir_register_role(raw: &str) -> Option<&'static str> {
+    let t: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let t = t.trim_matches('.');
+    match t {
+        "1" | "01" | "001" => Some("consumption"),
+        "23" | "023" | "2" | "02" | "002" | "2.8.0" | "2.8" | "280" | "28" => Some("export"),
+        _ => None,
+    }
+}
+
+/// Best-effort detection of the small bidirectional register code beside the LCD reading.
+/// Only runs a few Tesseract word-box passes; returns the code digits (e.g. "1" or "23").
+pub fn detect_bidir_code_at(path: &Path, rotation: u32) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    let img = load_image(path).ok()?;
+    let gray = rotate_gray(&fit_max_dim(&img.to_luma8(), 1800), rotation);
+    let (w, h) = gray.dimensions();
+    let tmp = tempfile::tempdir().ok()?;
+    let full = auto_level(&gray);
+    let band_y0 = ((h as f32) * 0.28) as u32;
+    let band_h = ((h as f32) * 0.55) as u32;
+    let band_h = band_h.min(h.saturating_sub(band_y0)).max(1);
+    let band = auto_level(&crop_imm(&gray, 0, band_y0, w, band_h).to_image());
+    let band_up = if band.width() < 1600 {
+        let s = 1600.0 / band.width().max(1) as f32;
+        resize(&band, (band.width() as f32 * s) as u32, (band.height() as f32 * s) as u32, FilterType::Lanczos3)
+    } else {
+        band
+    };
+    let variants: [(&GrayImage, u32); 3] = [(&full, 6), (&full, 11), (&band_up, 6)];
+    let mut best: Option<(f64, String)> = None;
+    for (i, (image, psm)) in variants.iter().enumerate() {
+        let png = save_png(image, tmp.path(), &format!("bidir{i}")).ok()?;
+        let words = match run_tesseract(&png, *psm) {
+            Ok(w) => w,
+            Err(_) => continue,
+        };
+        for (ri, read) in words.iter().enumerate() {
+            let rdig = scan_digits(&read.text);
+            let ractual = read.text.chars().filter(|c| c.is_ascii_digit()).count();
+            if rdig.len() < 4 || ractual < 4 || read.height == 0 {
+                continue;
+            }
+            let r_left = read.left as f64;
+            let r_w = read.width.max(1) as f64;
+            let r_h = read.height.max(1) as f64;
+            let r_cy = read.top as f64 + r_h / 2.0;
+            for (ci, code) in words.iter().enumerate() {
+                if ri == ci || code.width == 0 || code.height == 0 {
+                    continue;
+                }
+                let raw = clean_scan_token(&code.text);
+                if raw.is_empty() {
+                    continue;
+                }
+                let cdig = scan_digits(&raw);
+                if bidir_register_role(&cdig).is_none() {
+                    continue;
+                }
+                let c_left = code.left as f64;
+                let c_h = code.height as f64;
+                let c_cy = code.top as f64 + c_h / 2.0;
+                if c_left < r_left + r_w * 0.55 || c_left > r_left + r_w * 2.6 {
+                    continue;
+                }
+                if c_h > r_h * 1.25 || (c_cy - r_cy).abs() > r_h * 1.35 {
+                    continue;
+                }
+                let score = code.conf + 30.0 - ((c_cy - r_cy).abs() / r_h) * 10.0 - ((c_left - (r_left + r_w)) / r_w) * 5.0;
+                if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                    best = Some((score, cdig));
+                }
+            }
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
 /// OCR the printed label text of a meter photo at a given clockwise rotation.
 ///
 /// `quick = true` runs a single whole-image pass (used to screen the four orientations);
@@ -1148,6 +1234,16 @@ mod tests {
         assert_eq!(scan_value_text("620.6", "6206"), "620.6");
         assert_eq!(scan_value_text("620,6", "6206"), "620.6");
         assert_eq!(scan_value_text("25-15207403", "2515207403"), "2515207403");
+    }
+
+    #[test]
+    fn bidir_register_codes() {
+        assert_eq!(bidir_register_role("1"), Some("consumption"));
+        assert_eq!(bidir_register_role("01"), Some("consumption"));
+        assert_eq!(bidir_register_role("23"), Some("export"));
+        assert_eq!(bidir_register_role("2.8.0"), Some("export"));
+        assert_eq!(bidir_register_role("2"), Some("export"));
+        assert_eq!(bidir_register_role("4808"), None);
     }
 
 }

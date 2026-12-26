@@ -1,6 +1,7 @@
 //! Rendering for the btop-style TUI.
 
 use crate::app::*;
+use crate::ocr;
 use crate::i18n;
 use crate::theme::{luminance, mix, Theme};
 use chrono::{Datelike, Duration, Local, NaiveDate};
@@ -2578,6 +2579,23 @@ impl App {
             }
             put(frame.buffer_mut(), pi, pi.x, y, &clip(&list, pi.width as usize), fg(t, t.muted));
             y += 1;
+        }
+        let is_bidir = meters.get(pc.meter_idx).map(|m| m.meter_type == "bidirectional").unwrap_or(false);
+        if is_bidir {
+            if let Some(code) = &pc.bidir_code {
+                let role_label = ocr::bidir_register_role(code)
+                    .map(|r| if r == "export" { "Exportación" } else { "Consumo" })
+                    .unwrap_or("—");
+                put(
+                    frame.buffer_mut(),
+                    pi,
+                    pi.x,
+                    y,
+                    &clip(&format!("Código bidireccional detectado: {} → {}", code, role_label), pi.width as usize),
+                    bold(t, t.ok),
+                );
+                y += 1;
+            }
         }
         y += 1;
         let label_w = 12usize;

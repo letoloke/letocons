@@ -332,4 +332,13 @@ class LogicTest {
         assertEquals(restored.groups.electricity, back.groups.electricity)
         assertEquals(restored.groups.water, back.groups.water)
     }
+    @Test fun bidirectionalRegisterCodeMapping() {
+        assertEquals("consumption", bidirRegisterRole("1"))
+        assertEquals("consumption", bidirRegisterRole("01"))
+        assertEquals("export", bidirRegisterRole("23"))
+        assertEquals("export", bidirRegisterRole("2"))
+        assertEquals("export", bidirRegisterRole("2.8.0"))
+        assertNull(bidirRegisterRole("4808"))
+    }
+
 }

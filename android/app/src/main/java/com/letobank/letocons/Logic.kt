@@ -533,6 +533,16 @@ fun stripCfePrefix(normalized: String): String =
 /** Significant serial part used for matching: uppercase alphanumerics without an optional CFE prefix. */
 fun serialCore(raw: String): String = stripCfePrefix(normalizeSerial(raw))
 
+/** Map a small CFE bidirectional LCD register code (under kW) to a register role. */
+fun bidirRegisterRole(raw: String): String? {
+    val t = raw.trim().uppercase().filter { it.isLetterOrDigit() || it == '.' }.trim('.')
+    return when (t) {
+        "1", "01", "001" -> "consumption"
+        "23", "023", "2", "02", "002", "2.8.0", "2.8", "280", "28" -> "export"
+        else -> null
+    }
+}
+
 fun canonicalSerial(s: String): String = buildString {
     for (c in normalizeSerial(s)) {
         append(

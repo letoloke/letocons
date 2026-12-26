@@ -234,6 +234,7 @@ val TRANSLATION_PAIRS: List<Pair<String, String>> = listOf(
     "purgar fotos con más de 90 días" to "purge photos older than 90 days",
     "paquete enviado por localsend a" to "package sent via LocalSend to",
     "no se pudo reordenar el medidor" to "Could not reorder meter",
+    "código bidireccional detectado:" to "Bidirectional register code detected:",
     "exportar paquete .letocons.zip" to "export .letocons.zip package",
     "importar paquete desde archivo" to "import package from file",
     "＋ nueva meta (consumo o costo)" to "＋ new target (usage or cost)",
