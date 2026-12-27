@@ -1,7 +1,7 @@
 //! Application state, form/modal logic and key/mouse handling for the TUI.
 
 use crate::config::{save_config, Config, Paths};
-use crate::ocr::{self, adjusted_score, best_valid_candidate, candidate_is_valid, OcrCandidate, OcrResult, ScanNumber};
+use crate::ocr::{self, adjusted_score, best_valid_candidate, candidate_is_valid, ImagePreview, OcrCandidate, OcrResult, ScanNumber};
 use crate::theme::{Theme, ThemeWatcher};
 use chrono::{Datelike, Duration, Local, NaiveDate, Utc};
 use letocons_core::analysis::*;
@@ -275,6 +275,8 @@ pub struct PhotoConfirm {
     pub number_sel: usize,
     /// Small bidirectional register code detected near the LCD (e.g. "1" or "23").
     pub bidir_code: Option<String>,
+    /// Small RGB preview for inline terminal display of the photo.
+    pub preview: Option<ImagePreview>,
     pub error: Option<String>,
     /// `Some((actual, total))` while verifying a photo batch.
     pub batch_progress: Option<(usize, usize)>,
@@ -299,6 +301,8 @@ pub struct AssignConfirm {
     /// Every numeric-looking token found in the photo, so the user can pick the serial.
     pub numbers: Vec<ScanNumber>,
     pub number_sel: usize,
+    /// Small RGB preview for inline terminal display of the photo.
+    pub preview: Option<ImagePreview>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1604,6 +1608,7 @@ impl App {
                 })
                 .unwrap_or(0)
         };
+        let preview = ocr::photo_preview(Path::new(&path), rotation, 96, 128);
         self.overlay = Some(Overlay::Assign(AssignConfirm {
             batch_index: index,
             total,
@@ -1616,6 +1621,7 @@ impl App {
             auto_meter_id,
             numbers,
             number_sel,
+            preview,
         }));
     }
 
@@ -1792,7 +1798,8 @@ impl App {
         } else {
             None
         };
-        if let Some(pc) = self.make_photo_confirm(path, ocr, numbers, bidir_code, meter_idx, None, Some((index + 1, total))) {
+        let preview = ocr::photo_preview(Path::new(&path), rotation, 96, 128);
+        if let Some(pc) = self.make_photo_confirm(path, ocr, numbers, bidir_code, preview, meter_idx, None, Some((index + 1, total))) {
             self.overlay = Some(Overlay::Photo(pc));
         } else {
             self.batch = None;
@@ -1808,6 +1815,7 @@ impl App {
         ocr: OcrResult,
         numbers: Vec<ScanNumber>,
         bidir_code: Option<String>,
+        preview: Option<ImagePreview>,
         meter_idx: usize,
         register_id: Option<i64>,
         batch_progress: Option<(usize, usize)>,
@@ -1860,6 +1868,7 @@ impl App {
             numbers,
             number_sel,
             bidir_code,
+            preview,
             error: None,
             batch_progress,
         };

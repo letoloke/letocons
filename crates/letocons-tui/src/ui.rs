@@ -2191,11 +2191,22 @@ impl App {
     }
 
     fn draw_assign_overlay(&self, frame: &mut Frame, area: Rect, ac: &AssignConfirm, t: &Theme) {
-        let pop = centered(area, 86, 82, 68, 18);
+        let pop = centered(area, 94, 90, 76, 20);
         frame.render_widget(Clear, pop);
         frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
         frame.render_widget(panel(format!("Asignar foto {}/{} · verifica la serie del medidor", ac.batch_index + 1, ac.total), t, true), pop);
         let pi = inner(pop);
+        let content = if pi.width >= 96 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(38), Constraint::Length(1), Constraint::Min(40)])
+                .split(pi);
+            draw_photo_preview_panel(frame, cols[0], &ac.preview, t);
+            cols[2]
+        } else {
+            pi
+        };
+        let pi = content;
         let meters = self.meters();
         let meter_name = |id: i64| meters.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
         let mut y = pi.y;
@@ -2523,7 +2534,7 @@ impl App {
     }
 
     fn draw_photo_confirm(&self, frame: &mut Frame, area: Rect, pc: &PhotoConfirm, t: &Theme) {
-        let pop = centered(area, 86, 86, 66, 17);
+        let pop = centered(area, 94, 92, 76, 20);
         frame.render_widget(Clear, pop);
         frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
         let title = match pc.batch_progress {
@@ -2532,6 +2543,17 @@ impl App {
         };
         frame.render_widget(panel(title, t, true), pop);
         let pi = inner(pop);
+        let content = if pi.width >= 96 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(38), Constraint::Length(1), Constraint::Min(40)])
+                .split(pi);
+            draw_photo_preview_panel(frame, cols[0], &pc.preview, t);
+            cols[2]
+        } else {
+            pi
+        };
+        let pi = content;
         let meters = self.meters();
         let mut y = pi.y;
         // File.
@@ -2717,6 +2739,58 @@ fn tail_clip(s: &str, max: usize) -> String {
         w += cw;
     }
     format!("…{out}")
+}
+
+fn draw_photo_preview_panel(frame: &mut Frame, area: Rect, preview: &Option<ocr::ImagePreview>, t: &Theme) {
+    frame.render_widget(panel("Foto", t, true), area);
+    let i = inner(area);
+    if i.width == 0 || i.height == 0 {
+        return;
+    }
+    let Some(p) = preview else {
+        frame.render_widget(
+            Paragraph::new(tr_text("Vista previa no disponible")).style(fg(t, t.muted)).wrap(Wrap { trim: true }),
+            i,
+        );
+        return;
+    };
+    if p.width == 0 || p.height == 0 || p.rgb.len() < (p.width * p.height * 3) as usize {
+        return;
+    }
+    let pw = i.width as u32;
+    let ph = (i.height as u32) * 2;
+    let scale = (pw as f32 / p.width as f32).min(ph as f32 / p.height as f32);
+    let dw = ((p.width as f32 * scale).round() as u32).max(1).min(pw);
+    let dh = ((p.height as f32 * scale).round() as u32).max(1).min(ph);
+    let ox = (pw.saturating_sub(dw)) / 2;
+    let oy = (ph.saturating_sub(dh)) / 2;
+    let bg = match t.bg {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (17, 17, 27),
+    };
+    let pixel = |x: u32, y: u32| -> (u8, u8, u8) {
+        if x < ox || x >= ox + dw || y < oy || y >= oy + dh {
+            return bg;
+        }
+        let sx = ((x - ox) * p.width / dw).min(p.width - 1);
+        let sy = ((y - oy) * p.height / dh).min(p.height - 1);
+        let idx = ((sy * p.width + sx) * 3) as usize;
+        (p.rgb[idx], p.rgb[idx + 1], p.rgb[idx + 2])
+    };
+    for row in 0..i.height {
+        for col in 0..i.width {
+            let (ur, ug, ub) = pixel(col as u32, (row as u32) * 2);
+            let (lr, lg, lb) = pixel(col as u32, (row as u32) * 2 + 1);
+            frame.buffer_mut().set_string(
+                i.x + col,
+                i.y + row,
+                "▀",
+                Style::default()
+                    .fg(Color::Rgb(ur, ug, ub))
+                    .bg(Color::Rgb(lr, lg, lb)),
+            );
+        }
+    }
 }
 
 fn draw_card(frame: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>, t: &Theme) {

@@ -28,6 +28,40 @@ pub struct ScanNumber {
     pub variants: usize,
 }
 
+/// Small RGB preview of a photo for inline terminal rendering (half-block cells).
+#[derive(Debug, Clone)]
+pub struct ImagePreview {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+/// Load a photo (EXIF-normalized, rotated by `rotation`), resize to fit within `max_w`×`max_h`,
+/// and return its RGB pixels for inline TUI preview.
+pub fn photo_preview(path: &Path, rotation: u32, max_w: u32, max_h: u32) -> Option<ImagePreview> {
+    let img = load_image(path).ok()?.to_rgb8();
+    let rot = match rotation % 360 {
+        90 => rotate90(&img),
+        180 => rotate180(&img),
+        270 => rotate270(&img),
+        _ => img,
+    };
+    let (w, h) = rot.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32).min(1.0);
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    let small = if scale < 0.999 {
+        resize(&rot, nw, nh, FilterType::Triangle)
+    } else {
+        rot
+    };
+    let rgb = small.as_raw().clone();
+    Some(ImagePreview { width: small.width(), height: small.height(), rgb })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrCandidate {
     pub digits: String,
