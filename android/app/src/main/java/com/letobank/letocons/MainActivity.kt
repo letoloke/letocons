@@ -1,7 +1,7 @@
 package com.letobank.letocons
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -74,6 +74,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
@@ -427,6 +429,32 @@ private fun createCameraUri(ctx: Context): Uri {
     val dir = File(ctx.cacheDir, "camera").apply { mkdirs() }
     val file = File.createTempFile("foto_", ".jpg", dir)
     return FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+}
+
+/** Build a fresh .letocons.zip in cache/exports and hand it to LocalSend (or the share sheet). */
+private fun shareBundleViaLocalSend(ctx: Context, data: AppData): String {
+    val dir = File(ctx.cacheDir, "exports").apply { mkdirs() }
+    dir.listFiles()?.forEach { if (it.isFile) it.delete() }
+    val file = File(dir, "letocons-${LocalDate.now()}.letocons.zip")
+    file.outputStream().use { Store.exportBundle(ctx, data, it) }
+    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "application/zip"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, file.name)
+        clipData = ClipData.newUri(ctx.contentResolver, "letocons", uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    return try {
+        // LocalSend's Android package handles ACTION_SEND directly; bypass the
+        // chooser when it is installed. Otherwise offer the normal share sheet.
+        val direct = Intent(send).setPackage("org.localsend.localsend_app")
+        ctx.startActivity(direct)
+        "Paquete enviado a LocalSend (${data.meters.size} medidores, sin fotos)."
+    } catch (e: ActivityNotFoundException) {
+        ctx.startActivity(Intent.createChooser(send, "Enviar paquete con LocalSend"))
+        "Elige LocalSend para enviar el paquete (${data.meters.size} medidores, sin fotos)."
+    }
 }
 
 // ------------------------------------------------------------------ activity
@@ -1027,6 +1055,9 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var exactSerialHits by remember { mutableStateOf<Map<Long, Set<Int>>>(emptyMap()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var rerotating by remember { mutableStateOf(false) }
+    var aiResults by remember { mutableStateOf<Map<Int, GeminiAnalysis>>(emptyMap()) }
+    var aiErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var aiLoadingIndex by remember { mutableStateOf<Int?>(null) }
     var savedCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
@@ -1048,6 +1079,9 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         exactSerialHits = emptyMap()
         savedCount = 0
         rerotating = false
+        aiResults = emptyMap()
+        aiErrors = emptyMap()
+        aiLoadingIndex = null
         notice = null
     }
 
@@ -1130,6 +1164,9 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         exactSerialHits = emptyMap()
         savedCount = 0
         rerotating = false
+        aiResults = emptyMap()
+        aiErrors = emptyMap()
+        aiLoadingIndex = null
         notice = if (done > 0) "Lote detenido: $done lectura(s) guardadas; el resto se canceló." else "Lote cancelado; no se guardó ninguna lectura."
         if (done > 0) onReload()
     }
@@ -1168,6 +1205,9 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 exactSerialHits = emptyMap()
                 savedCount = 0
                 rerotating = false
+                aiResults = emptyMap()
+                aiErrors = emptyMap()
+                aiLoadingIndex = null
                 notice = "Lote completado: $saved/$total lecturas guardadas y verificadas."
                 onReload()
                 Toast.makeText(ctx, "Lote completado: $saved/$total lecturas guardadas", Toast.LENGTH_SHORT).show()
@@ -1178,6 +1218,34 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         }
     }
 
+    fun analyzeCurrentAi() {
+        val uri = currentUri ?: return
+        if (aiLoadingIndex != null) return
+        val key = geminiKey(ctx)
+        if (key.isBlank()) {
+            aiErrors = aiErrors + (index to "Configura tu clave de Gemini en Ajustes → Análisis con IA.")
+            return
+        }
+        val idx = index
+        val rot = ocrRotations[idx] ?: 0
+        aiLoadingIndex = idx
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    analyzePhotoWithGemini(ctx, uri, rot, key, geminiModel(ctx))
+                }
+                aiResults = aiResults + (idx to result)
+                aiErrors = aiErrors - idx
+            } catch (e: Exception) {
+                aiErrors = aiErrors + (idx to (e.message ?: "error"))
+            } finally {
+                if (aiLoadingIndex == idx) aiLoadingIndex = null
+            }
+        }
+    }
+
+    val aiConfigured = geminiKey(ctx).isNotBlank()
+    val aiModel = geminiModel(ctx)
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
         if (notice != null) Panel("Aviso") { Mono(notice ?: "", color = Green, size = 12) }
         if (stage == "idle") {
@@ -1191,6 +1259,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                     Button(onClick = { galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.weight(1.4f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("🖼 Elegir fotos (lote)", color = Fg, size = 12, bold = true) }
                 }
                 Mono("Funciona sin conexión (ML Kit en el dispositivo, OCR de etiqueta y lectura). Nada se guarda sin tu confirmación.", color = Muted, size = 11, modifier = Modifier.padding(top = 8.dp))
+                Mono("Opcional: si configuras una clave de Gemini en Ajustes, puedes pulsar 'Analizar con IA' en cada foto para enviarla a Google y recibir una sugerencia de serie, lectura y código de registro.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
                 Mono("Medidores analógicos o series que el OCR no reconozca: eliges el medidor mirando la foto y capturas el valor manualmente.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
                 Mono("Las fotos confirmadas se guardan como auditoría 90 días en el almacenamiento privado de este dispositivo y no se incluyen en el paquete .letocons.zip.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
             }
@@ -1245,6 +1314,12 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                     }
                                 },
                                 onCancel = { cancelBatch() },
+                                aiResult = aiResults[index],
+                                aiError = aiErrors[index],
+                                aiLoading = aiLoadingIndex == index,
+                                aiConfigured = aiConfigured,
+                                aiModel = aiModel,
+                                onAnalyzeAi = { analyzeCurrentAi() },
                             )
                         }
                     }
@@ -1297,6 +1372,12 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                 },
                                 onSave = { m, r, d, v, note, topValue, topDigits -> saveCurrent(m, r, d, v, note, topValue, topDigits) },
                                 onCancel = { cancelBatch() },
+                                aiResult = aiResults[index],
+                                aiError = aiErrors[index],
+                                aiLoading = aiLoadingIndex == index,
+                                aiConfigured = aiConfigured,
+                                aiModel = aiModel,
+                                onAnalyzeAi = { analyzeCurrentAi() },
                             )
                         }
                     }
@@ -1342,7 +1423,7 @@ private fun readingFocus(result: com.google.mlkit.vision.text.Text?, imgW: Int, 
 }
 
 /** Decode a photo and normalize EXIF orientation so rotated camera files and previews are upright. */
-private fun loadNormalizedBitmap(ctx: Context, uri: Uri): android.graphics.Bitmap? {
+internal fun loadNormalizedBitmap(ctx: Context, uri: Uri): android.graphics.Bitmap? {
     val raw = try {
         ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
     } catch (_: Exception) { null } ?: return null
@@ -1367,7 +1448,7 @@ private fun loadNormalizedBitmap(ctx: Context, uri: Uri): android.graphics.Bitma
     } catch (_: Exception) { raw }
 }
 
-private fun rotateBitmapClockwise(bmp: android.graphics.Bitmap, degrees: Int): android.graphics.Bitmap {
+internal fun rotateBitmapClockwise(bmp: android.graphics.Bitmap, degrees: Int): android.graphics.Bitmap {
     val d = ((degrees % 360) + 360) % 360
     if (d == 0) return bmp
     val m = android.graphics.Matrix().apply { postRotate(d.toFloat()) }
@@ -1651,6 +1732,64 @@ private fun photoTakenDateTime(ctx: Context, uri: Uri): String? {
 }
 
 @Composable
+private fun AiAssistPanel(
+    aiResult: GeminiAnalysis?,
+    aiError: String?,
+    aiLoading: Boolean,
+    aiConfigured: Boolean,
+    aiModel: String,
+    onAnalyze: () -> Unit,
+) {
+    Panel("Asistente IA · Gemini (opcional)") {
+        Mono("Modelo: $aiModel", color = Muted, size = 11)
+        Spacer(Modifier.height(4.dp))
+        if (aiLoading) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
+                androidx.compose.material3.CircularProgressIndicator(color = Accent, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Mono("Analizando la foto con Gemini…", color = Fg, size = 12)
+            }
+        } else {
+            OutlinedButton(onClick = onAnalyze, modifier = Modifier.fillMaxWidth()) {
+                Mono(if (aiResult != null) "Analizar de nuevo con IA (Gemini)" else "Analizar con IA (Gemini)", color = Accent, size = 12, bold = true)
+            }
+        }
+        if (!aiConfigured) {
+            Mono("Sin clave de Gemini: configúrala en Ajustes → Análisis con IA.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
+        }
+        Mono("Solo se envía esta foto a Google Gemini al pulsar el botón. Revisa la sugerencia; nunca se guarda automáticamente.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+        if (aiError != null) {
+            Mono("✖ $aiError", color = Red, size = 11, modifier = Modifier.padding(top = 4.dp))
+        }
+        if (aiResult != null) {
+            Spacer(Modifier.height(4.dp))
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(SurfaceCol)
+                    .border(1.dp, Green, RoundedCornerShape(6.dp)).padding(8.dp)
+            ) {
+                Mono("Sugerencia Gemini · confianza: ${aiResult.confidence.ifBlank { "—" }}", color = Green, size = 12, bold = true)
+                if (aiResult.serial.isNotBlank()) Mono("Serie: ${aiResult.serial}", color = Fg, size = 12, modifier = Modifier.padding(top = 2.dp))
+                if (aiResult.reading.isNotBlank()) Mono("Lectura: ${aiResult.reading}", color = Fg, size = 12, modifier = Modifier.padding(top = 2.dp))
+                if (aiResult.registerCode.isNotBlank() || aiResult.registerRole.isNotBlank()) {
+                    val roleLabel = when (aiResult.registerRole) {
+                        "export" -> "Exportación"
+                        "consumption" -> "Consumo"
+                        else -> aiResult.registerRole
+                    }
+                    Mono("Código de registro: ${aiResult.registerCode} → $roleLabel", color = Fg, size = 12, modifier = Modifier.padding(top = 2.dp))
+                }
+                if (aiResult.meterKind.isNotBlank() || aiResult.meterType.isNotBlank()) {
+                    Mono("Tipo: ${aiResult.meterKind} ${aiResult.meterType}".trim(), color = Muted, size = 11, modifier = Modifier.padding(top = 2.dp))
+                }
+                if (aiResult.explanation.isNotBlank()) Mono(aiResult.explanation, color = Muted, size = 11, modifier = Modifier.padding(top = 2.dp))
+                Spacer(Modifier.height(2.dp))
+                Mono("La sugerencia se aplicó a los campos editables cuando corresponde; corrige lo que haga falta antes de guardar.", color = Muted, size = 10)
+            }
+        }
+    }
+}
+
+@Composable
 private fun BatchAssignStep(
     data: AppData,
     active: List<Meter>,
@@ -1665,15 +1804,30 @@ private fun BatchAssignStep(
     photoTakenAt: String? = null,
     onConfirm: (Long) -> Unit,
     onCancel: () -> Unit,
+    aiResult: GeminiAnalysis? = null,
+    aiError: String? = null,
+    aiLoading: Boolean = false,
+    aiConfigured: Boolean = true,
+    aiModel: String = "",
+    onAnalyzeAi: (() -> Unit)? = null,
 ) {
-    val ctx = LocalContext.current
     var chosenNumberIdx by remember(index, ocrText, numbers) { mutableStateOf(-1) }
     val chosenNumber = numbers.getOrNull(chosenNumberIdx)
-    val serialSource = chosenNumber?.text ?: ocrText
+    val aiSerial = aiResult?.serial?.trim().orEmpty()
+    val serialSource = chosenNumber?.text ?: aiSerial.ifEmpty { ocrText }
     val res = remember(serialSource, active) { matchSerialText(serialSource, active) }
     val fallback = active.firstOrNull { it.id == defaultMeterId }?.id ?: active.firstOrNull()?.id ?: -1L
     var selectedId by remember(index, ocrText) { mutableStateOf(matchSerialText(ocrText, active).confidentMeterId ?: fallback) }
     var chosenManually by remember(index) { mutableStateOf(false) }
+    LaunchedEffect(aiSerial, index) {
+        if (aiSerial.isNotEmpty() && chosenNumberIdx < 0) {
+            val r = matchSerialText(aiSerial, active)
+            if (r.confidentMeterId != null) {
+                selectedId = r.confidentMeterId
+                chosenManually = false
+            }
+        }
+    }
     var showNewMeter by remember(index) { mutableStateOf(false) }
     val selectedMeter = active.firstOrNull { it.id == selectedId }
     val confidentMeter = res.confidentMeterId?.let { id -> active.firstOrNull { it.id == id } }
@@ -1684,6 +1838,8 @@ private fun BatchAssignStep(
         val takenLabel = photoTakenAt?.substringBefore('T')?.let { " · fecha $it" } ?: ""
         Mono("Foto ${index + 1} de $total" + takenLabel + (if (rotation != 0) " · corregida ${rotation}° para OCR" else "") + " · pellizca/arrastra para zoom", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Elige el medidor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
+        Spacer(Modifier.height(6.dp))
+        AiAssistPanel(aiResult, aiError, aiLoading, aiConfigured, aiModel) { onAnalyzeAi?.invoke() }
         if (numbers.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Mono("Números detectados (toca uno para usarlo como serie):", color = Muted, size = 11)
@@ -1692,12 +1848,6 @@ private fun BatchAssignStep(
                     val pct = if (n.confidence > 0f) (n.confidence.coerceAtMost(1f) * 100f).toInt() else 0
                     Chip("${n.text} · $pct%", i == chosenNumberIdx) {
                         chosenNumberIdx = i
-                        try {
-                            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("letocons serial", n.text))
-                            Toast.makeText(ctx, tr("Número copiado: ${n.text}"), Toast.LENGTH_SHORT).show()
-                        } catch (_: Exception) {
-                        }
                         val r = matchSerialText(n.text, active)
                         if (r.confidentMeterId != null) {
                             selectedId = r.confidentMeterId
@@ -1881,6 +2031,12 @@ private fun BatchVerifyStep(
     onRotate: (() -> Unit)? = null,
     onSave: (Meter, Register, LocalDate, Double, String, Double?, String?) -> String?,
     onCancel: () -> Unit,
+    aiResult: GeminiAnalysis? = null,
+    aiError: String? = null,
+    aiLoading: Boolean = false,
+    aiConfigured: Boolean = true,
+    aiModel: String = "",
+    onAnalyzeAi: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val today = LocalDate.now()
@@ -1921,6 +2077,27 @@ private fun BatchVerifyStep(
         }
     }
 
+    LaunchedEffect(aiResult, index) {
+        val ai = aiResult ?: return@LaunchedEffect
+        if (ai.reading.isNotBlank()) {
+            normalizeAiReading(ai.reading)?.let { v ->
+                value = v
+                valueTouched = true
+                error = null
+                val nIdx = numbers.indexOfFirst { it.valueText == v }
+                if (nIdx >= 0) chosenNumberIdx = nIdx
+            }
+        }
+        val role = ai.registerRole.ifBlank { bidirRegisterRole(ai.registerCode) ?: "" }
+        if (role.isNotBlank()) {
+            val m = active.firstOrNull { it.id == meterId }
+            if (m?.meterType == "bidirectional") {
+                val r = m.registers.firstOrNull { it.enabled && it.role == role }
+                if (r != null) registerId = r.id
+            }
+        }
+    }
+
     LaunchedEffect(formMeter?.id, formReg?.id, date, ocrText) {
         if (!valueTouched) {
             val prev = previousBefore(formReg, parsedDate ?: today)
@@ -1951,6 +2128,8 @@ private fun BatchVerifyStep(
         Mono("Foto ${index + 1}/$total" + (if (rotation != 0) " · rotada ${rotation}°" else "") + " · ${formMeter?.name ?: "sin medidor"} · ${formReg?.name ?: "sin registro"} · zoom ${"%.1f".format(focus.zoom)}× (pellizca/arrastra)", color = Muted, size = 11)
         if (ocrError != null) Mono("⚠ OCR no disponible: $ocrError. Captura el valor manualmente.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
         Spacer(Modifier.height(6.dp))
+        AiAssistPanel(aiResult, aiError, aiLoading, aiConfigured, aiModel) { onAnalyzeAi?.invoke() }
+        Spacer(Modifier.height(4.dp))
         val prev = previousBefore(formReg, parsedDate ?: today)
         if (candidates.isEmpty()) {
             Mono("OCR sin propuesta para la lectura. Escribe el valor manualmente revisando la foto.", color = Yellow, size = 12)
@@ -2043,6 +2222,9 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var groupKind by rememberSaveable { mutableStateOf("electricity") }
     var editingGroup by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deletingGroup by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var geminiKeyInput by remember { mutableStateOf(storedGeminiKey(ctx)) }
+    var geminiModelInput by remember { mutableStateOf(storedGeminiModel(ctx)) }
+    var showGeminiKey by remember { mutableStateOf(false) }
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -2102,6 +2284,46 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp),
             )
         }
+        Panel("Análisis con IA · Gemini (opcional)") {
+            Mono(
+                "Solo se envía una foto a la API de Google Gemini cuando pulsas 'Analizar con IA' en la pestaña Foto. La clave se guarda solo en este dispositivo y no se incluye en paquetes ni respaldos.",
+                color = Muted, size = 11,
+            )
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = geminiKeyInput,
+                onValueChange = { geminiKeyInput = it; message = null },
+                label = { Text(tr("API key de Gemini")) },
+                singleLine = true,
+                visualTransformation = if (showGeminiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { showGeminiKey = !showGeminiKey }) {
+                    Mono(if (showGeminiKey) "Ocultar clave" else "Mostrar clave", color = Accent, size = 11, bold = true)
+                }
+                Mono(if (geminiKey(ctx).isNotBlank()) "Clave configurada" else "Sin clave: la IA no se usará", color = if (geminiKey(ctx).isNotBlank()) Green else Yellow, size = 11)
+            }
+            OutlinedTextField(
+                value = geminiModelInput,
+                onValueChange = { geminiModelInput = it; message = null },
+                label = { Text(tr("Modelo (por defecto gemini-2.5-flash)")) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    saveGeminiSettings(ctx, geminiKeyInput, geminiModelInput)
+                    geminiKeyInput = storedGeminiKey(ctx)
+                    geminiModelInput = storedGeminiModel(ctx)
+                    message = "Ajustes de IA guardados."
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg),
+            ) { Mono("Guardar ajustes de IA", color = Bg, size = 12, bold = true) }
+            Mono("Consigue una clave en Google AI Studio (aistudio.google.com/apikey). Las fotos se envían solo con tu acción explícita; revisa siempre la sugerencia antes de guardar.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+        }
         Panel("Grupos") {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 Chip("Electricidad", groupKind == "electricity") { groupKind = "electricity" }
@@ -2133,6 +2355,11 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             Mono("El paquete .letocons.zip lleva medidores, registros, lecturas, tarifas, metas y periodos (sin fotos: las fotos de auditoría se quedan en este dispositivo). Se combina sin duplicar: solo sobrescribe lecturas más nuevas.", color = Muted, size = 11)
             Spacer(Modifier.height(8.dp))
             Button(onClick = { exportZipLauncher.launch("letocons-${LocalDate.now()}.letocons.zip") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("Exportar paquete .letocons.zip", color = Bg, size = 12, bold = true) }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = {
+                try { message = shareBundleViaLocalSend(ctx, data) }
+                catch (e: Exception) { message = "Error al enviar por LocalSend: ${e.message}" }
+            }, modifier = Modifier.fillMaxWidth()) { Mono("Exportar y enviar por LocalSend", color = Fg, size = 12) }
             Spacer(Modifier.height(6.dp))
             OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) }, modifier = Modifier.fillMaxWidth()) { Mono("Importar paquete desde archivo", color = Fg, size = 12) }
             Spacer(Modifier.height(6.dp))

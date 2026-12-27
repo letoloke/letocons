@@ -1,5 +1,6 @@
 //! Application state, database operations and GUI actions.
 
+use crate::ai::{self, GeminiAnalysis};
 use crate::config::{save_config, Config, Paths};
 use crate::lang::Lang;
 use crate::photo::{
@@ -160,6 +161,10 @@ pub struct PhotoWork {
     pub note: String,
     pub value_touched: bool,
     pub top_candidates: Vec<(ocr::OcrCandidate, bool)>,
+    // AI (Gemini) suggestion
+    pub ai_loading: bool,
+    pub ai_result: Option<GeminiAnalysis>,
+    pub ai_error: Option<String>,
 }
 
 pub struct BatchState {
@@ -171,6 +176,7 @@ pub struct BatchState {
     pub work: Option<PhotoWork>,
     pub saved: usize,
     pub exact_hits: HashMap<i64, Vec<usize>>,
+    pub ai_cache: HashMap<usize, GeminiAnalysis>,
     pub tx: Sender<OcrMsg>,
     pub rx: Receiver<OcrMsg>,
 }
@@ -215,6 +221,9 @@ pub struct GuiApp {
     pub period_start: String,
     pub period_end: String,
     pub period_note: String,
+    pub gemini_key_input: String,
+    pub gemini_model_input: String,
+    pub gemini_show_key: bool,
 }
 
 impl GuiApp {
@@ -227,6 +236,12 @@ impl GuiApp {
         let lang = Lang::from_code(&config.language);
         let today = Local::now().date_naive();
         let backup_keep_text = config.backup_keep.to_string();
+        let gemini_key_input = config.gemini_api_key.clone().unwrap_or_default();
+        let gemini_model_input = config
+            .gemini_model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| ai::DEFAULT_MODEL.to_string());
         let mut app = Self {
             db,
             paths,
@@ -263,6 +278,9 @@ impl GuiApp {
             period_start: String::new(),
             period_end: String::new(),
             period_note: String::new(),
+            gemini_key_input,
+            gemini_model_input,
+            gemini_show_key: false,
         };
         let seeded_now = if app.db.list_meters(true)?.is_empty() && !seed::is_seeded(&app.db) {
             seed::seed_meters(&app.db)? > 0
@@ -1177,6 +1195,53 @@ impl GuiApp {
         }
     }
 
+    pub fn save_gemini_settings(&mut self) {
+        let key = self.gemini_key_input.trim().to_string();
+        let model = self.gemini_model_input.trim().trim_start_matches("models/").to_string();
+        self.config.gemini_api_key = if key.is_empty() { None } else { Some(key) };
+        self.config.gemini_model = if model.is_empty() { None } else { Some(model) };
+        match save_config(&self.paths.config_path, &self.config) {
+            Ok(()) => self.toast_ok("Ajustes de IA guardados"),
+            Err(e) => self.toast_err(format!("No se pudo guardar la configuración: {e}")),
+        }
+    }
+
+    /// Send the current batch photo to Gemini in a background thread.
+    pub fn spawn_ai(&mut self, ctx: &Context) {
+        let Some(batch) = self.batch.as_ref() else { return };
+        let Some(work) = batch.work.as_ref() else { return };
+        if work.ai_loading || work.loading {
+            return;
+        }
+        let key = match ai::effective_key(&self.config) {
+            Some(k) => k,
+            None => {
+                let msg = "Configura tu clave de Gemini en Ajustes → Análisis con IA (o GEMINI_API_KEY).".to_string();
+                if let Some(w) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
+                    w.ai_error = Some(msg.clone());
+                }
+                self.toast_warn(msg);
+                return;
+            }
+        };
+        let model = ai::effective_model(&self.config);
+        let index = batch.index;
+        let assign = batch.stage == BatchStage::Assign;
+        let path = work.path.clone();
+        let rotation = work.rotation;
+        let tx = batch.tx.clone();
+        if let Some(w) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
+            w.ai_loading = true;
+            w.ai_error = None;
+        }
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = ai::analyze_photo(Path::new(&path), rotation, &key, &model);
+            let _ = tx.send(OcrMsg::Ai(crate::photo::AiDone { index, assign, path, rotation, result }));
+            ctx2.request_repaint();
+        });
+    }
+
     // ------------------------------------------------------------ photo batch
 
     pub fn start_photo_batch(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
@@ -1196,6 +1261,7 @@ impl GuiApp {
             work: None,
             saved: 0,
             exact_hits: HashMap::new(),
+            ai_cache: HashMap::new(),
             tx,
             rx,
         });
@@ -1257,6 +1323,9 @@ impl GuiApp {
             note: String::new(),
             value_touched: false,
             top_candidates: Vec::new(),
+            ai_loading: false,
+            ai_result: None,
+            ai_error: None,
         };
         if let Some(batch) = self.batch.as_mut() {
             batch.work = Some(work);
@@ -1337,6 +1406,9 @@ impl GuiApp {
             note: String::new(),
             value_touched: false,
             top_candidates: Vec::new(),
+            ai_loading: false,
+            ai_result: None,
+            ai_error: None,
         };
         if let Some(batch) = self.batch.as_mut() {
             batch.work = Some(work);
@@ -1416,6 +1488,7 @@ impl GuiApp {
             match msg {
                 OcrMsg::Assign(done) => self.handle_assign_done(ctx, done),
                 OcrMsg::Verify(done) => self.handle_verify_done(ctx, done),
+                OcrMsg::Ai(done) => self.handle_ai_done(done),
             }
         }
     }
@@ -1563,6 +1636,47 @@ impl GuiApp {
                 }
             }
         }
+        // If Gemini already analyzed this photo in Step 1, apply its reading/register suggestion now.
+        let cached = self.batch.as_ref().and_then(|b| b.ai_cache.get(&b.index).cloned());
+        if let Some(ai) = cached {
+            let meters = self.meters.clone();
+            if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
+                work.ai_result = Some(ai.clone());
+                apply_ai_analysis(work, false, &ai, &meters);
+            }
+        }
+    }
+
+    fn handle_ai_done(&mut self, done: crate::photo::AiDone) {
+        let meters = self.meters.clone();
+        let Some(batch) = self.batch.as_mut() else { return };
+        if batch.index != done.index {
+            return;
+        }
+        if (batch.stage == BatchStage::Assign) != done.assign {
+            return;
+        }
+        if batch.work.as_ref().map(|w| w.path != done.path).unwrap_or(true) {
+            return;
+        }
+        match done.result {
+            Ok(ai) => {
+                batch.ai_cache.insert(done.index, ai.clone());
+                if let Some(work) = batch.work.as_mut() {
+                    work.ai_loading = false;
+                    work.ai_error = None;
+                    work.ai_result = Some(ai.clone());
+                    apply_ai_analysis(work, done.assign, &ai, &meters);
+                }
+            }
+            Err(e) => {
+                if let Some(work) = batch.work.as_mut() {
+                    work.ai_loading = false;
+                    work.ai_error = Some(e.to_string());
+                }
+            }
+        }
+        let _ = done.rotation;
     }
 
     pub fn assign_selected_meter(&mut self, ctx: &Context) {
@@ -1769,6 +1883,54 @@ impl GuiApp {
                 }
             }
             Err(e) => self.toast_err(e.to_string()),
+        }
+    }
+}
+
+/// Apply a Gemini suggestion to the current photo fields (always editable by the human).
+pub fn apply_ai_analysis(work: &mut PhotoWork, assign: bool, ai: &GeminiAnalysis, meters: &[Meter]) {
+    if assign {
+        if !ai.serial.trim().is_empty() {
+            work.serial_field = ai.serial.trim().to_string();
+            work.serial_result = match_serial_text(&work.serial_field, meters);
+            if let Some(id) = work.serial_result.confident_meter_id {
+                work.selected_meter_id = Some(id);
+            }
+            let norm_s = letocons_core::normalize_serial(&work.serial_field);
+            work.selected_number = work.numbers.iter().position(|n| {
+                let nn = letocons_core::normalize_serial(&n.text);
+                !norm_s.is_empty() && (nn == norm_s || nn.contains(&norm_s))
+            });
+        }
+        return;
+    }
+    if !ai.reading.trim().is_empty() {
+        if let Some(val) = ai::normalize_ai_reading(&ai.reading) {
+            work.value = val.clone();
+            work.value_touched = true;
+            if let Some(pos) = work
+                .numbers
+                .iter()
+                .position(|n| n.value_text == val || n.digits == val)
+            {
+                work.selected_number = Some(pos);
+            }
+        }
+    }
+    let code = ai.register_code.trim();
+    if !code.is_empty() {
+        if work.bidir_code.is_none() {
+            work.bidir_code = Some(code.to_string());
+        }
+        let role = if ai.register_role.is_empty() {
+            ocr::bidir_register_role(code)
+        } else {
+            Some(ai.register_role.as_str())
+        };
+        if let Some(role) = role.and_then(RegisterRole::parse) {
+            if let Some(r) = work.registers.iter().find(|r| r.enabled && r.role == role) {
+                work.register_id = Some(r.id);
+            }
         }
     }
 }

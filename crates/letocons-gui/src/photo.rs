@@ -1,5 +1,6 @@
 //! Photo viewer (zoom/pan/rotate) and background OCR workers for the batch photo workflow.
 
+use crate::ai::GeminiAnalysis;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, ColorImage, Context, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 use letocons_core::model::{Meter, MeterKind};
@@ -337,9 +338,18 @@ pub struct VerifyDone {
     pub manual_rotation: bool,
 }
 
+pub struct AiDone {
+    pub index: usize,
+    pub assign: bool,
+    pub path: String,
+    pub rotation: u32,
+    pub result: anyhow::Result<GeminiAnalysis>,
+}
+
 pub enum OcrMsg {
     Assign(AssignDone),
     Verify(VerifyDone),
+    Ai(AiDone),
 }
 
 /// OCR the current photo's serial and all numeric tokens. When `fixed_rotation` is None it tries

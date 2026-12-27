@@ -23,6 +23,12 @@ pub struct Config {
     /// Last LocalSend destination alias or IP used by `z` (optional).
     #[serde(default)]
     pub localsend_target: Option<String>,
+    /// Optional Google Gemini API key for AI photo analysis (also reads GEMINI_API_KEY).
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
+    /// Optional Gemini model id (default: gemini-2.5-flash).
+    #[serde(default)]
+    pub gemini_model: Option<String>,
 }
 
 fn default_keep() -> usize {
@@ -44,6 +50,8 @@ impl Default for Config {
             daily_backup: true,
             language: default_language(),
             localsend_target: None,
+            gemini_api_key: None,
+            gemini_model: None,
         }
     }
 }

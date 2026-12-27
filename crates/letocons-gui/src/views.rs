@@ -1221,6 +1221,13 @@ impl GuiApp {
         let lang = self.lang;
         ui.label(RichText::new(lang.t("Ajustes", "Settings")).size(20.0).strong().color(palette.accent));
         ui.add_space(8.0);
+        let mut g_key = std::mem::take(&mut self.gemini_key_input);
+        let mut g_model = std::mem::take(&mut self.gemini_model_input);
+        let mut g_show = self.gemini_show_key;
+        let mut save_ai = false;
+        let env_key = ["GEMINI_API_KEY", "LETOCONS_GEMINI_API_KEY"]
+            .iter()
+            .any(|v| std::env::var(v).map(|s| !s.trim().is_empty()).unwrap_or(false));
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Language / appearance.
             Frame::new()
@@ -1237,6 +1244,62 @@ impl GuiApp {
                         }
                         ui.label(RichText::new(format!("{}: {}", lang.t("Tema", "Theme"), palette.name)).color(palette.muted));
                     });
+                });
+            ui.add_space(8.0);
+            // Gemini AI photo analysis settings.
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(8)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(lang.t("Análisis con IA · Gemini (opcional)", "AI analysis · Gemini (optional)")).strong().color(palette.accent));
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Solo se envía una foto a la API de Google Gemini cuando pulsas 'Analizar con IA' en Fotos. La clave se guarda en config.toml (no se incluye en respaldos ni paquetes).",
+                            "A photo is only sent to the Google Gemini API when you press 'Analyze with AI' in Photos. The key is stored in config.toml (not included in backups or bundles).",
+                        ))
+                        .size(11.0)
+                        .color(palette.muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(lang.t("API key", "API key"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut g_key)
+                                .desired_width(330.0)
+                                .password(!g_show)
+                                .hint_text("AIza..."),
+                        );
+                        if ui.small_button(if g_show { lang.t("Ocultar", "Hide") } else { lang.t("Mostrar", "Show") }).clicked() {
+                            g_show = !g_show;
+                        }
+                        ui.label(lang.t("Modelo", "Model"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut g_model)
+                                .desired_width(210.0)
+                                .hint_text(crate::ai::DEFAULT_MODEL),
+                        );
+                        if ui.button(lang.t("Guardar IA", "Save AI")).clicked() {
+                            save_ai = true;
+                        }
+                    });
+                    let status = if !g_key.trim().is_empty() {
+                        lang.t("Clave configurada en config.toml.", "Key configured in config.toml.").to_string()
+                    } else if env_key {
+                        lang.t("Usando GEMINI_API_KEY del entorno.", "Using GEMINI_API_KEY from the environment.").to_string()
+                    } else {
+                        lang.t("Sin clave: la IA no se usará hasta guardar una o exportar GEMINI_API_KEY.", "No key: AI will not be used until you save one or export GEMINI_API_KEY.").to_string()
+                    };
+                    ui.label(RichText::new(status).size(11.0).color(if !g_key.trim().is_empty() || env_key { palette.ok } else { palette.warn }));
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Consigue una clave en Google AI Studio (aistudio.google.com/apikey). Modelo por defecto: gemini-2.5-flash.",
+                            "Get a key at Google AI Studio (aistudio.google.com/apikey). Default model: gemini-2.5-flash.",
+                        ))
+                        .size(10.0)
+                        .color(palette.muted),
+                    );
                 });
             ui.add_space(8.0);
             // Paths.
@@ -1389,6 +1452,12 @@ impl GuiApp {
                 });
             let _ = ctx;
         });
+        self.gemini_key_input = g_key;
+        self.gemini_model_input = g_model;
+        self.gemini_show_key = g_show;
+        if save_ai {
+            self.save_gemini_settings();
+        }
     }
 
     // ------------------------------------------------------------ modal windows and toast

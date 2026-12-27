@@ -20,6 +20,12 @@ pub struct Config {
     /// UI language: "es" (default) or "en".
     #[serde(default = "default_language")]
     pub language: String,
+    /// Optional Google Gemini API key for AI photo analysis (also reads GEMINI_API_KEY).
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
+    /// Optional Gemini model id (default: gemini-2.5-flash).
+    #[serde(default)]
+    pub gemini_model: Option<String>,
 }
 
 fn default_keep() -> usize {
@@ -40,6 +46,8 @@ impl Default for Config {
             notifications: true,
             daily_backup: true,
             language: default_language(),
+            gemini_api_key: None,
+            gemini_model: None,
         }
     }
 }

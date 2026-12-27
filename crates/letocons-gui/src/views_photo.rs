@@ -1,6 +1,7 @@
 //! Photos tab: batch photo workflow with large zoomable viewer, OCR token overlays and big
 //! editable right-hand panel for serial assignment and reading verification.
 
+use crate::ai;
 use crate::app::*;
 use crate::lang::Lang;
 use crate::theme::Palette;
@@ -18,6 +19,7 @@ struct PhotoActions {
     confirm_verify: bool,
     new_meter: Option<(String, String)>,
     copied: bool,
+    ai: bool,
 }
 
 fn match_kind_label(kind: SerialMatchKind, lang: Lang) -> &'static str {
@@ -219,6 +221,8 @@ impl GuiApp {
         let mut actions = PhotoActions::default();
         let meters = self.meters.clone();
         let today = self.today;
+        let ai_configured = ai::effective_key(&self.config).is_some();
+        let ai_model = ai::effective_model(&self.config);
 
         ui.horizontal(|ui| {
             let step = match stage {
@@ -355,6 +359,8 @@ impl GuiApp {
                             );
                             return;
                         }
+
+                        draw_ai_panel(ui, &palette, lang, &mut work, ai_configured, &ai_model, &mut actions, stage == BatchStage::Assign);
 
                         if stage == BatchStage::Assign {
                             ui.add_space(4.0);
@@ -705,6 +711,9 @@ impl GuiApp {
         if actions.copied {
             self.toast_ok(lang.t("Número copiado al portapapeles", "Number copied to clipboard"));
         }
+        if actions.ai {
+            self.spawn_ai(ctx);
+        }
         if actions.cancel {
             self.cancel_batch();
             return;
@@ -722,4 +731,137 @@ impl GuiApp {
             self.open_new_meter_from_photo(index, serial, &text);
         }
     }
+}
+
+
+fn draw_ai_panel(
+    ui: &mut Ui,
+    palette: &Palette,
+    lang: Lang,
+    work: &mut PhotoWork,
+    configured: bool,
+    model: &str,
+    actions: &mut PhotoActions,
+    is_assign: bool,
+) {
+    ui.add_space(6.0);
+    Frame::new()
+        .fill(palette.panel2)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(6)
+        .inner_margin(8.0)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(lang.t("Asistente IA · Gemini (opcional)", "AI assistant · Gemini (optional)"))
+                    .strong()
+                    .color(palette.highlight),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    lang.t("Modelo", "Model"),
+                    model
+                ))
+                .size(11.0)
+                .color(palette.muted),
+            );
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                if work.ai_loading {
+                    ui.spinner();
+                    ui.label(RichText::new(lang.t("Analizando la foto con Gemini…", "Analyzing photo with Gemini…")).color(palette.fg));
+                } else {
+                    let label = if work.ai_result.is_some() {
+                        lang.t("Analizar de nuevo con IA (Gemini)", "Analyze again with AI (Gemini)")
+                    } else {
+                        lang.t("Analizar con IA (Gemini)", "Analyze with AI (Gemini)")
+                    };
+                    if ui.add(Button::new(RichText::new(label).strong())).clicked() {
+                        actions.ai = true;
+                    }
+                }
+            });
+            if !configured {
+                ui.label(
+                    RichText::new(lang.t(
+                        "Sin clave de Gemini: configúrala en Ajustes -> Análisis con IA.",
+                        "No Gemini key yet: configure it in Settings -> AI analysis.",
+                    ))
+                    .size(11.0)
+                    .color(palette.warn),
+                );
+            }
+            ui.label(
+                RichText::new(lang.t(
+                    "Solo se envía esta foto a Google Gemini cuando pulsas el botón. Revisa la sugerencia; nunca se guarda automáticamente.",
+                    "This photo is only sent to Google Gemini when you press the button. Review the suggestion; nothing is ever saved automatically.",
+                ))
+                .size(10.0)
+                .color(palette.muted),
+            );
+            if let Some(err) = &work.ai_error {
+                ui.label(RichText::new(format!("✖ {err}")).size(11.0).color(palette.err));
+            }
+            if let Some(ai) = &work.ai_result {
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0_f32, palette.ok))
+                    .corner_radius(5)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        let conf = if ai.confidence.is_empty() { "—" } else { ai.confidence.as_str() };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}: {}",
+                                lang.t("Sugerencia Gemini", "Gemini suggestion"),
+                                lang.t("confianza", "confidence"),
+                                conf
+                            ))
+                            .strong()
+                            .color(palette.ok),
+                        );
+                        let mut field = |label: &str, value: &str| {
+                            if !value.trim().is_empty() {
+                                ui.label(RichText::new(format!("{label}: {}", value.trim())).size(12.0).color(palette.fg));
+                            }
+                        };
+                        field(lang.t("Serie", "Serial"), &ai.serial);
+                        field(lang.t("Lectura", "Reading"), &ai.reading);
+                        if !ai.register_code.is_empty() || !ai.register_role.is_empty() {
+                            let role = match ai.register_role.as_str() {
+                                "export" => lang.t("Exportación", "Export"),
+                                "consumption" => lang.t("Consumo", "Consumption"),
+                                _ => ai.register_role.as_str(),
+                            };
+                            field(
+                                lang.t("Código de registro", "Register code"),
+                                &format!("{} -> {}", ai.register_code, role),
+                            );
+                        }
+                        if !ai.meter_kind.is_empty() || !ai.meter_type.is_empty() {
+                            field(
+                                lang.t("Tipo de medidor", "Meter type"),
+                                &format!("{} {}", ai.meter_kind, ai.meter_type),
+                            );
+                        }
+                        if !ai.explanation.is_empty() {
+                            ui.label(RichText::new(&ai.explanation).size(11.0).color(palette.muted));
+                        }
+                        let applied = if is_assign {
+                            lang.t(
+                                "La serie sugerida se aplicó al campo editable. La lectura se aplicará en el Paso 2.",
+                                "The suggested serial was applied to the editable field. The reading will be applied in Step 2.",
+                            )
+                        } else {
+                            lang.t(
+                                "La lectura y/o el registro sugeridos se aplicaron a los campos editables. Corrige lo que haga falta antes de guardar.",
+                                "The suggested reading and/or register were applied to the editable fields. Correct anything before saving.",
+                            )
+                        };
+                        ui.label(RichText::new(applied).size(10.0).color(palette.muted));
+                    });
+            }
+        });
+    ui.add_space(6.0);
 }
