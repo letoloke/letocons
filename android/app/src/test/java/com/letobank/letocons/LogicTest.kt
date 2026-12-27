@@ -341,4 +341,13 @@ class LogicTest {
         assertNull(bidirRegisterRole("4808"))
     }
 
+    @Test fun autoAssignExactSerialRequiresTwoOtherPhotos() {
+        assertTrue(shouldAutoAssignExactSerial(5L, 100, true, 2))
+        assertTrue(shouldAutoAssignExactSerial(5L, 100, true, 3))
+        assertFalse(shouldAutoAssignExactSerial(5L, 100, true, 1))
+        assertFalse(shouldAutoAssignExactSerial(5L, 96, true, 3))
+        assertFalse(shouldAutoAssignExactSerial(5L, 100, false, 3))
+        assertFalse(shouldAutoAssignExactSerial(null, 100, true, 3))
+    }
+
 }

@@ -560,6 +560,10 @@ fun canonicalSerial(s: String): String = buildString {
     }
 }
 
+/** Auto-assign in a batch only after two other photos matched this meter's serial exactly (score 100). */
+fun shouldAutoAssignExactSerial(confidentMeterId: Long?, topScore: Int, exactKind: Boolean, otherExactPhotos: Int): Boolean =
+    confidentMeterId != null && topScore == 100 && exactKind && otherExactPhotos >= 2
+
 fun serialTokens(text: String): List<String> =
     text.split(Regex("\\s+")).map { normalizeSerial(it) }
         .filter { it.length in 4..24 }.distinct()

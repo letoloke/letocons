@@ -92,6 +92,8 @@ Keys (also in `?` inside the app):
 
 **Meter not in the database?** In the Step 1 assignment dialog you can create it on the spot without cancelling the batch: on desktop press **`n`**; on Android tap **“＋ Crear medidor nuevo con esta serie”**. The new-meter form opens prefilled with a best-effort serial suggestion from the photo (the printed `CFE <core>` pattern, or the token before the CFE model code `F623`, preferring the barcode line; otherwise a plausible serial token or an 8+ digit candidate). Edit the name, kind (Electricidad/Agua), serial, meter type, decimals and group as needed, confirm, and the new meter is created with its Consumo register and default tariff, assigned to the current photo, and the batch continues to the next photo (or Step 2 for the last one). Cancelling the form returns to the same assignment dialog without changing anything. Like Android, the desktop batch works even when the database has no meters yet: the first photo can create the first meter. For unmatched photos the desktop does full label-OCR passes in the plausible orientations and prefers the upright/CFE-serial orientation, so the new-meter form gets the printed serial instead of rotated OCR noise.
 
+**Batch auto-assignment for repeated exact serials (Android):** after the same bidirectional/serial code has matched the same meter exactly (score 100) in **two other processed photos** of the current batch, later photos with the same exact 100% match are assigned automatically to that meter and skip the Step 1 assignment screen (the Step 2 reading verification is still required). Mitad/approximate matches still ask the human.
+
 **Rotated photos are handled automatically.** Phone EXIF orientation is applied first; then the app tries 0°/90°/180°/270° with label OCR and chooses the orientation that gives the best serial evidence (falling back to the orientation with the most readable text). The chosen rotation is reported in the assignment dialog (e.g. "rotada 270° para OCR" / "corregida 270° para OCR"), the preview is shown upright, and the same upright orientation is reused for the reading-OCR pass. If a photo is tilted at an arbitrary angle rather than a multiple of 90°, it may still need manual help.
 
 Matching details (`crates/letocons-core/src/serial.rs`):
@@ -217,7 +219,7 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.26.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.3.27.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 

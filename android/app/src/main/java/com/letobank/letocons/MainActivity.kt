@@ -1024,6 +1024,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var ocrFocus by remember { mutableStateOf<Map<Int, PhotoFocus>>(emptyMap()) }
     var photoTaken by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var ocrErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var exactSerialHits by remember { mutableStateOf<Map<Long, Set<Int>>>(emptyMap()) }
     var ocrLoading by remember { mutableStateOf(false) }
     var rerotating by remember { mutableStateOf(false) }
     var savedCount by remember { mutableIntStateOf(0) }
@@ -1044,6 +1045,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         ocrFocus = emptyMap()
         photoTaken = emptyMap()
         ocrErrors = emptyMap()
+        exactSerialHits = emptyMap()
         savedCount = 0
         rerotating = false
         notice = null
@@ -1075,6 +1077,31 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
             if (outcome.bidirCode != null) ocrBidirCodes = ocrBidirCodes + (index to outcome.bidirCode) else ocrBidirCodes = ocrBidirCodes - index
             ocrRotations = ocrRotations + (index to outcome.rotation)
             ocrFocus = ocrFocus + (index to outcome.focus)
+            if (stage == "assign") {
+                val res = matchSerialText(outcome.text, active)
+                val top = res.guesses.firstOrNull()
+                val exactId = res.confidentMeterId
+                if (exactId != null && top != null && top.score == 100 && top.kind == SerialMatchKind.EXACT) {
+                    val prior = exactSerialHits[exactId].orEmpty()
+                    val otherHits = prior.count { it != index }
+                    exactSerialHits = exactSerialHits + (exactId to (prior + index))
+                    if (shouldAutoAssignExactSerial(exactId, top.score, top.kind == SerialMatchKind.EXACT, otherHits)) {
+                        assigned = assigned + (index to exactId)
+                        val meterName = active.firstOrNull { it.id == exactId }?.name ?: "medidor"
+                        Toast.makeText(
+                            ctx,
+                            tr("Serie ${top.matchedText} detectada exacta en $otherHits fotos anteriores → $meterName asignado automáticamente"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        if (index + 1 < batch.size) {
+                            index += 1
+                        } else {
+                            stage = "verify"
+                            index = 0
+                        }
+                    }
+                }
+            }
         } catch (e: Exception) {
             ocrErrors = ocrErrors + (index to (e.message ?: "error"))
             ocrTexts = ocrTexts + (index to "")
@@ -1100,6 +1127,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         ocrFocus = emptyMap()
         photoTaken = emptyMap()
         ocrErrors = emptyMap()
+        exactSerialHits = emptyMap()
         savedCount = 0
         rerotating = false
         notice = if (done > 0) "Lote detenido: $done lectura(s) guardadas; el resto se canceló." else "Lote cancelado; no se guardó ninguna lectura."
@@ -1137,6 +1165,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 ocrFocus = emptyMap()
                 photoTaken = emptyMap()
                 ocrErrors = emptyMap()
+                exactSerialHits = emptyMap()
                 savedCount = 0
                 rerotating = false
                 notice = "Lote completado: $saved/$total lecturas guardadas y verificadas."
