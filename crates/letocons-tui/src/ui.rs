@@ -541,6 +541,52 @@ impl App {
         if let Some(overlay) = &self.overlay {
             self.draw_overlay(frame, area, overlay);
         }
+        if let Some(task) = self.pending_ocr {
+            self.draw_busy_overlay(frame, area, &t, task);
+        }
+    }
+
+    fn draw_busy_overlay(&self, frame: &mut Frame, area: Rect, t: &Theme, task: PendingOcr) {
+        let pop = centered(area, 64, 30, 50, 9);
+        frame.render_widget(Clear, pop);
+        frame.render_widget(Block::default().style(Style::default().bg(t.bg).fg(t.fg)), pop);
+        let title = match task {
+            PendingOcr::Assign => "Procesando foto · serie y números",
+            PendingOcr::Verify => "Procesando foto · lectura",
+        };
+        frame.render_widget(panel(title, t, true), pop);
+        let pi = inner(pop);
+        if pi.height < 3 || pi.width < 24 {
+            return;
+        }
+        let (idx, total, path) = if let Some(b) = &self.batch {
+            (b.index + 1, b.paths.len(), b.paths.get(b.index).cloned().unwrap_or_default())
+        } else {
+            (1, 1, String::new())
+        };
+        let line1 = format!("⏳ Analizando foto {idx}/{total}…");
+        put(frame.buffer_mut(), pi, pi.x, pi.y, &clip(&line1, pi.width as usize), bold(t, t.accent));
+        let stage = match task {
+            PendingOcr::Assign => "Leyendo serie, números detectados y código de registro (OCR)…",
+            PendingOcr::Verify => "Leyendo dígitos de la lectura (OCR)…",
+        };
+        if pi.height >= 2 {
+            put(frame.buffer_mut(), pi, pi.x, pi.y + 1, &clip(stage, pi.width as usize), fg(t, t.fg));
+        }
+        if pi.height >= 3 {
+            put(
+                frame.buffer_mut(),
+                pi,
+                pi.x,
+                pi.y + 2,
+                &clip("Tesseract está trabajando; esto puede tardar unos segundos. Por favor espera…", pi.width as usize),
+                fg(t, t.muted),
+            );
+        }
+        if pi.height >= 4 && !path.is_empty() {
+            let fname = std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or(&path);
+            put(frame.buffer_mut(), pi, pi.x, pi.y + 3, &clip(fname, pi.width as usize), fg(t, t.muted));
+        }
     }
 
     fn footer_hints(&self) -> String {

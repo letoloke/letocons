@@ -368,6 +368,11 @@ fn tui_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     loop {
         app.tick();
         terminal.draw(|f| app.draw(f))?;
+        if app.has_pending_ocr() {
+            // The busy overlay is already on screen; run the blocking OCR job, then redraw.
+            app.run_pending_ocr();
+            continue;
+        }
         if event::poll(Duration::from_millis(250))? {
             match event::read()? {
                 Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => app.on_key(key),

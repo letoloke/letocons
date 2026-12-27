@@ -311,6 +311,13 @@ pub enum BatchStage {
     Verify,
 }
 
+/// Heavy OCR work scheduled by a key event; drawn with a busy overlay before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingOcr {
+    Assign,
+    Verify,
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchState {
     pub paths: Vec<String>,
@@ -386,6 +393,8 @@ pub struct App {
     /// True while the Photos paths field has keyboard focus (Enter focuses; numbers stay available otherwise).
     pub photo_input_focus: bool,
     pub batch: Option<BatchState>,
+    /// Pending OCR job to execute after the busy overlay has been drawn.
+    pub pending_ocr: Option<PendingOcr>,
     /// Assignment dialog saved while the "new meter from this photo" form is open.
     pub pending_assign: Option<AssignConfirm>,
     /// Active meter kind for the group-scoped views/filters (`Electricity` or `Water`).
@@ -441,6 +450,7 @@ impl App {
             photo_input: String::new(),
             photo_input_focus: false,
             batch: None,
+            pending_ocr: None,
             pending_assign: None,
             group_kind: MeterKind::Electricity,
             group_filter: None,
@@ -1482,14 +1492,28 @@ impl App {
         });
         self.photo_input.clear();
         self.photo_input_focus = false;
-        self.begin_batch_assignment();
+        self.overlay = None;
+        self.pending_ocr = Some(PendingOcr::Assign);
+    }
+
+    pub fn has_pending_ocr(&self) -> bool {
+        self.pending_ocr.is_some()
+    }
+
+    /// Run the scheduled OCR job. Called once by the event loop after drawing the busy overlay.
+    pub fn run_pending_ocr(&mut self) {
+        let Some(task) = self.pending_ocr.take() else { return };
+        match task {
+            PendingOcr::Assign => self.begin_batch_assignment(),
+            PendingOcr::Verify => self.begin_batch_verification(),
+        }
     }
 
     /// OCR the serial/label of the current batch photo and open the assignment step.
     fn begin_batch_assignment(&mut self) {
         let Some(batch) = self.batch.as_ref() else { return };
         if batch.index >= batch.paths.len() {
-            self.begin_batch_verification();
+            self.pending_ocr = Some(PendingOcr::Verify);
             return;
         }
         let index = batch.index;
@@ -1657,12 +1681,14 @@ impl App {
                 if batch.index < batch.paths.len() {
                     batch.stage = BatchStage::Assign;
                     self.batch = Some(batch);
-                    self.begin_batch_assignment();
+                    self.overlay = None;
+                    self.pending_ocr = Some(PendingOcr::Assign);
                 } else {
                     batch.stage = BatchStage::Verify;
                     batch.index = 0;
                     self.batch = Some(batch);
-                    self.begin_batch_verification();
+                    self.overlay = None;
+                    self.pending_ocr = Some(PendingOcr::Verify);
                 }
                 return;
             }
@@ -2110,7 +2136,8 @@ impl App {
         batch.index += 1;
         if batch.index < batch.paths.len() {
             self.batch = Some(batch);
-            self.begin_batch_verification();
+            self.overlay = None;
+            self.pending_ocr = Some(PendingOcr::Verify);
         } else {
             let (saved, total) = (batch.saved, batch.paths.len());
             self.photo_input.clear();
@@ -3095,12 +3122,14 @@ impl App {
                 if batch.index < batch.paths.len() {
                     batch.stage = BatchStage::Assign;
                     self.batch = Some(batch);
-                    self.begin_batch_assignment();
+                    self.overlay = None;
+                    self.pending_ocr = Some(PendingOcr::Assign);
                 } else {
                     batch.stage = BatchStage::Verify;
                     batch.index = 0;
                     self.batch = Some(batch);
-                    self.begin_batch_verification();
+                    self.overlay = None;
+                    self.pending_ocr = Some(PendingOcr::Verify);
                 }
                 Ok(format!("Medidor '{}' creado con serie {} y asignado a la foto {}", name, serial, ac.batch_index + 1))
             }
