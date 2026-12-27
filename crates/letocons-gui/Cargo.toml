@@ -1,0 +1,25 @@
+[package]
+name = "letocons-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Desktop graphical app for letocons: meters, charts, photo OCR workflow and settings"
+
+[[bin]]
+name = "letocons-gui"
+path = "src/main.rs"
+
+[dependencies]
+letocons-core = { path = "../letocons-core" }
+letocons-ocr = { path = "../letocons-ocr" }
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+toml.workspace = true
+image.workspace = true
+sha2.workspace = true
+hex.workspace = true
+eframe.workspace = true
+rfd.workspace = true

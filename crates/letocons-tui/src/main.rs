@@ -1,7 +1,7 @@
 mod app;
 mod config;
 mod i18n;
-mod ocr;
+pub use letocons_ocr as ocr;
 mod theme;
 mod ui;
 

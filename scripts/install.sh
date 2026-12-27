@@ -3,7 +3,7 @@
 #   scripts/install.sh                      build + install binary, seed demo DB on first run
 #   scripts/install.sh --timer              install + enable the daily reminder timer
 #   scripts/install.sh --hyprland           add the floating window rule and SUPER+ALT+L binding
-#   scripts/install.sh --no-build           reuse target/release/letocons
+#   scripts/install.sh --no-build           reuse target/release binaries
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,15 +32,20 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 
 echo "==> letocons install from ${ROOT}"
 if [ "$DO_BUILD" = 1 ]; then
-    (cd "$ROOT" && cargo build --release -p letocons)
+    (cd "$ROOT" && cargo build --release -p letocons -p letocons-gui)
 fi
-if [ ! -x "$ROOT/target/release/letocons" ]; then
-    echo "target/release/letocons not found; build first" >&2
+if [ ! -x "$ROOT/target/release/letocons" ] || [ ! -x "$ROOT/target/release/letocons-gui" ]; then
+    echo "target/release/letocons or letocons-gui not found; build first" >&2
     exit 1
 fi
 mkdir -p "$BIN_DIR"
 install -m 0755 "$ROOT/target/release/letocons" "$BIN"
-echo "==> binary: ${BIN}"
+install -m 0755 "$ROOT/target/release/letocons-gui" "${BIN_DIR}/letocons-gui"
+echo "==> binaries: ${BIN} and ${BIN_DIR}/letocons-gui"
+APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$APP_DIR"
+install -m 0644 "$ROOT/contrib/desktop/letocons.desktop" "${APP_DIR}/letocons.desktop"
+echo "==> desktop launcher: ${APP_DIR}/letocons.desktop"
 
 if [ ! -f "${DATA_DIR}/letocons.db" ]; then
     echo "==> no database yet: seeding neutral demo meters (the TUI also seeds on first launch)"
@@ -97,6 +102,7 @@ fi
 cat <<EOF
 
 Done. Next steps:
+  letocons-gui             open the regular desktop app (also in the app launcher as "letocons")
   letocons                 open the TUI (SUPER + ALT + L if Hyprland integration is enabled)
   letocons remind --dry-run    see which meters are missing readings today
   letocons doctor          show paths, counts and available tools

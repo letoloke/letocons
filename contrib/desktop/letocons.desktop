@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=letocons
+GenericName=Meter Monitor
+Comment=Monitor de consumo de medidores de luz y agua
+Exec=letocons-gui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;Monitor;
+Keywords=electricity;water;meters;consumo;medidores;luz;agua;
+StartupNotify=true

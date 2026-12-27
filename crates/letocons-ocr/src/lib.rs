@@ -25,7 +25,24 @@ pub struct ScanNumber {
     pub confidence: f64,
     pub left_pct: u32,
     pub top_pct: u32,
+    /// Approximate bounding box size in percent of the photo, when known.
+    pub width_pct: u32,
+    pub height_pct: u32,
     pub variants: usize,
+}
+
+/// Load a photo (EXIF-normalized), rotate it clockwise by `rotation` and return RGB pixels.
+/// Used by the desktop GUI to render the photo and to align OCR overlays.
+pub fn load_photo_rgb(path: &Path, rotation: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let img = load_image(path)?.to_rgb8();
+    let rot = match rotation % 360 {
+        90 => rotate90(&img),
+        180 => rotate180(&img),
+        270 => rotate270(&img),
+        _ => img,
+    };
+    let (w, h) = rot.dimensions();
+    Ok((w, h, rot.into_raw()))
 }
 
 /// Small RGB preview of a photo for inline terminal rendering (half-block cells).
@@ -83,7 +100,7 @@ impl OcrResult {
     }
 }
 
-fn load_image(path: &Path) -> Result<DynamicImage> {
+pub fn load_image(path: &Path) -> Result<DynamicImage> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if ["heic", "heif", "avif"].contains(&ext.as_str()) {
         return heic_with_imagemagick(path);
@@ -654,6 +671,8 @@ pub fn scan_numbers_at(path: &Path, rotation: u32) -> Result<Vec<ScanNumber>> {
             }
             let left_pct = ((word.left as f64 / w.max(1) as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
             let top_pct = ((word.top as f64 / h.max(1) as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
+            let width_pct = ((word.width as f64 / w.max(1) as f64) * 100.0).round().clamp(1.0, 100.0) as u32;
+            let height_pct = ((word.height as f64 / h.max(1) as f64) * 100.0).round().clamp(1.0, 100.0) as u32;
             let value_text = scan_value_text(&raw, &digits);
             match found.entry(key) {
                 std::collections::hash_map::Entry::Vacant(v) => {
@@ -664,6 +683,8 @@ pub fn scan_numbers_at(path: &Path, rotation: u32) -> Result<Vec<ScanNumber>> {
                         confidence: word.conf,
                         left_pct,
                         top_pct,
+                        width_pct,
+                        height_pct,
                         variants: 1,
                     });
                 }
@@ -677,6 +698,8 @@ pub fn scan_numbers_at(path: &Path, rotation: u32) -> Result<Vec<ScanNumber>> {
                         entry.confidence = word.conf;
                         entry.left_pct = left_pct;
                         entry.top_pct = top_pct;
+                        entry.width_pct = width_pct;
+                        entry.height_pct = height_pct;
                     }
                 }
             }
@@ -1411,6 +1434,7 @@ mod tests {
         assert_eq!(bidir_register_role("2"), Some("export"));
         assert_eq!(bidir_register_role("4808"), None);
     }
+
 
 
 }

@@ -1,8 +1,8 @@
 # letocons
 
-**Meter consumption monitor with a btop-style TUI on Linux and an offline Android app.**
+**Meter consumption monitor with a native desktop GUI (Rust + egui), a btop-style TUI on Linux and an offline Android app.**
 
-letocons tracks electricity (kWh) and water (m³) meters from daily readings. It reads values from photos (batch labels/serials OCR that proposes the matching meter, then reading OCR, always with mandatory human confirmation) or manual entry, keeps an audit copy of each photo for 90 days, charts consumption with Unicode braille, prices usage with editable CFE-style block tariffs or flat water tariffs, warns about missing days / targets / anomalies, and exchanges data with Android through a single `.letocons.zip` file.
+letocons tracks electricity (kWh) and water (m³) meters from daily readings. It reads values from photos (batch labels/serials OCR that proposes the matching meter, then reading OCR, always with mandatory human confirmation, plus a large zoomable photo viewer with clickable OCR boxes in the GUI) or manual entry, keeps an audit copy of each photo for 90 days, charts consumption (regular charts in the GUI, Unicode braille in the TUI), prices usage with editable CFE-style block tariffs or flat water tariffs, warns about missing days / targets / anomalies, and exchanges data with Android through a single `.letocons.zip` file.
 
 The repository ships with **neutral demonstration data** only: four made-up meters, 28 readings, no photos and no personal information.
 
@@ -22,13 +22,14 @@ The repository ships with **neutral demonstration data** only: four made-up mete
 | Piece | Status |
 |---|---|
 | Linux TUI (Arch / Omarchy / Hyprland) | Built and exercised: dashboard, braille charts, calendar heatmap, history, meters/registers, costs, targets, batch photo serial/reading OCR confirmation, CSV/Excel import, backups, settings, help |
+| Desktop GUI (Rust + egui, Linux) | Built and exercised: meter tree, dashboard, charts (day/week/month, lines/bars, hover), history table editor, meters/registers/groups, costs/tariffs/billed periods, targets, batch photos with large zoom/pan/rotate viewer + clickable OCR boxes + wrapped number chips, import/export, settings, Español/English, Omarchy theme |
 | Rust core (`letocons-core`) | Schema, interpolation, aggregation, tariffs, forecasts, anomalies, targets, braille charts, serial-number matching (OCR-confusable/fuzzy with ambiguity detection), CSV/TSV/XLSX/ODS import, CSV export, `.letocons.zip` bundle, tests |
 | Android app (offline) | Kotlin + Jetpack Compose + bundled ML Kit OCR; release APK attached to GitHub Releases; seeded, navigation, quick-reading intent and bundle round-trip smoke-tested on an emulator |
 | Daily reminder | `letocons remind` + `systemd --user` timer (`contrib/systemd/`) |
 | Hyprland | Live Omarchy theme following, `notify-send` alerts, floating/blur/opacity window rule and `SUPER + ALT + L` binding (`contrib/hypr/`) |
 | Server / Tailscale / live sync | **Out of scope for v1** — local-only. Android and desktop exchange `.letocons.zip` files. |
-| Windows | **Out of scope for v1** |
-| Standalone graphical desktop app | Deferred. The core is separated so a GUI frontend can be added later without rewriting the engine. |
+| Windows | Not packaged/tested; the TUI and egui GUI are expected to compile with Rust on Windows |
+| Standalone graphical desktop app | Built as `letocons-gui` (`crates/letocons-gui`, Rust + egui): shares the same SQLite DB, config, audit photos and `.letocons.zip` format with TUI and Android |
 
 ## Install on Linux (Arch / Omarchy)
 
@@ -41,6 +42,7 @@ sudo pacman -S --needed rust tesseract tesseract-data-eng imagemagick libheif li
 - `tesseract` is the fallback OCR for non-seven-segment photos.
 - `magick` (ImageMagick) converts HEIC/HEIF phone photos for OCR.
 - `notify-send` (libnotify) is used for desktop notifications.
+- `xdg-desktop-portal` (usually already present on Omarchy) provides the native file/folder dialogs used by the GUI.
 - `foot` is used by the Hyprland binding (Omarchy's default terminal).
 
 Install for the current user:
@@ -53,7 +55,7 @@ cd letocons
 
 What it does:
 
-- builds `target/release/letocons` and installs it to `~/.local/bin/letocons`;
+- builds `target/release/letocons` and `target/release/letocons-gui`, installs both to `~/.local/bin/`, and installs a desktop launcher entry `~/.local/share/applications/letocons.desktop`;
 - seeds the neutral demo database on first run (4 demo meters, 28 readings, no photos);
 - with `--timer`: installs and enables `letocons-remind.timer` (daily at 09:00 local, catches up if the machine was off);
 - with `--hyprland`: installs `~/.config/hypr/letocons.lua`, adds `require("hypr.letocons")` to `hyprland.lua` (backup first), reloads Hyprland and checks `hyprctl configerrors`.
@@ -217,11 +219,41 @@ A meter's cost combines all its enabled `Consumo` registers (tiers apply to the 
 - **Notifications**: `notify-send -a letocons ...` goes through the session notification daemon.
 - The TUI itself works in any terminal; the Hyprland pieces are optional.
 
+## Desktop GUI app (`letocons-gui`)
+
+The regular desktop app is a native Rust + egui window. It uses the same SQLite database (`letocons.db`), `config.toml`, audit photos and `.letocons.zip` format as the TUI and Android, so anything you already recorded in the TUI appears in the GUI immediately and edits made in one are visible in the other.
+
+```bash
+letocons-gui                          # open the graphical app (also in the app launcher as "letocons")
+letocons-gui --photos IMG1 IMG2 ...   # open directly on the Fotos tab and start a photo batch
+letocons-gui --data-dir DIR --config FILE
+```
+
+- **Left meter tree**: always visible, grouped by kind (Electricidad / Agua -> group -> meter), with the same electricity orange / water blue dots as the charts. Click any meter to switch across every tab.
+- **Resumen**: meter header, last reading status, cards for last day / last 7 days / month with forecast / current cycle cost, *Consumo diario · últimos 7 días* bar chart (falls back to the last 7 available days when old data is outside the window), and alerts/targets.
+- **Gráficas**: day / week / month aggregation, lines or bars, hover tooltip with date and value, register selector.
+- **Historial**: table of readings with date, value, usage delta, source, note and linked photo; add/edit/delete with validation and automatic backup.
+- **Medidores**: meter details, add/edit/delete meters, registers (Consumo / Exportación / Otro, enabled flag), and kind-scoped group management.
+- **Costos**: current cycle consumption, energy, IVA, fixed charge, export credit and total; tariff editor (flat or block tiers, cycle anchor/days, feed-in); billed periods list and add/delete.
+- **Metas**: targets with progress bars and Ok / Warning (>=90%) / Exceeded state; add/edit/delete.
+- **Ajustes**: Español/English toggle (same `language` setting), data paths, backup folder picker, backups to keep, automatic daily backup, notifications toggle, backup now, purge old photos, CSV/Excel import with preview, CSV export, `.letocons.zip` export/import, counts/about.
+- **Keyboard**: `1`–`8` switch tabs; when no text field is focused, `Enter` triggers the primary photo action (assign / save reading) and `Esc` cancels the batch. The Omarchy theme palette (`colors.toml`) is followed automatically.
+
+### GUI photo batch workflow
+
+1. Open **Fotos** and drag one or more photos (or a folder) onto the window, use **Seleccionar fotos… / Seleccionar carpeta…**, or launch `letocons-gui --photos ...`. The large photo preview appears immediately while OCR runs in a background thread (spinner + stage text on the right, no frozen window).
+2. **Viewer**: mouse wheel / pinch zooms, drag pans, **Ajustar** (or double-click) fits the photo, **Girar -90° / Girar +90°** rotate the photo and re-run OCR at the chosen orientation. Photos are EXIF-normalized on load; OCR reads the full-resolution original while the on-screen preview is downscaled only to the GPU texture limit.
+3. **Paso 1 · Asignar medidor**: every OCR numeric token is drawn as a clickable box on the photo and as a wrapped chip list on the right. Click a box/chip (or edit the serial field) to use it as the serial; matching shows score 100 exact / 96 OCR-confusable / 75-70 approximate, ambiguity warning, and preselects the meter. Pick a meter or **Crear medidor nuevo con esta serie**; **Copiar** copies the serial to the clipboard. **Asignar y siguiente** advances. After the same serial matches the same meter exactly (score 100) in two other processed photos of the batch, later exact-100 photos are auto-assigned and skip Step 1 (Step 2 verification still required), matching Android.
+4. **Paso 2 · Verificar lectura**: the right panel shows the assigned meter/register, photo date, OCR reading candidates, every detected number as clickable chips, value and note fields. For bidirectional meters the small LCD register code (`1`/`01` -> Consumo, `23`/`2`/`2.8.0` -> Exportación) is detected and preselects the matching register (still overridable). Click a candidate, a number chip or a box on the photo, or type the reading manually; **Guardar lectura y siguiente** saves the reading and the 90-day audit photo. Nothing is saved without confirmation. First readings/analog start empty; invalid/backwards/implausible candidates are marked rejected.
+5. Cancel the batch with **Cancelar lote** / `Esc`; already saved readings stay.
+
+The desktop OCR logic lives in `crates/letocons-ocr` and is shared by `letocons` (TUI) and `letocons-gui`.
+
 ## Android app
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.3.29.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.4.0.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -307,7 +339,9 @@ Environment: `LETOCONS_DATA_DIR`, `LETOCONS_CONFIG`, `LETOCONS_NO_NOTIFY=1` disa
 ```bash
 cargo test -p letocons-core          # core unit + integration tests
 cargo test                            # workspace tests
-cargo build --release -p letocons     # release binary
+cargo build --release -p letocons     # release TUI binary
+cargo build --release -p letocons-gui # release desktop GUI binary
+cargo test -p letocons-gui            # GUI config test (unit tests)
 cd android && JAVA_HOME=/opt/android-studio/jbr ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
@@ -316,9 +350,12 @@ Layout:
 ```
 crates/letocons-core/    Rust library: model, SQLite DB, tariff engine, analysis, braille charts,
                          import/export, bundle, seed, retention
-crates/letocons-tui/     Rust binary: ratatui TUI (app state/forms, ui rendering, OCR, theme, config, CLI)
+crates/letocons-ocr/     Rust library: shared photo OCR, number scanning and bidirectional register-code detection
+crates/letocons-tui/     Rust binary: ratatui TUI (app state/forms, ui rendering, theme, config, CLI)
+crates/letocons-gui/     Rust binary: native egui desktop app (dashboard, charts, history, photos, etc.)
 android/                 Kotlin/Compose app (Store.kt, Logic.kt, MainActivity.kt, Widget.kt) + demo seed asset
 contrib/systemd/         letocons-remind.service + .timer
+contrib/desktop/         letocons.desktop launcher entry (letocons-gui)
 contrib/hypr/            letocons.lua (window rule + binding)
 scripts/install.sh       User installer
 ```
@@ -343,7 +380,7 @@ These are intentionally parked for a future release; they are not part of the cu
   - Start with a smaller milestone if desired: push/pull the current wide CSV view first, then add two-way editing of the full multi-tab schema.
   - Privacy: readings and serials would live in the user's Google account and be visible to anyone the sheet is shared with; photos remain local. Update privacy wording before shipping.
 
-- **Existing future work** (see [Known limitations / next steps](#known-limitations--next-steps)): live desktop↔Android server sync (`letocons serve` + Tailscale), Windows packaging, GUI desktop frontend, further Android parity, and shared Rust core via UniFFI.
+- **Existing future work** (see [Known limitations / next steps](#known-limitations--next-steps)): live desktop↔Android server sync (`letocons serve` + Tailscale), Windows packaging, further Android parity, and shared Rust core via UniFFI.
 
 ## Known limitations / next steps
 
@@ -351,7 +388,7 @@ These are intentionally parked for a future release; they are not part of the cu
 - **No live sync**: Android and desktop share data only through `.letocons.zip`. A local `letocons serve` API + Tailscale + systemd service is the planned next phase; the Rust core was kept separate for that.
 - **Android parity**: tariff and billed-period editing, a photo crop UI and in-app registration editing are desktop-first in v1.
 - **Rust core on Android** is currently not linked via UniFFI; the Android app reimplements the same formulas and bundle format in Kotlin (`Logic.kt`, `Store.kt`), checked by JVM tests plus the desktop round-trip. Shared Rust via UniFFI is the planned cleanup when the server phase lands.
-- **Windows** is untested and not packaged (the TUI should compile for it later).
+- **Windows** is untested and not packaged (the TUI and egui GUI are expected to compile there with Rust, but no Windows build is produced yet).
 - **GUI desktop frontend**: deferred; the core and braille renderer are reusable by an `egui`/`iced` frontend.
 - Real camera OCR on a physical Android device was not exercised in the emulator tests (emulator smoke tests cover launch, seeding, navigation, quick-reading intent and bundle round-trip).
 
