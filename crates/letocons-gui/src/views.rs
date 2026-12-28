@@ -1292,10 +1292,25 @@ impl GuiApp {
                         lang.t("Sin clave: la IA no se usará hasta guardar una o exportar GEMINI_API_KEY.", "No key: AI will not be used until you save one or export GEMINI_API_KEY.").to_string()
                     };
                     ui.label(RichText::new(status).size(11.0).color(if !g_key.trim().is_empty() || env_key { palette.ok } else { palette.warn }));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Obtén tu clave gratis en Google AI Studio:",
+                                "Get your free key at Google AI Studio:",
+                            ))
+                            .size(10.0)
+                            .color(palette.muted),
+                        );
+                        ui.hyperlink_to(
+                            RichText::new("https://aistudio.google.com/apikey").size(11.0).color(palette.highlight),
+                            "https://aistudio.google.com/apikey",
+                        )
+                        .on_hover_text(lang.t("Abrir en el navegador", "Open in browser"));
+                    });
                     ui.label(
                         RichText::new(lang.t(
-                            "Consigue una clave en Google AI Studio (aistudio.google.com/apikey). Modelo por defecto: gemini-3.5-flash-lite.",
-                            "Get a key at Google AI Studio (aistudio.google.com/apikey). Default model: gemini-3.5-flash-lite.",
+                            "Haz clic en el enlace para abrir el navegador. Modelo por defecto: gemini-3.5-flash-lite.",
+                            "Click the link to open your browser. Default model: gemini-3.5-flash-lite.",
                         ))
                         .size(10.0)
                         .color(palette.muted),

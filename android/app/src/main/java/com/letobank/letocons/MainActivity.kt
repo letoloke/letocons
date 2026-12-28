@@ -71,12 +71,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.IntSize
@@ -2212,6 +2214,7 @@ private fun BatchVerifyStep(
 @Composable
 fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     val ctx = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     var message by remember { mutableStateOf<String?>(null) }
     var showAddMeter by remember { mutableStateOf(false) }
     var showAddTarget by remember { mutableStateOf(false) }
@@ -2322,7 +2325,20 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg),
             ) { Mono("Guardar ajustes de IA", color = Bg, size = 12, bold = true) }
-            Mono("Consigue una clave en Google AI Studio (aistudio.google.com/apikey). Las fotos se envían solo con tu acción explícita; revisa siempre la sugerencia antes de guardar.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+            Column(Modifier.padding(top = 4.dp)) {
+                Mono("Obtén tu clave gratis en Google AI Studio:", color = Muted, size = 10)
+                Text(
+                    text = "https://aistudio.google.com/apikey",
+                    color = Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    textDecoration = TextDecoration.Underline,
+                    modifier = Modifier
+                        .clickable { uriHandler.openUri("https://aistudio.google.com/apikey") }
+                        .padding(vertical = 2.dp),
+                )
+                Mono("Toca el enlace para abrir Google AI Studio en el navegador. Las fotos se envían solo con tu acción explícita; revisa siempre la sugerencia antes de guardar.", color = Muted, size = 10)
+            }
         }
         Panel("Grupos") {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
