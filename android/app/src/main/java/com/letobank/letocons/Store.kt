@@ -361,6 +361,11 @@ object Store {
         return reading
     }
 
+    /** SHA-256 hex of the bytes behind a picked photo URI, or null if it cannot be read. */
+    fun uriSha256(ctx: Context, uri: Uri): String? = try {
+        ctx.contentResolver.openInputStream(uri)?.use { sha256(it.readBytes()) }
+    } catch (_: Exception) { null }
+
     /** Copy the picked photo into the app's audit folder and register it. */
     fun savePhoto(ctx: Context, data: AppData, uri: Uri, candidate: Double?, ocrText: String?, takenAt: String? = null): PhotoAsset {
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("No se pudo leer la foto")
