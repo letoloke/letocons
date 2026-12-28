@@ -324,15 +324,7 @@ pub struct AssignDone {
     pub rotation: u32,
     pub text: String,
     pub numbers: Vec<ocr::ScanNumber>,
-    pub error: Option<String>,
-    pub manual_rotation: bool,
-}
-
-pub struct VerifyDone {
-    pub index: usize,
-    pub rotation: u32,
     pub ocr: ocr::OcrResult,
-    pub numbers: Vec<ocr::ScanNumber>,
     pub bidir_code: Option<String>,
     pub error: Option<String>,
     pub manual_rotation: bool,
@@ -340,15 +332,12 @@ pub struct VerifyDone {
 
 pub struct AiDone {
     pub index: usize,
-    pub assign: bool,
     pub path: String,
-    pub rotation: u32,
     pub result: anyhow::Result<GeminiAnalysis>,
 }
 
 pub enum OcrMsg {
     Assign(AssignDone),
-    Verify(VerifyDone),
     Ai(AiDone),
 }
 
@@ -366,7 +355,15 @@ pub fn run_assign_job(path: String, index: usize, meters: Vec<Meter>, fixed_rota
             }
         };
         let numbers = ocr::scan_numbers_at(p, rot).unwrap_or_default();
-        return AssignDone { index, rotation: rot, text, numbers, error, manual_rotation: true };
+        let ocr = match ocr::ocr_photo_rotated(p, rot) {
+            Ok(r) => r,
+            Err(e) => {
+                if error.is_none() { error = Some(e.to_string()); }
+                ocr::OcrResult::default()
+            }
+        };
+        let bidir_code = ocr::detect_bidir_code_at(p, rot);
+        return AssignDone { index, rotation: rot, text, numbers, ocr, bidir_code, error, manual_rotation: true };
     }
     let mut scans: Vec<(u32, String)> = Vec::new();
     let mut scan_error: Option<String> = None;
@@ -431,27 +428,16 @@ pub fn run_assign_job(path: String, index: usize, meters: Vec<Meter>, fixed_rota
         }
     };
     let numbers = ocr::scan_numbers_at(p, rotation).unwrap_or_default();
-    if error.is_none() && scan_error.is_none() && text.is_empty() && numbers.is_empty() {
-        // Not an error: the photo simply has no recognizable text.
-    }
-    if error.is_none() {
-        error = scan_error.filter(|_| text.is_empty() && numbers.is_empty());
-    }
-    AssignDone { index, rotation, text, numbers, error, manual_rotation: false }
-}
-
-/// OCR the reading candidates, all numbers and (for bidirectional meters) the register code.
-pub fn run_verify_job(path: String, index: usize, rotation: u32, bidir: bool, manual_rotation: bool) -> VerifyDone {
-    let p = Path::new(&path);
-    let mut error = None;
     let ocr = match ocr::ocr_photo_rotated(p, rotation) {
         Ok(r) => r,
         Err(e) => {
-            error = Some(e.to_string());
+            if error.is_none() { error = Some(e.to_string()); }
             ocr::OcrResult::default()
         }
     };
-    let numbers = ocr::scan_numbers_at(p, rotation).unwrap_or_default();
-    let bidir_code = if bidir { ocr::detect_bidir_code_at(p, rotation) } else { None };
-    VerifyDone { index, rotation, ocr, numbers, bidir_code, error, manual_rotation }
+    let bidir_code = ocr::detect_bidir_code_at(p, rotation);
+    if error.is_none() {
+        error = scan_error.filter(|_| text.is_empty() && numbers.is_empty());
+    }
+    AssignDone { index, rotation, text, numbers, ocr, bidir_code, error, manual_rotation: false }
 }

@@ -4,13 +4,12 @@ use crate::ai::{self, GeminiAnalysis};
 use crate::config::{save_config, Config, Paths};
 use crate::lang::Lang;
 use crate::photo::{
-    date_from_filename, expand_image_paths, expected_digits, run_assign_job, run_verify_job, OcrMsg, PhotoViewer,
+    date_from_filename, expand_image_paths, expected_digits, run_assign_job, OcrMsg, PhotoViewer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchStage {
-    Assign,
-    Verify,
+    Review,
 }
 use crate::theme::{load_palette, Palette};
 use anyhow::{anyhow, Result};
@@ -23,9 +22,8 @@ use letocons_core::exchange::{
 };
 use letocons_core::model::*;
 use letocons_core::seed;
-use letocons_core::serial::{match_serial_text, suggest_serial_from_text, SerialMatchKind, SerialMatchResult};
+use letocons_core::serial::{match_serial_text, suggest_serial_from_text, SerialMatchResult};
 use letocons_ocr as ocr;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration as StdDuration, Instant};
@@ -137,6 +135,15 @@ pub struct ConfirmState {
     pub action: PendingConfirm,
 }
 
+#[derive(Debug, Clone)]
+pub struct DuplicatePhoto {
+    pub original_name: String,
+    pub imported_at: String,
+    pub meter_name: Option<String>,
+    pub reading_date: Option<String>,
+    pub reading_value: Option<f64>,
+}
+
 pub struct PhotoWork {
     pub path: String,
     pub viewer: PhotoViewer,
@@ -144,14 +151,18 @@ pub struct PhotoWork {
     pub loading: bool,
     pub load_stage: String,
     pub error: Option<String>,
-    // Step 1 (assign)
+    pub form_error: Option<String>,
+    pub duplicate: Option<DuplicatePhoto>,
+    /// Clicking an OCR box on the photo fills the reading (true) or the serial (false).
+    pub click_fills_reading: bool,
+    // Serial / meter
     pub serial_text: String,
     pub serial_field: String,
     pub serial_result: SerialMatchResult,
     pub numbers: Vec<ocr::ScanNumber>,
     pub selected_number: Option<usize>,
     pub selected_meter_id: Option<i64>,
-    // Step 2 (verify)
+    // Reading
     pub ocr: ocr::OcrResult,
     pub registers: Vec<Register>,
     pub bidir_code: Option<String>,
@@ -171,12 +182,10 @@ pub struct BatchState {
     pub paths: Vec<String>,
     pub stage: BatchStage,
     pub index: usize,
-    pub assigned: Vec<Option<i64>>,
     pub rotations: Vec<u32>,
     pub work: Option<PhotoWork>,
     pub saved: usize,
-    pub exact_hits: HashMap<i64, Vec<usize>>,
-    pub ai_cache: HashMap<usize, GeminiAnalysis>,
+    pub skipped: usize,
     pub tx: Sender<OcrMsg>,
     pub rx: Receiver<OcrMsg>,
 }
@@ -710,10 +719,26 @@ impl GuiApp {
                 }
                 self.select_meter(id);
                 let from_photo = form.from_photo_index;
+                let new_serial = form.serial.trim().to_string();
                 self.toast_ok("Medidor guardado");
                 if let Some(pidx) = from_photo {
-                    // Assign the newly created meter to the photo and advance the batch.
-                    self.finish_assign_with_meter(pidx, id, false);
+                    // Select the newly created meter on the same review screen (stay on this photo).
+                    let meters = self.meters.clone();
+                    let db = &self.db;
+                    let today = self.today;
+                    if let Some(batch) = self.batch.as_mut() {
+                        if batch.index == pidx {
+                            if let Some(work) = batch.work.as_mut() {
+                                work.selected_meter_id = Some(id);
+                                if !new_serial.is_empty() {
+                                    work.serial_field = new_serial;
+                                    work.serial_result = match_serial_text(&work.serial_field, &meters);
+                                }
+                                work.register_id = None;
+                                sync_work_meter(db, work, &meters, today, true);
+                            }
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -1216,7 +1241,7 @@ impl GuiApp {
         let key = match ai::effective_key(&self.config) {
             Some(k) => k,
             None => {
-                let msg = "Configura tu clave de Gemini en Ajustes → Análisis con IA (o GEMINI_API_KEY).".to_string();
+                let msg = "Configura tu clave de Gemini en Ajustes -> Análisis con IA (o GEMINI_API_KEY).".to_string();
                 if let Some(w) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
                     w.ai_error = Some(msg.clone());
                 }
@@ -1226,7 +1251,6 @@ impl GuiApp {
         };
         let model = ai::effective_model(&self.config);
         let index = batch.index;
-        let assign = batch.stage == BatchStage::Assign;
         let path = work.path.clone();
         let rotation = work.rotation;
         let tx = batch.tx.clone();
@@ -1237,7 +1261,7 @@ impl GuiApp {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let result = ai::analyze_photo(Path::new(&path), rotation, &key, &model);
-            let _ = tx.send(OcrMsg::Ai(crate::photo::AiDone { index, assign, path, rotation, result }));
+            let _ = tx.send(OcrMsg::Ai(crate::photo::AiDone { index, path, result }));
             ctx2.request_repaint();
         });
     }
@@ -1254,27 +1278,25 @@ impl GuiApp {
         let (tx, rx) = mpsc::channel();
         self.batch = Some(BatchState {
             paths: paths.into_iter().map(|p| p.to_string_lossy().to_string()).collect(),
-            stage: BatchStage::Assign,
+            stage: BatchStage::Review,
             index: 0,
-            assigned: vec![None; n],
             rotations: vec![0; n],
             work: None,
             saved: 0,
-            exact_hits: HashMap::new(),
-            ai_cache: HashMap::new(),
+            skipped: 0,
             tx,
             rx,
         });
-        self.begin_assign(ctx);
+        self.begin_review(ctx);
     }
 
     pub fn cancel_batch(&mut self) {
         if let Some(b) = self.batch.take() {
-            if b.stage == BatchStage::Verify {
+            if b.saved > 0 {
                 self.toast_warn(format!(
-                    "Lote detenido: {} de {} lectura(s) guardadas; el resto se canceló",
+                    "Lote detenido: {} lectura(s) guardadas, {} omitida(s); el resto se canceló",
                     b.saved,
-                    b.paths.len()
+                    b.skipped
                 ));
             } else {
                 self.toast("Lote cancelado; no se guardó ninguna foto", ToastKind::Info);
@@ -1282,43 +1304,115 @@ impl GuiApp {
         }
     }
 
-    fn begin_assign(&mut self, ctx: &Context) {
-        let (index, path, rotation, tx) = {
+    /// Skip the current photo without saving and advance to the next one.
+    pub fn skip_current_photo(&mut self, ctx: &Context) {
+        let (last, skipped) = {
+            let Some(batch) = self.batch.as_mut() else { return };
+            let idx = batch.index;
+            batch.skipped += 1;
+            let last = idx + 1 >= batch.paths.len();
+            if !last {
+                batch.index = idx + 1;
+            }
+            batch.work = None;
+            (last, batch.skipped)
+        };
+        if last {
+            if let Some(b) = self.batch.take() {
+                let total = b.paths.len();
+                self.toast_ok(format!(
+                    "Lote completado: {}/{} lectura(s) guardadas, {} omitida(s)",
+                    b.saved, total, skipped
+                ));
+            }
+        } else {
+            self.begin_review(ctx);
+        }
+    }
+
+    fn find_duplicate_photo(&self, path: &str) -> Option<DuplicatePhoto> {
+        let sha = seed::sha256_file(Path::new(path)).ok()?;
+        let photo = self.photos.iter().find(|p| p.sha256 == sha)?.clone();
+        let meter = photo.meter_id.and_then(|mid| self.meters.iter().find(|m| m.id == mid));
+        let mut reading_date = None;
+        let mut reading_value = None;
+        if let Some(m) = meter {
+            for reg in self.db.list_registers(m.id).unwrap_or_default() {
+                if let Ok(readings) = self.db.list_readings(reg.id) {
+                    for r in readings {
+                        if photo.reading_id == Some(r.id) || r.photo_id == Some(photo.id) {
+                            reading_date = Some(r.reading_date.format("%Y-%m-%d").to_string());
+                            reading_value = Some(r.value);
+                        }
+                    }
+                }
+            }
+        }
+        Some(DuplicatePhoto {
+            original_name: photo.original_name,
+            imported_at: photo.imported_at.chars().take(10).collect(),
+            meter_name: meter.map(|m| m.name.clone()),
+            reading_date,
+            reading_value,
+        })
+    }
+
+    fn begin_review(&mut self, ctx: &Context) {
+        let (index, path, rotation) = {
             let Some(batch) = self.batch.as_mut() else { return };
             if batch.index >= batch.paths.len() {
-                batch.stage = BatchStage::Verify;
-                batch.index = 0;
-                self.begin_verify(ctx);
+                let b = self.batch.take().unwrap();
+                let total = b.paths.len();
+                self.toast_ok(format!(
+                    "Lote completado: {}/{} lectura(s) guardadas, {} omitida(s)",
+                    b.saved, total, b.skipped
+                ));
                 return;
             }
             let index = batch.index;
             let path = batch.paths[index].clone();
             let rotation = batch.rotations[index];
-            let tx = batch.tx.clone();
-            (index, path, rotation, tx)
+            (index, path, rotation)
         };
         let mut viewer = PhotoViewer::default();
         viewer.set_path(&path);
         viewer.ensure(ctx, &path, rotation);
-        let meters = self.meters.clone();
+        let duplicate = self.find_duplicate_photo(&path);
+        let fallback_meter = self.selected_meter_id.or_else(|| self.meters.first().map(|m| m.id));
+        let registers = fallback_meter
+            .and_then(|mid| self.db.list_registers(mid).ok())
+            .unwrap_or_default();
+        let register_id = registers
+            .iter()
+            .find(|r| r.enabled && r.role == RegisterRole::Consumption)
+            .or_else(|| registers.iter().find(|r| r.enabled))
+            .or_else(|| registers.first())
+            .map(|r| r.id);
+        let filename = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let date = ocr::photo_taken_date(Path::new(&path))
+            .or_else(|| date_from_filename(filename))
+            .unwrap_or(self.today);
         let work = PhotoWork {
             path: path.clone(),
             viewer,
             rotation,
             loading: true,
-            load_stage: format!("Analizando serie y números (OCR)… foto {}/{}", index + 1, self.batch.as_ref().map(|b| b.paths.len()).unwrap_or(1)),
+            load_stage: format!("Analizando serie, lectura y código (OCR)… foto {}/{}", index + 1, self.batch.as_ref().map(|b| b.paths.len()).unwrap_or(1)),
             error: None,
+            form_error: None,
+            duplicate,
+            click_fills_reading: true,
             serial_text: String::new(),
             serial_field: String::new(),
             serial_result: SerialMatchResult::default(),
             numbers: Vec::new(),
             selected_number: None,
-            selected_meter_id: self.selected_meter_id.or_else(|| self.meters.first().map(|m| m.id)),
+            selected_meter_id: fallback_meter,
             ocr: ocr::OcrResult::default(),
-            registers: Vec::new(),
+            registers,
             bidir_code: None,
-            register_id: None,
-            date: String::new(),
+            register_id,
+            date: date.format("%Y-%m-%d").to_string(),
             value: String::new(),
             note: String::new(),
             value_touched: false,
@@ -1330,6 +1424,9 @@ impl GuiApp {
         if let Some(batch) = self.batch.as_mut() {
             batch.work = Some(work);
         }
+        let tx = self.batch.as_ref().map(|b| b.tx.clone());
+        let Some(tx) = tx else { return };
+        let meters = self.meters.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let res = run_assign_job(path, index, meters, None);
@@ -1338,9 +1435,8 @@ impl GuiApp {
         });
     }
 
-    fn spawn_assign_at(&mut self, ctx: &Context, index: usize, path: String, rotation: u32) {
-        let Some(batch) = self.batch.as_ref() else { return };
-        let tx = batch.tx.clone();
+    fn spawn_review_at(&mut self, ctx: &Context, index: usize, path: String, rotation: u32) {
+        let Some(tx) = self.batch.as_ref().map(|b| b.tx.clone()) else { return };
         let meters = self.meters.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
@@ -1350,133 +1446,34 @@ impl GuiApp {
         });
     }
 
-    fn begin_verify(&mut self, ctx: &Context) {
-        let prep = {
-            let Some(batch) = self.batch.as_mut() else { return };
-            if batch.index >= batch.paths.len() {
-                let saved = batch.saved;
-                let total = batch.paths.len();
-                self.batch = None;
-                self.backup_after_change();
-                self.toast_ok(format!("Lote completado: {saved}/{total} lectura(s) guardadas y verificadas"));
-                return;
-            }
-            let index = batch.index;
-            let path = batch.paths[index].clone();
-            let rotation = batch.rotations[index];
-            let meter_id = batch.assigned[index].or(self.selected_meter_id).or_else(|| self.meters.first().map(|m| m.id));
-            let Some(meter_id) = meter_id else {
-                self.batch = None;
-                self.toast_err("No hay medidores");
-                return;
-            };
-            let bidir = self
-                .meters
-                .iter()
-                .find(|m| m.id == meter_id)
-                .map(|m| m.meter_type == "bidirectional")
-                .unwrap_or(false);
-            let tx = batch.tx.clone();
-            (index, path, rotation, meter_id, bidir, tx)
-        };
-        let (index, path, rotation, meter_id, bidir, tx) = prep;
-        let mut viewer = PhotoViewer::default();
-        viewer.set_path(&path);
-        viewer.ensure(ctx, &path, rotation);
-        let registers = self.db.list_registers(meter_id).unwrap_or_default();
-        let work = PhotoWork {
-            path: path.clone(),
-            viewer,
-            rotation,
-            loading: true,
-            load_stage: format!("Leyendo lectura y código de registro (OCR)… foto {}/{}", index + 1, self.batch.as_ref().map(|b| b.paths.len()).unwrap_or(1)),
-            error: None,
-            serial_text: String::new(),
-            serial_field: String::new(),
-            serial_result: SerialMatchResult::default(),
-            numbers: Vec::new(),
-            selected_number: None,
-            selected_meter_id: Some(meter_id),
-            ocr: ocr::OcrResult::default(),
-            registers,
-            bidir_code: None,
-            register_id: None,
-            date: String::new(),
-            value: String::new(),
-            note: String::new(),
-            value_touched: false,
-            top_candidates: Vec::new(),
-            ai_loading: false,
-            ai_result: None,
-            ai_error: None,
-        };
-        if let Some(batch) = self.batch.as_mut() {
-            batch.work = Some(work);
-        }
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            let res = run_verify_job(path, index, rotation, bidir, false);
-            let _ = tx.send(OcrMsg::Verify(res));
-            ctx2.request_repaint();
-        });
-    }
-
-    fn spawn_verify_at(&mut self, ctx: &Context, index: usize, path: String, rotation: u32, bidir: bool) {
-        let Some(batch) = self.batch.as_ref() else { return };
-        let tx = batch.tx.clone();
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            let res = run_verify_job(path, index, rotation, bidir, true);
-            let _ = tx.send(OcrMsg::Verify(res));
-            ctx2.request_repaint();
-        });
-    }
-
-    /// Rotate the current photo by ±90° and rescan it at the chosen orientation.
+    /// Rotate the current photo by ±90° and rescan serial, reading and register code.
     pub fn rotate_current_photo(&mut self, ctx: &Context, delta: i32) {
-        enum Stage {
-            Assign,
-            Verify,
-        }
         let info = {
-            let Some(batch) = self.batch.as_mut() else { return };
+            let Some(batch) = self.batch.as_ref() else { return };
             let Some(work) = batch.work.as_ref() else { return };
             if work.loading {
                 return;
             }
-            let stage = if batch.stage == BatchStage::Assign { Stage::Assign } else { Stage::Verify };
             let new_rot = ((work.rotation as i32 + delta).rem_euclid(360)) as u32;
-            (stage, batch.index, work.path.clone(), new_rot, work.selected_meter_id)
+            (batch.index, work.path.clone(), new_rot)
         };
-        let (stage, index, path, new_rot, selected_meter) = info;
+        let (index, path, new_rot) = info;
         if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
             work.rotation = new_rot;
             work.loading = true;
             work.error = None;
-            work.load_stage = if matches!(stage, Stage::Assign) {
-                "Reanalizando foto girada (serie y números)…".into()
-            } else {
-                "Reanalizando foto girada (lectura)…".into()
-            };
+            work.form_error = None;
+            work.load_stage = "Reanalizando foto girada (serie, lectura y código)…".into();
             work.viewer.ensure(ctx, &path, new_rot);
             work.viewer.reset_view();
             if let Some(batch) = self.batch.as_mut() {
                 batch.rotations[index] = new_rot;
             }
         }
-        match stage {
-            Stage::Assign => self.spawn_assign_at(ctx, index, path, new_rot),
-            Stage::Verify => {
-                let bidir = selected_meter
-                    .and_then(|id| self.meters.iter().find(|m| m.id == id))
-                    .map(|m| m.meter_type == "bidirectional")
-                    .unwrap_or(false);
-                self.spawn_verify_at(ctx, index, path, new_rot, bidir);
-            }
-        }
+        self.spawn_review_at(ctx, index, path, new_rot);
     }
 
-    /// Poll background OCR results. Called from every frame.
+    /// Poll background OCR/AI results. Called from every frame.
     pub fn poll_batch(&mut self, ctx: &Context) {
         let mut messages = Vec::new();
         if let Some(batch) = self.batch.as_ref() {
@@ -1487,326 +1484,167 @@ impl GuiApp {
         for msg in messages {
             match msg {
                 OcrMsg::Assign(done) => self.handle_assign_done(ctx, done),
-                OcrMsg::Verify(done) => self.handle_verify_done(ctx, done),
                 OcrMsg::Ai(done) => self.handle_ai_done(done),
             }
         }
     }
 
     fn handle_assign_done(&mut self, ctx: &Context, done: crate::photo::AssignDone) {
-        let mut auto_assign: Option<i64> = None;
-        {
-            let Some(batch) = self.batch.as_mut() else { return };
-            if batch.stage != BatchStage::Assign || batch.index != done.index {
-                return;
-            }
-            let Some(work) = batch.work.as_mut() else { return };
-            if work.path.is_empty() {
-                return;
-            }
-            work.loading = false;
-            work.rotation = done.rotation;
-            work.viewer.ensure(ctx, &work.path, done.rotation);
-            if done.manual_rotation || !done.text.is_empty() || !done.numbers.is_empty() {
-                work.viewer.reset_view();
-            }
-            work.error = done.error;
-            work.serial_text = done.text;
-            work.numbers = done.numbers;
-            if work.serial_field.trim().is_empty() || !done.manual_rotation {
-                let probe = match_serial_text(&work.serial_text, &self.meters);
-                let suggestion = suggest_serial_from_text(&work.serial_text).into_iter().next();
-                let token = if let Some(best) = probe.best() {
-                    best.matched_text.clone()
-                } else if let Some(s) = suggestion {
-                    s
-                } else {
-                    let toks = letocons_core::serial_tokens(&work.serial_text);
-                    toks.first().cloned().unwrap_or_default()
-                };
-                work.serial_field = token;
-            }
-            work.serial_result = match_serial_text(&work.serial_field, &self.meters);
-            if let Some(id) = work.serial_result.confident_meter_id {
-                work.selected_meter_id = Some(id);
-            } else if work.selected_meter_id.is_none() {
-                work.selected_meter_id = self.selected_meter_id.or_else(|| self.meters.first().map(|m| m.id));
-            }
-            work.selected_number = work
-                .numbers
-                .iter()
-                .position(|n| {
-                    let nres = match_serial_text(&n.text, &self.meters);
-                    if let Some(id) = work.serial_result.confident_meter_id {
-                        nres.confident_meter_id == Some(id)
-                    } else {
-                        let norm = letocons_core::normalize_serial(&n.text);
-                        !work.serial_field.is_empty() && norm.contains(&letocons_core::normalize_serial(&work.serial_field))
-                    }
-                });
-            // Auto-assign when the same serial matched exactly in at least two other photos.
-            if let Some(top) = work.serial_result.best() {
-                if work.serial_result.confident_meter_id == Some(top.meter_id)
-                    && top.score == 100
-                    && top.kind == SerialMatchKind::Exact
-                {
-                    let others = batch
-                        .exact_hits
-                        .get(&top.meter_id)
-                        .map(|v| v.iter().filter(|x| **x != batch.index).count())
-                        .unwrap_or(0);
-                    if others >= 2 {
-                        auto_assign = Some(top.meter_id);
-                    }
-                }
-            }
+        let matches_current = self
+            .batch
+            .as_ref()
+            .map(|b| b.stage == BatchStage::Review && b.index == done.index && b.work.as_ref().map(|w| !w.path.is_empty()).unwrap_or(false))
+            .unwrap_or(false);
+        if !matches_current {
+            return;
         }
-        if let Some(meter_id) = auto_assign {
-            self.finish_assign_with_meter(done.index, meter_id, true);
+        let Some(mut work) = self.batch.as_mut().and_then(|b| b.work.take()) else { return };
+        work.loading = false;
+        work.rotation = done.rotation;
+        work.viewer.ensure(ctx, &work.path, done.rotation);
+        if done.manual_rotation || !done.text.is_empty() || !done.numbers.is_empty() {
+            work.viewer.reset_view();
         }
-    }
-
-    fn handle_verify_done(&mut self, ctx: &Context, done: crate::photo::VerifyDone) {
-        {
-            let Some(batch) = self.batch.as_mut() else { return };
-            if batch.stage != BatchStage::Verify || batch.index != done.index {
-                return;
-            }
-            let Some(work) = batch.work.as_mut() else { return };
-            work.loading = false;
-            work.rotation = done.rotation;
-            work.viewer.ensure(ctx, &work.path, done.rotation);
-            if !done.manual_rotation {
-                // Keep initial viewpoint fit.
+        work.error = done.error;
+        work.serial_text = done.text;
+        work.numbers = done.numbers;
+        work.ocr = done.ocr;
+        work.bidir_code = done.bidir_code;
+        if work.serial_field.trim().is_empty() || !done.manual_rotation {
+            let probe = match_serial_text(&work.serial_text, &self.meters);
+            let suggestion = suggest_serial_from_text(&work.serial_text).into_iter().next();
+            let token = if let Some(best) = probe.best() {
+                best.matched_text.clone()
+            } else if let Some(s) = suggestion {
+                s
             } else {
-                work.viewer.reset_view();
-            }
-            work.error = done.error;
-            work.ocr = done.ocr;
-            if work.numbers.is_empty() || done.manual_rotation {
-                work.numbers = done.numbers;
-            }
-            work.bidir_code = done.bidir_code;
-            let meter_id = batch.assigned[batch.index].or(work.selected_meter_id);
-            if let Some(mid) = meter_id {
-                work.selected_meter_id = Some(mid);
-                work.registers = self.db.list_registers(mid).unwrap_or_default();
-                let meter = self.meters.iter().find(|m| m.id == mid);
-                let default_reg = work
-                    .registers
-                    .iter()
-                    .find(|r| r.enabled && r.role == RegisterRole::Consumption)
-                    .or_else(|| work.registers.iter().find(|r| r.enabled))
-                    .or_else(|| work.registers.first())
-                    .map(|r| r.id);
-                let mapped = if meter.map(|m| m.meter_type == "bidirectional").unwrap_or(false) {
-                    work.bidir_code
-                        .as_deref()
-                        .and_then(ocr::bidir_register_role)
-                        .and_then(RegisterRole::parse)
-                        .and_then(|role| work.registers.iter().find(|r| r.enabled && r.role == role))
-                        .map(|r| r.id)
-                } else {
-                    None
-                };
-                work.register_id = mapped.or(default_reg);
-                if work.date.is_empty() {
-                    let filename = Path::new(&work.path).file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    let date = ocr::photo_taken_date(Path::new(&work.path))
-                        .or_else(|| date_from_filename(filename))
-                        .unwrap_or(self.today);
-                    work.date = date.format("%Y-%m-%d").to_string();
-                }
-                // Candidate selection matches the top OCR number if available.
-                work.selected_number = work
-                    .ocr
-                    .top()
-                    .and_then(|c| work.numbers.iter().position(|n| n.digits == c.digits))
-                    .or_else(|| if work.numbers.is_empty() { None } else { Some(0) });
-            }
+                let toks = letocons_core::serial_tokens(&work.serial_text);
+                toks.first().cloned().unwrap_or_default()
+            };
+            work.serial_field = token;
         }
-        let meter_id = self.batch.as_ref().and_then(|b| b.work.as_ref()).and_then(|w| w.selected_meter_id);
-        if let Some(mid) = meter_id {
-            if let Some(batch) = self.batch.as_mut() {
-                if let Some(work) = batch.work.as_mut() {
-                    let meter = self.meters.iter().find(|m| m.id == mid).cloned();
-                    if let Some(m) = meter {
-                        recompute_verify_candidates(&self.db, m, work, self.today, true);
-                    }
-                }
-            }
+        work.serial_result = match_serial_text(&work.serial_field, &self.meters);
+        if let Some(id) = work.serial_result.confident_meter_id {
+            work.selected_meter_id = Some(id);
+        } else if work.selected_meter_id.is_none() {
+            work.selected_meter_id = self.selected_meter_id.or_else(|| self.meters.first().map(|m| m.id));
         }
-        // If Gemini already analyzed this photo in Step 1, apply its reading/register suggestion now.
-        let cached = self.batch.as_ref().and_then(|b| b.ai_cache.get(&b.index).cloned());
-        if let Some(ai) = cached {
-            let meters = self.meters.clone();
-            if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
-                work.ai_result = Some(ai.clone());
-                apply_ai_analysis(work, false, &ai, &meters);
+        if work.date.is_empty() {
+            let filename = Path::new(&work.path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let date = ocr::photo_taken_date(Path::new(&work.path))
+                .or_else(|| date_from_filename(filename))
+                .unwrap_or(self.today);
+            work.date = date.format("%Y-%m-%d").to_string();
+        }
+        work.selected_number = work.numbers.iter().position(|n| {
+            let nres = match_serial_text(&n.text, &self.meters);
+            if let Some(id) = work.serial_result.confident_meter_id {
+                nres.confident_meter_id == Some(id)
+            } else {
+                let norm = letocons_core::normalize_serial(&n.text);
+                !work.serial_field.is_empty() && norm.contains(&letocons_core::normalize_serial(&work.serial_field))
             }
+        });
+        sync_work_meter(&self.db, &mut work, &self.meters, self.today, false);
+        if let Some(batch) = self.batch.as_mut() {
+            batch.work = Some(work);
         }
     }
 
     fn handle_ai_done(&mut self, done: crate::photo::AiDone) {
-        let meters = self.meters.clone();
-        let Some(batch) = self.batch.as_mut() else { return };
-        if batch.index != done.index {
+        let matches_current = self
+            .batch
+            .as_ref()
+            .map(|b| b.index == done.index && b.work.as_ref().map(|w| w.path == done.path).unwrap_or(false))
+            .unwrap_or(false);
+        if !matches_current {
             return;
         }
-        if (batch.stage == BatchStage::Assign) != done.assign {
-            return;
-        }
-        if batch.work.as_ref().map(|w| w.path != done.path).unwrap_or(true) {
-            return;
-        }
-        match done.result {
-            Ok(ai) => {
-                batch.ai_cache.insert(done.index, ai.clone());
-                if let Some(work) = batch.work.as_mut() {
-                    work.ai_loading = false;
-                    work.ai_error = None;
-                    work.ai_result = Some(ai.clone());
-                    apply_ai_analysis(work, done.assign, &ai, &meters);
-                }
-            }
+        let result = match done.result {
+            Ok(ai) => ai,
             Err(e) => {
-                if let Some(work) = batch.work.as_mut() {
+                if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
                     work.ai_loading = false;
                     work.ai_error = Some(e.to_string());
                 }
-            }
-        }
-        let _ = done.rotation;
-    }
-
-    pub fn assign_selected_meter(&mut self, ctx: &Context) {
-        let info = {
-            let Some(batch) = self.batch.as_ref() else { return };
-            let Some(work) = batch.work.as_ref() else { return };
-            if work.loading {
                 return;
             }
-            let Some(mid) = work.selected_meter_id else {
-                self.toast_warn("Selecciona un medidor o crea uno nuevo con esta serie");
-                return;
-            };
-            let exact = work
-                .serial_result
-                .best()
-                .map(|g| work.serial_result.confident_meter_id == Some(g.meter_id) && g.score == 100 && g.kind == SerialMatchKind::Exact && g.meter_id == mid)
-                .unwrap_or(false);
-            (batch.index, mid, exact, work.selected_meter_id)
         };
-        let (index, mid, _exact, _) = info;
-        let _ = ctx;
-        self.finish_assign_with_meter(index, mid, false);
+        let Some(mut work) = self.batch.as_mut().and_then(|b| b.work.take()) else { return };
+        let meters = self.meters.clone();
+        work.ai_loading = false;
+        work.ai_error = None;
+        work.ai_result = Some(result.clone());
+        // 1) Serial -> meter match.
+        apply_ai_analysis(&mut work, true, &result, &meters);
+        // 2) Reload registers for the matched meter and reset/prefill OCR reading.
+        sync_work_meter(&self.db, &mut work, &meters, self.today, true);
+        // 3) Reading + register code.
+        apply_ai_analysis(&mut work, false, &result, &meters);
+        if let Some(mid) = work.selected_meter_id {
+            if let Some(m) = meters.iter().find(|m| m.id == mid).cloned() {
+                recompute_verify_candidates(&self.db, m, &mut work, self.today, false);
+            }
+        }
+        if let Some(batch) = self.batch.as_mut() {
+            batch.work = Some(work);
+        }
     }
 
-    fn finish_assign_with_meter(&mut self, index: usize, meter_id: i64, auto: bool) {
-        let mut advance_verify = false;
-        let mut auto_count = 0usize;
-        {
-            let Some(batch) = self.batch.as_mut() else { return };
-            if batch.index != index {
-                return;
-            }
-            // Record exact hits (score 100) per meter to auto-assign later repeated photos.
-            let exact = batch
-                .work
-                .as_ref()
-                .map(|w| {
-                    w.serial_result
-                        .best()
-                        .map(|g| w.serial_result.confident_meter_id == Some(g.meter_id) && g.score == 100 && g.kind == SerialMatchKind::Exact)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
-            if exact {
-                let hits = batch.exact_hits.entry(meter_id).or_default();
-                if !hits.contains(&index) {
-                    hits.push(index);
-                }
-                auto_count = hits.iter().filter(|x| **x != index).count();
-            }
-            if index < batch.assigned.len() {
-                batch.assigned[index] = Some(meter_id);
-            }
-            batch.index = index + 1;
-            batch.work = None;
-            if batch.index < batch.paths.len() {
-                batch.stage = BatchStage::Assign;
-            } else {
-                batch.stage = BatchStage::Verify;
-                batch.index = 0;
-                advance_verify = true;
-            }
+    fn set_work_form_error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
+            work.form_error = Some(msg.clone());
         }
-        if auto {
-            let name = self.meters.iter().find(|m| m.id == meter_id).map(|m| m.name.clone()).unwrap_or_else(|| "medidor".into());
-            self.toast_ok(format!(
-                "Serie detectada exacta en {auto_count} fotos anteriores -> {name} asignado automáticamente"
-            ));
-        }
-        let ctx = self.last_ctx.clone();
-        if advance_verify {
-            if let Some(ctx) = ctx.as_ref() {
-                self.begin_verify(ctx);
-            }
-        } else if let Some(ctx) = ctx.as_ref() {
-            self.begin_assign(ctx);
-        }
+        self.toast_err(msg);
     }
 
     pub fn confirm_verify_photo(&mut self) {
+        if self.batch.as_ref().map(|b| b.stage != BatchStage::Review).unwrap_or(true) {
+            return;
+        }
         let prep = {
             let Some(batch) = self.batch.as_ref() else { return };
-            if batch.stage != BatchStage::Verify {
-                return;
-            }
             let Some(work) = batch.work.as_ref() else { return };
             if work.loading {
-                return;
-            }
-            let Some(reg_id) = work.register_id else {
-                self.toast_warn("Selecciona un registro");
-                return;
-            };
-            let Some(meter_id) = work.selected_meter_id else {
-                self.toast_warn("Selecciona un medidor");
-                return;
-            };
-            let date = match parse_date(&work.date) {
-                Some(d) => d,
-                None => {
-                    self.toast_err("Fecha inválida (usa AAAA-MM-DD)");
-                    return;
-                }
-            };
-            if date > self.today + Duration::days(1) {
-                self.toast_err("La fecha está en el futuro");
-                return;
-            }
-            let Some(value) = parse_user_value(&work.value) else {
-                self.toast_err("Valor inválido: escribe la lectura del medidor");
-                return;
-            };
-            if value < 0.0 {
-                self.toast_err("El valor no puede ser negativo");
                 return;
             }
             (
                 batch.index,
                 work.path.clone(),
-                meter_id,
-                reg_id,
-                date,
-                value,
+                work.selected_meter_id,
+                work.register_id,
+                work.date.clone(),
+                work.value.clone(),
                 work.note.trim().to_string(),
                 work.ocr.top().map(|c| c.value),
                 work.ocr.top().map(|c| c.digits.clone()),
             )
         };
-        let (index, path, meter_id, reg_id, date, value, note, top_value, ocr_text) = prep;
+        let (index, path, meter_id_opt, reg_id_opt, date_s, value_s, note, top_value, ocr_text) = prep;
+        let validation = (|| -> std::result::Result<(i64, i64, NaiveDate, f64), String> {
+            let reg_id = reg_id_opt.ok_or_else(|| "Selecciona un registro".to_string())?;
+            let meter_id = meter_id_opt.ok_or_else(|| "Selecciona un medidor".to_string())?;
+            let date = parse_date(&date_s).ok_or_else(|| "Fecha inválida (usa AAAA-MM-DD)".to_string())?;
+            if date > self.today + Duration::days(1) {
+                return Err("La fecha está en el futuro".to_string());
+            }
+            let value = parse_user_value(&value_s).ok_or_else(|| "Valor inválido: escribe la lectura del medidor".to_string())?;
+            if value < 0.0 {
+                return Err("El valor no puede ser negativo".to_string());
+            }
+            Ok((meter_id, reg_id, date, value))
+        })();
+        let (meter_id, reg_id, date, value) = match validation {
+            Ok(v) => v,
+            Err(msg) => {
+                self.set_work_form_error(msg);
+                return;
+            }
+        };
+        if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
+            work.form_error = None;
+        }
         let res: Result<String> = (|| {
             let src = Path::new(&path);
             if !src.exists() {
@@ -1860,8 +1698,7 @@ impl GuiApp {
                 self.meters = self.db.list_meters(false).unwrap_or_default();
                 let _ = self.load_meter_data(meter_id);
                 self.photos = self.db.list_photos().unwrap_or_default();
-                let saved_all;
-                {
+                let (next_index, finished, saved, skipped, total) = {
                     let Some(batch) = self.batch.as_mut() else {
                         self.toast_ok(msg);
                         return;
@@ -1869,21 +1706,63 @@ impl GuiApp {
                     batch.saved += 1;
                     batch.index = index + 1;
                     batch.work = None;
-                    saved_all = (batch.saved, batch.paths.len(), batch.index >= batch.paths.len());
-                }
-                self.toast_ok(msg);
-                if saved_all.2 {
+                    let finished = batch.index >= batch.paths.len();
+                    (batch.index, finished, batch.saved, batch.skipped, batch.paths.len())
+                };
+                let _ = next_index;
+                if finished {
                     self.batch = None;
                     self.toast_ok(format!(
-                        "Lote completado: {}/{} lectura(s) guardadas y verificadas",
-                        saved_all.0, saved_all.1
+                        "{} · Lote completado: {}/{} lectura(s) guardadas, {} omitida(s)",
+                        msg, saved, total, skipped
                     ));
-                } else if let Some(ctx) = self.last_ctx.clone() {
-                    self.begin_verify(&ctx);
+                } else {
+                    self.toast_ok(msg);
+                    if let Some(ctx) = self.last_ctx.clone() {
+                        self.begin_review(&ctx);
+                    }
                 }
             }
-            Err(e) => self.toast_err(e.to_string()),
+            Err(e) => {
+                self.set_work_form_error(e.to_string());
+            }
         }
+    }
+}
+
+/// Reload the registers for the selected meter, map the bidirectional code/default register,
+/// and recompute OCR reading candidates (optionally clearing the value first).
+pub fn sync_work_meter(db: &Db, work: &mut PhotoWork, meters: &[Meter], today: NaiveDate, reset_value: bool) {
+    if reset_value {
+        work.value.clear();
+        work.value_touched = false;
+    }
+    let Some(mid) = work.selected_meter_id else { return };
+    work.registers = db.list_registers(mid).unwrap_or_default();
+    let meter = meters.iter().find(|m| m.id == mid).cloned();
+    let mapped = if meter.as_ref().map(|m| m.meter_type == "bidirectional").unwrap_or(false) {
+        work.bidir_code
+            .as_deref()
+            .and_then(ocr::bidir_register_role)
+            .and_then(RegisterRole::parse)
+            .and_then(|role| work.registers.iter().find(|r| r.enabled && r.role == role).map(|r| r.id))
+    } else {
+        None
+    };
+    let consumption = work
+        .registers
+        .iter()
+        .find(|r| r.enabled && r.role == RegisterRole::Consumption)
+        .map(|r| r.id);
+    let valid_current = work
+        .register_id
+        .filter(|id| work.registers.iter().any(|r| r.id == *id && r.enabled));
+    work.register_id = mapped
+        .or(valid_current)
+        .or(consumption)
+        .or_else(|| work.registers.first().map(|r| r.id));
+    if let Some(m) = meter {
+        recompute_verify_candidates(db, m, work, today, true);
     }
 }
 
@@ -1919,9 +1798,7 @@ pub fn apply_ai_analysis(work: &mut PhotoWork, assign: bool, ai: &GeminiAnalysis
     }
     let code = ai.register_code.trim();
     if !code.is_empty() {
-        if work.bidir_code.is_none() {
-            work.bidir_code = Some(code.to_string());
-        }
+        work.bidir_code = Some(code.to_string());
         let role = if ai.register_role.is_empty() {
             ocr::bidir_register_role(code)
         } else {

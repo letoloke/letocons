@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 struct PhotoActions {
     rotate: Option<i32>,
     cancel: bool,
-    assign: bool,
+    skip: bool,
     confirm_verify: bool,
     new_meter: Option<(String, String)>,
     copied: bool,
@@ -116,8 +116,8 @@ impl GuiApp {
                     ui.label(RichText::new(lang.t("Arrastra una o varias fotos (o una carpeta) aquí", "Drag one or more photos (or a folder) here")).size(18.0).strong().color(palette.fg));
                     ui.label(
                         RichText::new(lang.t(
-                            "O elige archivos abajo. Se procesan en lote: primero asignas la serie/medidor y luego verificas la lectura con la foto grande y zoom.",
-                            "Or pick files below. They are processed in a batch: first assign the serial/meter, then verify the reading with the large zoomable photo.",
+                            "O elige archivos abajo. En una sola pantalla revisas el medidor y la lectura con la foto grande y zoom; puedes omitir fotos o usar Gemini para llenar ambos.",
+                            "Or pick files below. Review the meter and reading on one screen with the large zoomable photo; you can skip photos or use Gemini to fill both.",
                         ))
                         .color(palette.muted),
                     );
@@ -152,10 +152,10 @@ impl GuiApp {
             .show(ui, |ui| {
                 ui.label(RichText::new(lang.t("Cómo funciona el lote", "How the batch works")).strong().color(palette.accent));
                 for line in [
-                    lang.t("1. OCR lee la serie, todos los números visibles y el código de registro bidireccional.", "1. OCR reads the serial, every visible number and the bidirectional register code."),
-                    lang.t("2. Asignas cada foto a un medidor (o creas uno nuevo con la serie) usando la foto grande.", "2. Assign each photo to a meter (or create a new one from the serial) using the large photo."),
-                    lang.t("3. Verificas la lectura con la foto ampliable; queda guardada junto con la foto de auditoría 90 días.", "3. Verify the reading on the zoomable photo; it is saved with a 90-day audit photo."),
-                    lang.t("4. Haz clic en los recuadros de la foto o en la lista de números para elegir la serie/lectura.", "4. Click the boxes on the photo or the numbers list to pick the serial/reading."),
+                    lang.t("1. OCR lee la serie, la lectura y el código de registro bidireccional.", "1. OCR reads the serial, the reading and the bidirectional register code."),
+                    lang.t("2. En una sola pantalla revisas el emparejamiento de medidor y la lectura; puedes omitir la foto.", "2. On one screen you review the meter match and the reading; you can skip the photo."),
+                    lang.t("3. Gemini (opcional) rellena automáticamente serie/medidor, lectura y registro; siempre revisas antes de guardar.", "3. Gemini (optional) fills serial/meter, reading and register automatically; you always review before saving."),
+                    lang.t("4. Si la foto ya estaba registrada, aparece un aviso y puedes saltarla.", "4. If the photo was already registered, a warning lets you skip it."),
                 ] {
                     ui.label(RichText::new(line).color(palette.fg));
                 }
@@ -210,10 +210,10 @@ impl GuiApp {
         let palette = self.palette.clone();
         let lang = self.lang;
         let Some(batch) = self.batch.as_ref() else { return };
-        let stage = batch.stage;
         let index = batch.index;
         let total = batch.paths.len();
         let saved = batch.saved;
+        let skipped = batch.skipped;
         let Some(mut work) = self.batch.as_mut().and_then(|b| b.work.take()) else {
             ui.spinner();
             return;
@@ -225,25 +225,23 @@ impl GuiApp {
         let ai_model = ai::effective_model(&self.config);
 
         ui.horizontal(|ui| {
-            let step = match stage {
-                BatchStage::Assign => lang.t("Paso 1 · Asignar medidor", "Step 1 · Assign meter"),
-                BatchStage::Verify => lang.t("Paso 2 · Verificar lectura", "Step 2 · Verify reading"),
-            };
             ui.label(
                 RichText::new(format!(
-                    "{} · {} {}/{} · {} {}",
-                    step,
+                    "{} · {} {}/{} · {} {} · {} {}",
+                    lang.t("Revisión · medidor y lectura", "Review · meter and reading"),
                     lang.t("foto", "photo"),
                     index + 1,
                     total,
                     lang.t("guardadas", "saved"),
-                    saved
+                    saved,
+                    lang.t("omitidas", "skipped"),
+                    skipped
                 ))
                 .size(16.0)
                 .strong()
                 .color(palette.accent),
             );
-            ui.add(egui::ProgressBar::new(((index + 1) as f32 / total.max(1) as f32).clamp(0.0, 1.0)).desired_width(180.0));
+            ui.add(egui::ProgressBar::new(((index + 1) as f32 / total.max(1) as f32).clamp(0.0, 1.0)).desired_width(170.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(lang.t("Cancelar lote", "Cancel batch")).clicked() {
                     actions.cancel = true;
@@ -252,13 +250,10 @@ impl GuiApp {
         });
         ui.add_space(4.0);
 
-        // Keyboard shortcuts when no text field is focused: Enter = primary action, Esc = cancel batch.
+        // Keyboard shortcuts when no text field is focused: Enter = save, Esc = cancel batch.
         if !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                match stage {
-                    BatchStage::Assign => actions.assign = true,
-                    BatchStage::Verify => actions.confirm_verify = true,
-                }
+                actions.confirm_verify = true;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 actions.cancel = true;
@@ -285,37 +280,36 @@ impl GuiApp {
                         if ui.button(lang.t("Ajustar", "Fit")).clicked() {
                             work.viewer.reset_view();
                         }
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {}% · {}",
-                                lang.t("Zoom", "Zoom"),
-                                (work.viewer.zoom * 100.0).round() as i32,
-                                lang.t("rueda: zoom · arrastrar: mover · doble clic: ajustar", "wheel: zoom · drag: pan · double-click: fit")
-                            ))
-                            .size(11.0)
-                            .color(palette.muted),
-                        );
+                        ui.label(RichText::new(format!("{} {}%", lang.t("Zoom", "Zoom"), (work.viewer.zoom * 100.0).round() as i32)).size(11.0).color(palette.muted));
+                        ui.separator();
+                        ui.label(RichText::new(lang.t("Clic en número:", "Number click:")).size(11.0).color(palette.muted));
+                        if ui.selectable_label(work.click_fills_reading, lang.t("Lectura", "Reading")).clicked() {
+                            work.click_fills_reading = true;
+                        }
+                        if ui.selectable_label(!work.click_fills_reading, lang.t("Serie", "Serial")).clicked() {
+                            work.click_fills_reading = false;
+                        }
                     });
                     let vh = (ui.available_height() - 2.0).max(200.0);
                     ui.allocate_ui_with_layout(Vec2::new(left_w, vh), Layout::top_down(Align::LEFT), |ui| {
                         let clicked = {
-                            let PhotoWork {
-                                viewer,
-                                numbers,
-                                selected_number,
-                                ..
-                            } = &mut work;
+                            let PhotoWork { viewer, numbers, selected_number, .. } = &mut work;
                             viewer.show(ui, &palette, numbers, *selected_number)
                         };
                         if let Some(ci) = clicked {
                             if let Some(n) = work.numbers.get(ci).cloned() {
                                 work.selected_number = Some(ci);
-                                if stage == BatchStage::Assign {
-                                    work.serial_field = n.text.clone();
-                                    refresh_work_match(&mut work, &meters);
-                                } else {
+                                if work.click_fills_reading {
                                     work.value = n.value_text.clone();
                                     work.value_touched = true;
+                                    work.form_error = None;
+                                } else {
+                                    let before_meter = work.selected_meter_id;
+                                    work.serial_field = n.text.clone();
+                                    refresh_work_match(&mut work, &meters);
+                                    if work.selected_meter_id != before_meter {
+                                        sync_work_meter(db, &mut work, &meters, today, true);
+                                    }
                                 }
                             }
                         }
@@ -324,12 +318,45 @@ impl GuiApp {
 
                 ui.separator();
 
-                // ---------------- Right: contextual panel
+                // ---------------- Right: combined meter + reading panel
                 ui.allocate_ui_with_layout(Vec2::new(right_w, avail.y), Layout::top_down(Align::LEFT), |ui| {
                     ui.set_width(right_w);
                     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         let fname = Path::new(&work.path).file_name().and_then(|s| s.to_str()).unwrap_or(&work.path).to_string();
                         ui.label(RichText::new(fname).size(13.0).strong().color(palette.fg));
+
+                        if let Some(dup) = work.duplicate.clone() {
+                            Frame::new()
+                                .fill(Palette::alpha(palette.warn, 25))
+                                .stroke(Stroke::new(1.5_f32, palette.warn))
+                                .corner_radius(6)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(lang.t("! Esta foto ya fue analizada y registrada", "! This photo was already analyzed and registered")).strong().color(palette.warn));
+                                    let mut parts: Vec<String> = Vec::new();
+                                    if let Some(m) = &dup.meter_name {
+                                        parts.push(format!("{}: {m}", lang.t("Medidor", "Meter")));
+                                    }
+                                    if let Some(d) = &dup.reading_date {
+                                        parts.push(format!("{}: {d}", lang.t("Fecha", "Date")));
+                                    }
+                                    if let Some(v) = dup.reading_value {
+                                        parts.push(format!("{}: {}", lang.t("Lectura", "Reading"), fmt_num(v, 3)));
+                                    }
+                                    if !dup.imported_at.is_empty() {
+                                        parts.push(format!("{}: {} · {}", lang.t("Guardada", "Saved"), dup.imported_at, dup.original_name));
+                                    }
+                                    if !parts.is_empty() {
+                                        ui.label(RichText::new(parts.join(" · ")).size(11.0).color(palette.fg));
+                                    }
+                                    ui.add_space(4.0);
+                                    if ui.add(Button::new(RichText::new(lang.t("Saltar esta foto", "Skip this photo")).strong().color(Color32::from_rgb(20, 20, 26))).fill(palette.warn)).clicked() {
+                                        actions.skip = true;
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+
                         if let Some(err) = &work.error {
                             Frame::new().fill(Palette::alpha(palette.warn, 22)).stroke(Stroke::new(1.0_f32, palette.warn)).corner_radius(5).inner_margin(8.0).show(ui, |ui| {
                                 ui.label(
@@ -360,346 +387,250 @@ impl GuiApp {
                             return;
                         }
 
-                        draw_ai_panel(ui, &palette, lang, &mut work, ai_configured, &ai_model, &mut actions, stage == BatchStage::Assign);
+                        draw_ai_panel(ui, &palette, lang, &mut work, ai_configured, &ai_model, &mut actions);
 
-                        if stage == BatchStage::Assign {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(lang.t("Paso 1 · Asignar medidor", "Step 1 · Assign meter")).size(16.0).strong().color(palette.accent));
-                            ui.label(RichText::new(lang.t("Serie / número del medidor (editable)", "Meter serial / number (editable)")).color(palette.muted));
-                            let mut serial_changed = false;
-                            ui.horizontal(|ui| {
-                                let resp = ui.add(egui::TextEdit::singleline(&mut work.serial_field).desired_width((right_w - 80.0).max(140.0)).hint_text(lang.t("Ej. ABC123 o elige un número detectado", "E.g. ABC123 or pick a detected number")));
-                                serial_changed = resp.changed();
-                                if ui.small_button("Copiar").on_hover_text(lang.t("Copiar serie al portapapeles", "Copy serial to clipboard")).clicked() {
-                                    ui.ctx().copy_text(work.serial_field.clone());
-                                }
-                            });
-                            if serial_changed {
-                                refresh_work_match(&mut work, &meters);
+                        // -------- Meter / serial section
+                        ui.label(RichText::new(lang.t("Medidor y serie", "Meter and serial")).size(15.0).strong().color(palette.accent));
+                        ui.label(RichText::new(lang.t("Serie / número del medidor (editable)", "Meter serial / number (editable)")).color(palette.muted));
+                        let before_meter = work.selected_meter_id;
+                        let mut serial_changed = false;
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(egui::TextEdit::singleline(&mut work.serial_field).desired_width((right_w - 90.0).max(140.0)).hint_text(lang.t("Ej. ABC123 o elige un número detectado", "E.g. ABC123 or pick a detected number")));
+                            serial_changed = resp.changed();
+                            if ui.small_button("Copiar").on_hover_text(lang.t("Copiar serie al portapapeles", "Copy serial to clipboard")).clicked() {
+                                ui.ctx().copy_text(work.serial_field.clone());
                             }
-                            if !work.serial_field.trim().is_empty() {
-                                if let Some(best) = work.serial_result.best().cloned() {
-                                    let color = match best.score {
-                                        100 => palette.ok,
-                                        96 => palette.highlight,
-                                        _ => palette.warn,
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Mejor coincidencia: {} · {} · {} ({})",
-                                            best.serial,
-                                            best.score,
-                                            match_kind_label(best.kind, lang),
-                                            best.matched_text
-                                        ))
-                                        .color(color),
-                                    );
-                                    if work.serial_result.ambiguous {
-                                        ui.label(RichText::new(lang.t("Coincidencia ambigua: elige el medidor manualmente.", "Ambiguous match: choose the meter manually.")).color(palette.warn));
-                                    }
-                                } else {
-                                    ui.label(RichText::new(lang.t("Sin coincidencia con medidores existentes.", "No match with existing meters.")).color(palette.muted));
-                                }
+                        });
+                        if serial_changed {
+                            refresh_work_match(&mut work, &meters);
+                            if work.selected_meter_id != before_meter {
+                                sync_work_meter(db, &mut work, &meters, today, true);
                             }
-
-                            // Detected numbers list.
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(format!("{} ({}) · {}", lang.t("Números detectados", "Detected numbers"), work.numbers.len(), lang.t("clic para usar como serie", "click to use as serial"))).strong().color(palette.fg));
-                            if work.numbers.is_empty() {
-                                ui.label(RichText::new(lang.t("No se detectaron números; escribe la serie manualmente.", "No numbers detected; type the serial manually.")).size(11.0).color(palette.muted));
+                        }
+                        if !work.serial_field.trim().is_empty() {
+                            if let Some(best) = work.serial_result.best().cloned() {
+                                let color = match best.score { 100 => palette.ok, 96 => palette.highlight, _ => palette.warn };
+                                ui.label(RichText::new(format!("{}: {} · {} · {} ({})", lang.t("Mejor coincidencia", "Best match"), best.serial, best.score, match_kind_label(best.kind, lang), best.matched_text)).color(color));
+                                if work.serial_result.ambiguous {
+                                    ui.label(RichText::new(lang.t("Coincidencia ambigua: elige el medidor manualmente.", "Ambiguous match: choose the meter manually.")).color(palette.warn));
+                                }
                             } else {
-                                let mut click_num: Option<usize> = None;
-                                Frame::new()
-                                    .fill(palette.panel2)
-                                    .stroke(Stroke::new(1.0_f32, palette.border))
-                                    .corner_radius(6)
-                                    .inner_margin(6.0)
-                                    .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (idx, n) in work.numbers.iter().enumerate() {
-                                                let sel = work.selected_number == Some(idx);
-                                                let label = RichText::new(format!("#{} {}", idx + 1, n.text))
-                                                    .size(12.0)
-                                                    .color(if sel { palette.accent } else { palette.fg });
-                                                let btn = Button::new(label).fill(if sel { palette.sel_bg } else { palette.panel });
-                                                if ui
-                                                    .add(btn)
-                                                    .on_hover_text(format!(
-                                                        "{} · {} · confianza {:.0}% · posición {},{}% · {} variante(s)",
-                                                        n.text, n.digits, n.confidence, n.left_pct, n.top_pct, n.variants
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    click_num = Some(idx);
-                                                }
-                                            }
-                                        });
-                                    });
-                                if let Some(idx) = click_num {
-                                    if let Some(n) = work.numbers.get(idx).cloned() {
-                                        work.selected_number = Some(idx);
-                                        work.serial_field = n.text.clone();
-                                        refresh_work_match(&mut work, &meters);
-                                    }
-                                }
+                                ui.label(RichText::new(lang.t("Sin coincidencia con medidores existentes.", "No match with existing meters.")).color(palette.muted));
                             }
-
-                            // Meter choices.
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(lang.t("Medidor asignado", "Assigned meter")).strong().color(palette.fg));
-                            if meters.is_empty() {
-                                ui.label(RichText::new(lang.t("No hay medidores todavía: crea uno nuevo con esta serie.", "No meters yet: create a new one from this serial.")).color(palette.warn));
-                            } else {
-                                let selected_label = work
-                                    .selected_meter_id
-                                    .and_then(|id| meters.iter().find(|m| m.id == id))
-                                    .map(|m| format!("{} · {}", m.name, m.serial.as_deref().unwrap_or("—")))
-                                    .unwrap_or_else(|| lang.t("Selecciona un medidor…", "Select a meter…").to_string());
-                                let mut new_meter_id: Option<i64> = None;
-                                ComboBox::from_id_salt("assign_meter_combo")
-                                    .width((right_w - 24.0).max(200.0))
-                                    .selected_text(selected_label)
-                                    .show_ui(ui, |ui| {
-                                        for m in &meters {
-                                            let label = format!("{} · {} · {}", m.name, m.serial.as_deref().unwrap_or("—"), m.kind.label());
-                                            if ui.selectable_label(work.selected_meter_id == Some(m.id), label).clicked() {
-                                                new_meter_id = Some(m.id);
-                                            }
-                                        }
-                                    });
-                                if let Some(id) = new_meter_id {
-                                    work.selected_meter_id = Some(id);
-                                }
-                                if let Some(m) = work.selected_meter_id.and_then(|id| meters.iter().find(|m| m.id == id)) {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} · {}",
-                                            m.kind.label(),
-                                            m.location.as_deref().unwrap_or(lang.t("Sin grupo", "Ungrouped")),
-                                            m.meter_type
-                                        ))
-                                        .size(11.0)
-                                        .color(palette.muted),
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                if ui.button(lang.t("Crear medidor nuevo con esta serie", "Create new meter from this serial")).clicked() {
-                                    actions.new_meter = Some((work.serial_field.clone(), work.serial_text.clone()));
-                                }
-                            }
-                            ui.add_space(8.0);
-                            let can_assign = work.selected_meter_id.is_some();
-                            if ui
-                                .add_enabled(
-                                    can_assign,
-                                    Button::new(RichText::new(lang.t("Asignar y siguiente ->", "Assign and next ->")).strong().color(Color32::from_rgb(20, 20, 26)))
-                                        .fill(palette.accent)
-                                        .min_size(Vec2::new(220.0, 36.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.assign = true;
-                            }
-                            if !work.serial_field.trim().is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(lang.t("Consejo: si la serie no coincide, haz clic en el número correcto en la foto (recuadros azules) o en la lista.", "Tip: if the serial does not match, click the right number on the photo (blue boxes) or in the list.")).size(11.0).color(palette.muted));
-                            }
+                        }
+                        // Serial number chips.
+                        ui.label(RichText::new(format!("{} ({}) · {}", lang.t("Números detectados", "Detected numbers"), work.numbers.len(), lang.t("clic para usar como serie", "click to use as serial"))).size(12.0).color(palette.fg));
+                        if work.numbers.is_empty() {
+                            ui.label(RichText::new(lang.t("No se detectaron números; escribe la serie manualmente.", "No numbers detected; type the serial manually.")).size(11.0).color(palette.muted));
                         } else {
-                            // Verify stage.
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(lang.t("Paso 2 · Verificar lectura", "Step 2 · Verify reading")).size(16.0).strong().color(palette.accent));
-                            if let Some(code) = &work.bidir_code {
-                                let role = ocr::bidir_register_role(code);
-                                let role_txt = role.map(|r| register_role_label(r, lang)).unwrap_or_else(|| lang.t("desconocido", "unknown").into());
-                                Frame::new()
-                                    .fill(Palette::alpha(palette.highlight, 22))
-                                    .stroke(Stroke::new(1.0_f32, palette.highlight))
-                                    .corner_radius(5)
-                                    .inner_margin(6.0)
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}: {} -> {}",
-                                                lang.t("Código bidireccional detectado", "Bidirectional code detected"),
-                                                code,
-                                                role_txt
-                                            ))
-                                            .color(palette.highlight),
-                                        );
-                                    });
+                            let nums = work.numbers.clone();
+                            let selected_num = work.selected_number;
+                            let mut click_num: Option<usize> = None;
+                            Frame::new().fill(palette.panel2).stroke(Stroke::new(1.0_f32, palette.border)).corner_radius(6).inner_margin(6.0).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, n) in nums.iter().enumerate() {
+                                        let sel = selected_num == Some(idx);
+                                        let label = RichText::new(format!("#{} {}", idx + 1, n.text)).size(12.0).color(if sel { palette.accent } else { palette.fg });
+                                        let btn = Button::new(label).fill(if sel { palette.sel_bg } else { palette.panel });
+                                        if ui.add(btn).on_hover_text(format!("{} · {} · confianza {:.0}% · posición {},{}%", n.text, n.digits, n.confidence, n.left_pct, n.top_pct)).clicked() {
+                                            click_num = Some(idx);
+                                        }
+                                    }
+                                });
+                            });
+                            if let Some(idx) = click_num {
+                                if let Some(n) = work.numbers.get(idx).cloned() {
+                                    let before = work.selected_meter_id;
+                                    work.selected_number = Some(idx);
+                                    work.serial_field = n.text.clone();
+                                    refresh_work_match(&mut work, &meters);
+                                    if work.selected_meter_id != before {
+                                        sync_work_meter(db, &mut work, &meters, today, true);
+                                    }
+                                }
                             }
+                        }
 
-                            // Meter / register pickers.
-                            let mut new_meter: Option<i64> = None;
+                        // Meter selection.
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(lang.t("Medidor asignado", "Assigned meter")).strong().color(palette.fg));
+                        if meters.is_empty() {
+                            ui.label(RichText::new(lang.t("No hay medidores todavía: crea uno nuevo con esta serie.", "No meters yet: create a new one from this serial.")).color(palette.warn));
+                        } else {
+                            let selected_label = work
+                                .selected_meter_id
+                                .and_then(|id| meters.iter().find(|m| m.id == id))
+                                .map(|m| format!("{} · {}", m.name, m.serial.as_deref().unwrap_or("—")))
+                                .unwrap_or_else(|| lang.t("Selecciona un medidor…", "Select a meter…").to_string());
+                            let mut new_meter_id: Option<i64> = None;
+                            let current_id = work.selected_meter_id;
+                            ComboBox::from_id_salt("review_meter_combo")
+                                .width((right_w - 24.0).max(200.0))
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for m in &meters {
+                                        let label = format!("{} · {} · {}", m.name, m.serial.as_deref().unwrap_or("—"), m.kind.label());
+                                        if ui.selectable_label(current_id == Some(m.id), label).clicked() {
+                                            new_meter_id = Some(m.id);
+                                        }
+                                    }
+                                });
+                            if let Some(id) = new_meter_id {
+                                if work.selected_meter_id != Some(id) {
+                                    work.selected_meter_id = Some(id);
+                                    work.register_id = None;
+                                    sync_work_meter(db, &mut work, &meters, today, true);
+                                }
+                            }
+                            if let Some(m) = work.selected_meter_id.and_then(|id| meters.iter().find(|m| m.id == id)) {
+                                ui.label(RichText::new(format!("{} · {} · {}", m.kind.label(), m.location.as_deref().unwrap_or(lang.t("Sin grupo", "Ungrouped")), m.meter_type)).size(11.0).color(palette.muted));
+                            }
+                            ui.add_space(4.0);
+                            if ui.button(lang.t("Crear medidor nuevo con esta serie", "Create new meter from this serial")).clicked() {
+                                actions.new_meter = Some((work.serial_field.clone(), work.serial_text.clone()));
+                            }
+                        }
+
+                        // -------- Reading section
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(lang.t("Lectura", "Reading")).size(15.0).strong().color(palette.accent));
+                        if let Some(code) = &work.bidir_code {
+                            let role = ocr::bidir_register_role(code);
+                            let role_txt = role.map(|r| register_role_label(r, lang)).unwrap_or_else(|| lang.t("desconocido", "unknown").into());
+                            Frame::new().fill(Palette::alpha(palette.highlight, 22)).stroke(Stroke::new(1.0_f32, palette.highlight)).corner_radius(5).inner_margin(6.0).show(ui, |ui| {
+                                ui.label(RichText::new(format!("{}: {} -> {}", lang.t("Código bidireccional detectado", "Bidirectional code detected"), code, role_txt)).color(palette.highlight));
+                            });
+                        }
+                        let regs = work.registers.clone();
+                        if regs.len() > 1 {
+                            let reg_label = work.register_id.and_then(|id| regs.iter().find(|r| r.id == id)).map(|r| format!("{} · {}", r.name, r.role.label())).unwrap_or_default();
                             let mut new_reg: Option<i64> = None;
-                            if meters.len() > 1 {
-                                let meter_label = work
-                                    .selected_meter_id
-                                    .and_then(|id| meters.iter().find(|m| m.id == id))
-                                    .map(|m| m.name.clone())
-                                    .unwrap_or_default();
-                                ui.horizontal(|ui| {
-                                    ui.label(lang.t("Medidor", "Meter"));
-                                    ComboBox::from_id_salt("verify_meter_combo").selected_text(meter_label).show_ui(ui, |ui| {
-                                        for m in &meters {
-                                            if ui.selectable_label(work.selected_meter_id == Some(m.id), format!("{} · {}", m.name, m.serial.as_deref().unwrap_or("—"))).clicked() {
-                                                new_meter = Some(m.id);
-                                            }
+                            let current_reg = work.register_id;
+                            ui.horizontal(|ui| {
+                                ui.label(lang.t("Registro", "Register"));
+                                ComboBox::from_id_salt("review_register_combo").selected_text(reg_label).show_ui(ui, |ui| {
+                                    for r in &regs {
+                                        if ui.selectable_label(current_reg == Some(r.id), format!("{} · {}", r.name, r.role.label())).clicked() {
+                                            new_reg = Some(r.id);
                                         }
-                                    });
+                                    }
                                 });
+                            });
+                            if let Some(rid) = new_reg {
+                                work.register_id = Some(rid);
+                                work.value.clear();
+                                work.value_touched = false;
+                                if let Some(m) = work.selected_meter_id.and_then(|id| meters.iter().find(|m| m.id == id)).cloned() {
+                                    recompute_verify_candidates(db, m, &mut work, today, true);
+                                }
                             }
-                            if work.registers.len() > 1 {
-                                let reg_label = work
-                                    .register_id
-                                    .and_then(|id| work.registers.iter().find(|r| r.id == id))
-                                    .map(|r| format!("{} · {}", r.name, r.role.label()))
-                                    .unwrap_or_default();
-                                ui.horizontal(|ui| {
-                                    ui.label(lang.t("Registro", "Register"));
-                                    ComboBox::from_id_salt("verify_register_combo").selected_text(reg_label).show_ui(ui, |ui| {
-                                        for r in &work.registers {
-                                            if ui.selectable_label(work.register_id == Some(r.id), format!("{} · {}", r.name, r.role.label())).clicked() {
-                                                new_reg = Some(r.id);
-                                            }
-                                        }
-                                    });
-                                });
-                            } else if let Some(r) = work.registers.first() {
-                                ui.label(RichText::new(format!("{}: {} · {}", lang.t("Registro", "Register"), r.name, r.role.label())).color(palette.muted));
-                            }
-                            if let Some(mid) = new_meter {
-                                work.selected_meter_id = Some(mid);
-                                work.registers = db.list_registers(mid).unwrap_or_default();
-                                work.register_id = work
-                                    .registers
-                                    .iter()
-                                    .find(|r| r.enabled && r.role == RegisterRole::Consumption)
-                                    .or_else(|| work.registers.iter().find(|r| r.enabled))
-                                    .or_else(|| work.registers.first())
-                                    .map(|r| r.id);
+                        } else if let Some(r) = regs.first() {
+                            ui.label(RichText::new(format!("{}: {} · {}", lang.t("Registro", "Register"), r.name, r.role.label())).color(palette.muted));
+                        }
+
+                        ui.label(RichText::new(lang.t("Fecha de la foto (AAAA-MM-DD)", "Photo date (YYYY-MM-DD)")).color(palette.muted));
+                        let date_resp = ui.add(egui::TextEdit::singleline(&mut work.date).desired_width(130.0));
+                        if date_resp.changed() {
+                            if let Some(mid) = work.selected_meter_id {
                                 if let Some(m) = meters.iter().find(|m| m.id == mid).cloned() {
                                     recompute_verify_candidates(db, m, &mut work, today, true);
                                 }
                             }
-                            if let Some(rid) = new_reg {
-                                work.register_id = Some(rid);
-                                if let Some(mid) = work.selected_meter_id {
-                                    if let Some(m) = meters.iter().find(|m| m.id == mid).cloned() {
-                                        recompute_verify_candidates(db, m, &mut work, today, true);
-                                    }
-                                }
-                            }
-
-                            ui.label(RichText::new(lang.t("Fecha de la foto (AAAA-MM-DD)", "Photo date (YYYY-MM-DD)")).color(palette.muted));
-                            let date_resp = ui.add(egui::TextEdit::singleline(&mut work.date).desired_width(130.0));
-                            if date_resp.changed() {
-                                if let Some(mid) = work.selected_meter_id {
-                                    if let Some(m) = meters.iter().find(|m| m.id == mid).cloned() {
-                                        recompute_verify_candidates(db, m, &mut work, today, true);
-                                    }
-                                }
-                            }
-
-                            // OCR reading candidates.
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(lang.t("Candidatos OCR de lectura", "OCR reading candidates")).strong().color(palette.fg));
-                            if work.top_candidates.is_empty() {
-                                ui.label(RichText::new(lang.t("OCR no detectó la lectura; haz clic en un número de la foto/lista o escríbela manualmente.", "OCR did not detect the reading; click a number on the photo/list or type it manually.")).size(11.0).color(palette.muted));
-                            } else {
-                                let mut pick_candidate: Option<String> = None;
-                                for (c, ok) in work.top_candidates.clone() {
-                                    let label = format!(
-                                        "{} · {:.0}% · {} · {} var{}",
-                                        c.digits,
-                                        c.confidence,
-                                        if ok { lang.t("válido", "valid") } else { lang.t("descartado", "rejected") },
-                                        c.score.round() as i64,
-                                        c.variants
-                                    );
-                                    let text = RichText::new(label).size(12.0).color(if ok { palette.fg } else { palette.muted });
-                                    if ui.selectable_label(false, text).clicked() {
-                                        pick_candidate = Some(c.digits.clone());
-                                    }
-                                }
-                                if let Some(digits) = pick_candidate {
-                                    work.value = digits.clone();
-                                    work.value_touched = true;
-                                    if let Some(pos) = work.numbers.iter().position(|n| n.digits == digits) {
-                                        work.selected_number = Some(pos);
-                                    }
-                                }
-                            }
-
-                            // All detected numbers list.
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(format!("{} ({}) · {}", lang.t("Números detectados", "Detected numbers"), work.numbers.len(), lang.t("clic para usar como lectura", "click to use as reading"))).strong().color(palette.fg));
-                            if !work.numbers.is_empty() {
-                                let mut click_num: Option<usize> = None;
-                                Frame::new()
-                                    .fill(palette.panel2)
-                                    .stroke(Stroke::new(1.0_f32, palette.border))
-                                    .corner_radius(6)
-                                    .inner_margin(6.0)
-                                    .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (idx, n) in work.numbers.iter().enumerate() {
-                                                let sel = work.selected_number == Some(idx);
-                                                let label = RichText::new(format!("#{} {}", idx + 1, n.text))
-                                                    .size(12.0)
-                                                    .color(if sel { palette.accent } else { palette.fg });
-                                                let btn = Button::new(label).fill(if sel { palette.sel_bg } else { palette.panel });
-                                                if ui
-                                                    .add(btn)
-                                                    .on_hover_text(format!(
-                                                        "{} · {} · confianza {:.0}% · valor {} · posición {},{}%",
-                                                        n.text, n.digits, n.confidence, n.value_text, n.left_pct, n.top_pct
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    click_num = Some(idx);
-                                                }
-                                            }
-                                        });
-                                    });
-                                if let Some(idx) = click_num {
-                                    if let Some(n) = work.numbers.get(idx).cloned() {
-                                        work.selected_number = Some(idx);
-                                        work.value = n.value_text.clone();
-                                        work.value_touched = true;
-                                    }
-                                }
-                            }
-
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(format!("{} ({})", lang.t("Valor de la lectura", "Reading value"), "kWh / m³")).color(palette.muted));
-                            let val_resp = ui.add(egui::TextEdit::singleline(&mut work.value).desired_width(160.0).hint_text(lang.t("Escribe o elige un número", "Type or pick a number")));
-                            if val_resp.changed() {
-                                work.value_touched = true;
-                            }
-                            ui.label(RichText::new(lang.t("Nota (opcional)", "Note (optional)")).color(palette.muted));
-                            ui.add(egui::TextEdit::singleline(&mut work.note).desired_width((right_w - 24.0).max(200.0)));
-                            ui.add_space(8.0);
-                            if ui
-                                .add(
-                                    Button::new(RichText::new(lang.t("Guardar lectura y siguiente ->", "Save reading and next ->")).strong().color(Color32::from_rgb(20, 20, 26)))
-                                        .fill(palette.ok)
-                                        .min_size(Vec2::new(240.0, 38.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.confirm_verify = true;
-                            }
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(lang.t(
-                                    "La lectura no se guarda hasta que pulses este botón. La foto se conserva 90 días como auditoría.",
-                                    "The reading is not saved until you press this button. The photo is kept 90 days for audit.",
-                                ))
-                                .size(11.0)
-                                .color(palette.muted),
-                            );
                         }
+
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(lang.t("Candidatos OCR de lectura", "OCR reading candidates")).strong().color(palette.fg));
+                        if work.top_candidates.is_empty() {
+                            ui.label(RichText::new(lang.t("OCR no detectó la lectura; haz clic en un número de la foto/lista o escríbela manualmente.", "OCR did not detect the reading; click a number on the photo/list or type it manually.")).size(11.0).color(palette.muted));
+                        } else {
+                            let mut pick_candidate: Option<String> = None;
+                            let current_value = work.value.clone();
+                            let touched_now = work.value_touched;
+                            for (c, ok) in work.top_candidates.clone() {
+                                let label = format!("{} · {:.0}% · {} · {} var{}", c.digits, c.confidence, if ok { lang.t("válido", "valid") } else { lang.t("descartado", "rejected") }, c.score.round() as i64, c.variants);
+                                let text = RichText::new(label).size(12.0).color(if ok { palette.fg } else { palette.muted });
+                                if ui.selectable_label(touched_now && current_value.trim() == c.digits, text).clicked() {
+                                    pick_candidate = Some(c.digits.clone());
+                                }
+                            }
+                            if let Some(digits) = pick_candidate {
+                                work.value = digits;
+                                work.value_touched = true;
+                                work.form_error = None;
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("{} ({}) · {}", lang.t("Números detectados", "Detected numbers"), work.numbers.len(), lang.t("clic para usar como lectura", "click to use as reading"))).size(12.0).color(palette.fg));
+                        if !work.numbers.is_empty() {
+                            let nums = work.numbers.clone();
+                            let value_now = work.value.clone();
+                            let touched = work.value_touched;
+                            let mut click_num: Option<usize> = None;
+                            Frame::new().fill(palette.panel2).stroke(Stroke::new(1.0_f32, palette.border)).corner_radius(6).inner_margin(6.0).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, n) in nums.iter().enumerate() {
+                                        let sel = touched && value_now.trim() == n.value_text;
+                                        let label = RichText::new(format!("#{} {}", idx + 1, n.text)).size(12.0).color(if sel { palette.accent } else { palette.fg });
+                                        let btn = Button::new(label).fill(if sel { palette.sel_bg } else { palette.panel });
+                                        if ui.add(btn).on_hover_text(format!("{} · {} · confianza {:.0}% · valor {} · posición {},{}%", n.text, n.digits, n.confidence, n.value_text, n.left_pct, n.top_pct)).clicked() {
+                                            click_num = Some(idx);
+                                        }
+                                    }
+                                });
+                            });
+                            if let Some(idx) = click_num {
+                                if let Some(n) = work.numbers.get(idx).cloned() {
+                                    work.value = n.value_text.clone();
+                                    work.value_touched = true;
+                                    work.form_error = None;
+                                }
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("{} ({})", lang.t("Valor de la lectura", "Reading value"), "kWh / m³")).color(palette.muted));
+                        let val_resp = ui.add(egui::TextEdit::singleline(&mut work.value).desired_width(160.0).hint_text(lang.t("Escribe o elige un número", "Type or pick a number")));
+                        if val_resp.changed() {
+                            work.value_touched = true;
+                            work.form_error = None;
+                        }
+                        ui.label(RichText::new(lang.t("Nota (opcional)", "Note (optional)")).color(palette.muted));
+                        ui.add(egui::TextEdit::singleline(&mut work.note).desired_width((right_w - 24.0).max(200.0)));
+                        if let Some(err) = &work.form_error {
+                            ui.label(RichText::new(format!("x {err}")).size(11.0).color(palette.err));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::new(RichText::new(lang.t("Omitir foto", "Skip photo")).strong()).fill(palette.panel2)).clicked() {
+                                actions.skip = true;
+                            }
+                            if ui.button(lang.t("Cancelar lote", "Cancel batch")).clicked() {
+                                actions.cancel = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let can_save = work.selected_meter_id.is_some() && !work.registers.is_empty();
+                        if ui
+                            .add_enabled(
+                                can_save,
+                                Button::new(RichText::new(lang.t("Guardar y siguiente ->", "Save and next ->")).strong().color(Color32::from_rgb(20, 20, 26)))
+                                    .fill(palette.ok)
+                                    .min_size(Vec2::new(240.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            actions.confirm_verify = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Nada se guarda hasta que pulses Guardar. La foto se conserva 90 días como auditoría.",
+                                "Nothing is saved until you press Save. The photo is kept 90 days for audit.",
+                            ))
+                            .size(11.0)
+                            .color(palette.muted),
+                        );
                     });
                 });
             });
@@ -718,11 +649,12 @@ impl GuiApp {
             self.cancel_batch();
             return;
         }
+        if actions.skip {
+            self.skip_current_photo(ctx);
+            return;
+        }
         if let Some(delta) = actions.rotate {
             self.rotate_current_photo(ctx, delta);
-        }
-        if actions.assign {
-            self.assign_selected_meter(ctx);
         }
         if actions.confirm_verify {
             self.confirm_verify_photo();
@@ -731,6 +663,7 @@ impl GuiApp {
             self.open_new_meter_from_photo(index, serial, &text);
         }
     }
+
 }
 
 
@@ -742,7 +675,6 @@ fn draw_ai_panel(
     configured: bool,
     model: &str,
     actions: &mut PhotoActions,
-    is_assign: bool,
 ) {
     ui.add_space(6.0);
     Frame::new()
@@ -848,18 +780,14 @@ fn draw_ai_panel(
                         if !ai.explanation.is_empty() {
                             ui.label(RichText::new(&ai.explanation).size(11.0).color(palette.muted));
                         }
-                        let applied = if is_assign {
-                            lang.t(
-                                "La serie sugerida se aplicó al campo editable. La lectura se aplicará en el Paso 2.",
-                                "The suggested serial was applied to the editable field. The reading will be applied in Step 2.",
-                            )
-                        } else {
-                            lang.t(
-                                "La lectura y/o el registro sugeridos se aplicaron a los campos editables. Corrige lo que haga falta antes de guardar.",
-                                "The suggested reading and/or register were applied to the editable fields. Correct anything before saving.",
-                            )
-                        };
-                        ui.label(RichText::new(applied).size(10.0).color(palette.muted));
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Si Gemini detectó serie/medidor, lectura o código de registro, se aplicaron automáticamente a los campos editables; revisa y corrige antes de guardar.",
+                                "If Gemini detected a serial/meter, reading or register code, they were applied automatically to the editable fields; review and correct before saving.",
+                            ))
+                            .size(10.0)
+                            .color(palette.muted),
+                        );
                     });
             }
         });
