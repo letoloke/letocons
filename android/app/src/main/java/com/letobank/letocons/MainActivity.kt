@@ -2307,7 +2307,7 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             OutlinedTextField(
                 value = geminiModelInput,
                 onValueChange = { geminiModelInput = it; message = null },
-                label = { Text(tr("Modelo (por defecto gemini-2.5-flash)")) },
+                label = { Text(tr("Modelo (por defecto gemini-3.5-flash-lite)")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )

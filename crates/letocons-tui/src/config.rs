@@ -23,7 +23,7 @@ pub struct Config {
     /// Optional Google Gemini API key for AI photo analysis (also reads GEMINI_API_KEY).
     #[serde(default)]
     pub gemini_api_key: Option<String>,
-    /// Optional Gemini model id (default: gemini-2.5-flash).
+    /// Optional Gemini model id (default: gemini-3.5-flash-lite).
     #[serde(default)]
     pub gemini_model: Option<String>,
 }

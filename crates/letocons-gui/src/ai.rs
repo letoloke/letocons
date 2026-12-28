@@ -14,7 +14,19 @@ use letocons_ocr as ocr;
 use std::path::Path;
 use std::time::Duration;
 
-pub const DEFAULT_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
+/// Older default model that Google later stopped offering to new users.
+pub const LEGACY_MODEL: &str = "gemini-2.5-flash";
+
+/// Normalize a model id and migrate the old default to the current default.
+pub fn normalize_model(raw: &str) -> String {
+    let m = raw.trim().trim_start_matches("models/");
+    if m.is_empty() || m == LEGACY_MODEL {
+        DEFAULT_MODEL.to_string()
+    } else {
+        m.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GeminiAnalysis {
@@ -47,12 +59,12 @@ pub fn effective_key(config: &Config) -> Option<String> {
 /// Model id from Settings or environment, with a sensible default.
 pub fn effective_model(config: &Config) -> String {
     if let Some(m) = config.gemini_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        return m.trim_start_matches("models/").to_string();
+        return normalize_model(m);
     }
     if let Ok(m) = std::env::var("GEMINI_MODEL") {
-        let m = m.trim().trim_start_matches("models/");
+        let m = m.trim();
         if !m.is_empty() {
-            return m.to_string();
+            return normalize_model(m);
         }
     }
     DEFAULT_MODEL.to_string()
@@ -237,7 +249,7 @@ pub fn analyze_photo(path: &Path, rotation: u32, api_key: &str, model: &str) -> 
     if key.is_empty() {
         return Err(anyhow!("Configura tu clave de Gemini en Ajustes o GEMINI_API_KEY"));
     }
-    let model = model.trim().trim_start_matches("models/");
+    let model = normalize_model(model);
     if model.is_empty() {
         return Err(anyhow!("Modelo de Gemini vacío"));
     }
@@ -330,7 +342,18 @@ mod tests {
         let mut cfg = Config::default();
         cfg.gemini_api_key = Some("  test-key  ".into());
         assert_eq!(effective_key(&cfg).as_deref(), Some("test-key"));
-        cfg.gemini_model = Some("models/gemini-2.5-pro".into());
-        assert_eq!(effective_model(&cfg), "gemini-2.5-pro");
+        cfg.gemini_model = Some("models/gemini-3.5-pro".into());
+        assert_eq!(effective_model(&cfg), "gemini-3.5-pro");
+        cfg.gemini_model = Some("gemini-2.5-flash".into());
+        assert_eq!(effective_model(&cfg), "gemini-3.5-flash-lite");
+    }
+
+    #[test]
+    fn normalizes_legacy_model() {
+        assert_eq!(normalize_model("gemini-2.5-flash"), "gemini-3.5-flash-lite");
+        assert_eq!(normalize_model("models/gemini-2.5-flash"), "gemini-3.5-flash-lite");
+        assert_eq!(normalize_model("  gemini-3.5-flash-lite "), "gemini-3.5-flash-lite");
+        assert_eq!(normalize_model("gemini-custom"), "gemini-custom");
+        assert_eq!(normalize_model(""), "gemini-3.5-flash-lite");
     }
 }

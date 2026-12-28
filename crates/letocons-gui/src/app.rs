@@ -239,8 +239,8 @@ impl GuiApp {
         let gemini_key_input = config.gemini_api_key.clone().unwrap_or_default();
         let gemini_model_input = config
             .gemini_model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
+            .as_deref()
+            .map(ai::normalize_model)
             .unwrap_or_else(|| ai::DEFAULT_MODEL.to_string());
         let mut app = Self {
             db,

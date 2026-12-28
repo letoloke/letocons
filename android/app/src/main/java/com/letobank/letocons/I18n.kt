@@ -198,6 +198,7 @@ val TRANSLATION_PAIRS: List<Pair<String, String>> = listOf(
     "se alcanzó el límite de 300 fotos por lote" to "the limit of 300 photos per batch was reached",
     "1-9 / tab / shift+tab   cambiar de sección" to "1-9 / Tab / Shift+Tab   switch section",
     "g                       día → semana → mes" to "g                       Day → Week → Month",
+    "modelo (por defecto gemini-3.5-flash-lite)" to "Model (default gemini-3.5-flash-lite)",
     "sin tarifa configurada para este medidor." to "no tariff configured for this meter.",
     "exportar lecturas a csv (date + columnas)" to "export readings to CSV (Date + columns)",
     "lote cancelado; no se guardó ninguna foto" to "batch cancelled; no photo was saved",

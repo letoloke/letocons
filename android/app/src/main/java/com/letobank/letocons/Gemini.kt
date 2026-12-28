@@ -12,7 +12,14 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
-const val GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
+const val GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+const val GEMINI_LEGACY_MODEL = "gemini-2.5-flash"
+
+/** Normalize a model id and migrate the old default to the current default. */
+fun normalizeGeminiModel(raw: String): String {
+    val m = raw.trim().removePrefix("models/")
+    return if (m.isEmpty() || m == GEMINI_LEGACY_MODEL) GEMINI_DEFAULT_MODEL else m
+}
 private const val AI_PREFS = "letocons_settings"
 private const val KEY_GEMINI_API = "gemini_api_key"
 private const val KEY_GEMINI_MODEL = "gemini_model"
@@ -36,7 +43,7 @@ fun storedGeminiKey(ctx: Context): String =
 /** Model configured on this device, or the default. */
 fun storedGeminiModel(ctx: Context): String {
     val m = ctx.getSharedPreferences(AI_PREFS, Context.MODE_PRIVATE).getString(KEY_GEMINI_MODEL, "")?.trim().orEmpty()
-    return m.ifEmpty { GEMINI_DEFAULT_MODEL }.removePrefix("models/")
+    return normalizeGeminiModel(m)
 }
 
 /** Effective API key: stored setting, then optional GEMINI_API_KEY environment (useful for tests). */
@@ -46,11 +53,11 @@ fun geminiKey(ctx: Context): String =
 fun geminiModel(ctx: Context): String {
     val stored = storedGeminiModel(ctx)
     if (stored != GEMINI_DEFAULT_MODEL) return stored
-    return System.getenv("GEMINI_MODEL")?.trim()?.removePrefix("models/")?.ifEmpty { GEMINI_DEFAULT_MODEL } ?: GEMINI_DEFAULT_MODEL
+    return normalizeGeminiModel(System.getenv("GEMINI_MODEL") ?: GEMINI_DEFAULT_MODEL)
 }
 
 fun saveGeminiSettings(ctx: Context, apiKey: String, model: String) {
-    val cleanModel = model.trim().removePrefix("models/").ifEmpty { GEMINI_DEFAULT_MODEL }
+    val cleanModel = normalizeGeminiModel(model)
     ctx.getSharedPreferences(AI_PREFS, Context.MODE_PRIVATE).edit()
         .putString(KEY_GEMINI_API, apiKey.trim())
         .putString(KEY_GEMINI_MODEL, cleanModel)
@@ -190,7 +197,7 @@ fun analyzePhotoWithGemini(ctx: Context, uri: Uri, rotation: Int, apiKey: String
     val contents = JSONArray().put(JSONObject().put("role", "user").put("parts", parts))
     val generationConfig = JSONObject().put("temperature", 0.0).put("responseMimeType", "application/json")
     val requestBody = JSONObject().put("contents", contents).put("generationConfig", generationConfig).toString()
-    val modelId = model.trim().removePrefix("models/").ifEmpty { GEMINI_DEFAULT_MODEL }
+    val modelId = normalizeGeminiModel(model)
     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
     val conn = (url.openConnection() as HttpURLConnection)
     val code: Int

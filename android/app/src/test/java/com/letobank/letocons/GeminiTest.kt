@@ -38,4 +38,11 @@ class GeminiTest {
         assertEquals("water", a.meterKind)
         assertEquals("mechanical", a.meterType)
     }
+    @Test fun migratesLegacyModelToCurrentDefault() {
+        assertEquals("gemini-3.5-flash-lite", normalizeGeminiModel("gemini-2.5-flash"))
+        assertEquals("gemini-3.5-flash-lite", normalizeGeminiModel("models/gemini-2.5-flash"))
+        assertEquals("gemini-3.5-flash-lite", normalizeGeminiModel("  "))
+        assertEquals("gemini-custom", normalizeGeminiModel("models/gemini-custom"))
+    }
+
 }

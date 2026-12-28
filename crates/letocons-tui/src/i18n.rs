@@ -240,6 +240,7 @@ pub const PAIRS: &[(&str, &str)] = &[
     ("se alcanzó el límite de 300 fotos por lote", "the limit of 300 photos per batch was reached"),
     ("1-9 / tab / shift+tab   cambiar de sección", "1-9 / Tab / Shift+Tab   switch section"),
     ("g                       día → semana → mes", "g                       Day → Week → Month"),
+    ("modelo (por defecto gemini-3.5-flash-lite)", "Model (default gemini-3.5-flash-lite)"),
     ("sin tarifa configurada para este medidor.", "no tariff configured for this meter."),
     ("exportar lecturas a csv (date + columnas)", "export readings to CSV (Date + columns)"),
     ("lote cancelado; no se guardó ninguna foto", "batch cancelled; no photo was saved"),

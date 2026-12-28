@@ -1294,8 +1294,8 @@ impl GuiApp {
                     ui.label(RichText::new(status).size(11.0).color(if !g_key.trim().is_empty() || env_key { palette.ok } else { palette.warn }));
                     ui.label(
                         RichText::new(lang.t(
-                            "Consigue una clave en Google AI Studio (aistudio.google.com/apikey). Modelo por defecto: gemini-2.5-flash.",
-                            "Get a key at Google AI Studio (aistudio.google.com/apikey). Default model: gemini-2.5-flash.",
+                            "Consigue una clave en Google AI Studio (aistudio.google.com/apikey). Modelo por defecto: gemini-3.5-flash-lite.",
+                            "Get a key at Google AI Studio (aistudio.google.com/apikey). Default model: gemini-3.5-flash-lite.",
                         ))
                         .size(10.0)
                         .color(palette.muted),
