@@ -319,6 +319,62 @@ impl GuiApp {
                             ui.add_space(6.0);
                         }
 
+                        // Warn when a reading already exists for this register/date (imported/registered before).
+                        if work.duplicate.is_none() {
+                            let existing_reading = parse_date(&work.date).and_then(|d| {
+                                work.register_id.and_then(|rid| db.get_reading(rid, d).ok().flatten())
+                            });
+                            if let Some(er) = existing_reading {
+                                let reg_name = work
+                                    .registers
+                                    .iter()
+                                    .find(|r| Some(r.id) == work.register_id)
+                                    .map(|r| r.name.clone())
+                                    .unwrap_or_else(|| "—".to_string());
+                                let src = match er.source {
+                                    ReadingSource::Photo => lang.t("foto", "photo"),
+                                    ReadingSource::Import => lang.t("importado", "imported"),
+                                    ReadingSource::Manual => lang.t("manual", "manual"),
+                                };
+                                Frame::new()
+                                    .fill(Palette::alpha(palette.warn, 25))
+                                    .stroke(Stroke::new(1.5_f32, palette.warn))
+                                    .corner_radius(6)
+                                    .inner_margin(8.0)
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(lang.t("! Esta lectura ya fue importada/registrada", "! This reading was already imported/registered")).strong().color(palette.warn));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}: {} · {}: {} · {}: {} · {}: {}",
+                                                lang.t("Registro", "Register"),
+                                                reg_name,
+                                                lang.t("Fecha", "Date"),
+                                                er.reading_date.format("%Y-%m-%d"),
+                                                lang.t("Valor actual", "Current value"),
+                                                fmt_num(er.value, 3),
+                                                lang.t("Fuente", "Source"),
+                                                src
+                                            ))
+                                            .size(11.0)
+                                            .color(palette.fg),
+                                        );
+                                        ui.label(
+                                            RichText::new(lang.t(
+                                                "Si guardas esta foto se actualizará esa lectura. Puedes omitir la foto para conservarla.",
+                                                "If you save this photo, that reading will be updated. You can skip the photo to keep it.",
+                                            ))
+                                            .size(10.0)
+                                            .color(palette.muted),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui.add(Button::new(RichText::new(lang.t("Saltar esta foto", "Skip this photo")).strong().color(Color32::from_rgb(20, 20, 26))).fill(palette.warn)).clicked() {
+                                            actions.skip = true;
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+
                         draw_ai_panel(ui, &palette, lang, &mut work, ai_configured, &ai_model, &mut actions);
 
                         // -------- Meter / serial section

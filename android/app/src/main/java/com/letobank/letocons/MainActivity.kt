@@ -1075,6 +1075,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                             onCancel = { cancelBatch() },
                             onSkip = { skipCurrent() },
                             onMetersChanged = { metersVersion += 1 },
+                            photoDuplicate = dup != null,
                             aiResult = aiResults[index],
                             aiStamp = aiStamps[index] ?: 0,
                             aiError = aiErrors[index],
@@ -1394,6 +1395,7 @@ private fun BatchReviewStep(
     onCancel: () -> Unit,
     onSkip: () -> Unit,
     onMetersChanged: () -> Unit = {},
+    photoDuplicate: Boolean = false,
     aiResult: GeminiAnalysis? = null,
     aiStamp: Int = 0,
     aiError: String? = null,
@@ -1431,6 +1433,10 @@ private fun BatchReviewStep(
     val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
     val exifDate = photoTakenAt?.substringBefore('T')?.let { parseDateLoose(it) }
     var date by remember(index) { mutableStateOf((exifDate ?: dateFromName(initialName) ?: today).toString()) }
+    val existingReading = if (formReg != null) {
+        val d = parseDateLoose(date)?.toString()
+        if (d != null) formReg.readings.firstOrNull { it.date == d } else null
+    } else null
     var value by remember(index) { mutableStateOf("") }
     var note by remember(index) { mutableStateOf("") }
     var error by remember(index) { mutableStateOf<String?>(null) }
@@ -1491,6 +1497,23 @@ private fun BatchReviewStep(
             color = Muted, size = 11,
         )
         Spacer(Modifier.height(6.dp))
+        if (existingReading != null && !photoDuplicate) {
+            Column(
+                Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(8.dp))
+                    .background(Yellow.copy(alpha = 0.12f)).border(1.dp, Yellow, RoundedCornerShape(8.dp)).padding(10.dp)
+            ) {
+                Mono("⚠ Esta lectura ya fue importada/registrada", color = Yellow, size = 13, bold = true)
+                val srcLabel = when (existingReading.source) { "photo" -> "foto"; "import" -> "importado"; else -> "manual" }
+                val detail = "Registro: ${formReg?.name ?: "—"} · Fecha: ${existingReading.date} · Valor actual: ${fmtQty(existingReading.value, max(formMeter?.readingDecimals ?: 0, 0))} · Fuente: $srcLabel"
+                Mono(detail, color = Fg, size = 11, modifier = Modifier.padding(top = 2.dp))
+                Mono("Si guardas esta foto se actualizará esa lectura. Puedes omitir la foto para conservarla.", color = Muted, size = 10, modifier = Modifier.padding(top = 2.dp))
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = onSkip,
+                    colors = ButtonDefaults.buttonColors(containerColor = Yellow, contentColor = Bg),
+                ) { Mono("Saltar esta foto", color = Bg, size = 12, bold = true) }
+            }
+        }
         AiAssistPanel(aiResult, aiError, aiLoading, aiConfigured, aiModel) { onAnalyzeAi?.invoke() }
         Spacer(Modifier.height(4.dp))
 
