@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Desktop graphical app for letocons: meters, charts, photo OCR workflow and settings"
+description = "Desktop graphical app for letocons: meters, charts, AI-only photo workflow and settings"
 
 [[bin]]
 name = "letocons-gui"
@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 letocons-core = { path = "../letocons-core" }
-letocons-ocr = { path = "../letocons-ocr" }
 anyhow.workspace = true
 chrono.workspace = true
 serde.workspace = true

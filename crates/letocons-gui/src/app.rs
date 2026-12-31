@@ -2,10 +2,9 @@
 
 use crate::ai::{self, GeminiAnalysis};
 use crate::config::{save_config, Config, Paths};
+use crate::imageutil as img;
 use crate::lang::Lang;
-use crate::photo::{
-    date_from_filename, expand_image_paths, expected_digits, run_assign_job, OcrMsg, PhotoViewer,
-};
+use crate::photo::{date_from_filename, expand_image_paths, OcrMsg, PhotoViewer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchStage {
@@ -23,7 +22,6 @@ use letocons_core::exchange::{
 use letocons_core::model::*;
 use letocons_core::seed;
 use letocons_core::serial::{match_serial_text, suggest_serial_from_text, SerialMatchResult};
-use letocons_ocr as ocr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration as StdDuration, Instant};
@@ -148,31 +146,20 @@ pub struct PhotoWork {
     pub path: String,
     pub viewer: PhotoViewer,
     pub rotation: u32,
-    pub loading: bool,
-    pub load_stage: String,
-    pub error: Option<String>,
     pub form_error: Option<String>,
     pub duplicate: Option<DuplicatePhoto>,
-    /// Clicking an OCR box on the photo fills the reading (true) or the serial (false).
-    pub click_fills_reading: bool,
-    // Serial / meter
-    pub serial_text: String,
+    // Serial / meter (from AI)
     pub serial_field: String,
     pub serial_result: SerialMatchResult,
-    pub numbers: Vec<ocr::ScanNumber>,
-    pub selected_number: Option<usize>,
     pub selected_meter_id: Option<i64>,
-    // Reading
-    pub ocr: ocr::OcrResult,
+    // Reading (from AI; editable)
     pub registers: Vec<Register>,
     pub bidir_code: Option<String>,
     pub register_id: Option<i64>,
     pub date: String,
     pub value: String,
     pub note: String,
-    pub value_touched: bool,
-    pub top_candidates: Vec<(ocr::OcrCandidate, bool)>,
-    // AI (Gemini) suggestion
+    // AI (Gemini) state
     pub ai_loading: bool,
     pub ai_result: Option<GeminiAnalysis>,
     pub ai_error: Option<String>,
@@ -735,7 +722,7 @@ impl GuiApp {
                                     work.serial_result = match_serial_text(&work.serial_field, &meters);
                                 }
                                 work.register_id = None;
-                                sync_work_meter(db, work, &meters, today, true);
+                                sync_work_meter(db, work, &meters, today, false);
                             }
                         }
                     }
@@ -1235,17 +1222,16 @@ impl GuiApp {
     pub fn spawn_ai(&mut self, ctx: &Context) {
         let Some(batch) = self.batch.as_ref() else { return };
         let Some(work) = batch.work.as_ref() else { return };
-        if work.ai_loading || work.loading {
+        if work.ai_loading {
             return;
         }
         let key = match ai::effective_key(&self.config) {
             Some(k) => k,
             None => {
-                let msg = "Configura tu clave de Gemini en Ajustes -> Análisis con IA (o GEMINI_API_KEY).".to_string();
                 if let Some(w) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
-                    w.ai_error = Some(msg.clone());
+                    w.ai_loading = false;
+                    w.ai_error = Some("Configura tu clave de Gemini en Ajustes -> Análisis con IA (o GEMINI_API_KEY).".to_string());
                 }
-                self.toast_warn(msg);
                 return;
             }
         };
@@ -1257,6 +1243,7 @@ impl GuiApp {
         if let Some(w) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
             w.ai_loading = true;
             w.ai_error = None;
+            w.form_error = None;
         }
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
@@ -1358,7 +1345,7 @@ impl GuiApp {
     }
 
     fn begin_review(&mut self, ctx: &Context) {
-        let (index, path, rotation) = {
+        let (_index, path, rotation) = {
             let Some(batch) = self.batch.as_mut() else { return };
             if batch.index >= batch.paths.len() {
                 let b = self.batch.take().unwrap();
@@ -1389,34 +1376,25 @@ impl GuiApp {
             .or_else(|| registers.first())
             .map(|r| r.id);
         let filename = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let date = ocr::photo_taken_date(Path::new(&path))
+        let date = img::photo_taken_date(Path::new(&path))
             .or_else(|| date_from_filename(filename))
             .unwrap_or(self.today);
+        let has_duplicate = duplicate.is_some();
         let work = PhotoWork {
             path: path.clone(),
             viewer,
             rotation,
-            loading: true,
-            load_stage: format!("Analizando serie, lectura y código (OCR)… foto {}/{}", index + 1, self.batch.as_ref().map(|b| b.paths.len()).unwrap_or(1)),
-            error: None,
             form_error: None,
             duplicate,
-            click_fills_reading: true,
-            serial_text: String::new(),
             serial_field: String::new(),
             serial_result: SerialMatchResult::default(),
-            numbers: Vec::new(),
-            selected_number: None,
             selected_meter_id: fallback_meter,
-            ocr: ocr::OcrResult::default(),
             registers,
             bidir_code: None,
             register_id,
             date: date.format("%Y-%m-%d").to_string(),
             value: String::new(),
             note: String::new(),
-            value_touched: false,
-            top_candidates: Vec::new(),
             ai_loading: false,
             ai_result: None,
             ai_error: None,
@@ -1424,34 +1402,19 @@ impl GuiApp {
         if let Some(batch) = self.batch.as_mut() {
             batch.work = Some(work);
         }
-        let tx = self.batch.as_ref().map(|b| b.tx.clone());
-        let Some(tx) = tx else { return };
-        let meters = self.meters.clone();
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            let res = run_assign_job(path, index, meters, None);
-            let _ = tx.send(OcrMsg::Assign(res));
-            ctx2.request_repaint();
-        });
+        // AI (Gemini) is the only photo reader on this branch: start automatically for each new photo.
+        // If the photo was already registered, let the user choose to skip or continue first.
+        if !has_duplicate {
+            self.spawn_ai(ctx);
+        }
     }
 
-    fn spawn_review_at(&mut self, ctx: &Context, index: usize, path: String, rotation: u32) {
-        let Some(tx) = self.batch.as_ref().map(|b| b.tx.clone()) else { return };
-        let meters = self.meters.clone();
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            let res = run_assign_job(path, index, meters, Some(rotation));
-            let _ = tx.send(OcrMsg::Assign(res));
-            ctx2.request_repaint();
-        });
-    }
-
-    /// Rotate the current photo by ±90° and rescan serial, reading and register code.
+    /// Rotate the current photo by ±90° and re-run Gemini analysis.
     pub fn rotate_current_photo(&mut self, ctx: &Context, delta: i32) {
         let info = {
             let Some(batch) = self.batch.as_ref() else { return };
             let Some(work) = batch.work.as_ref() else { return };
-            if work.loading {
+            if work.ai_loading {
                 return;
             }
             let new_rot = ((work.rotation as i32 + delta).rem_euclid(360)) as u32;
@@ -1460,21 +1423,21 @@ impl GuiApp {
         let (index, path, new_rot) = info;
         if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
             work.rotation = new_rot;
-            work.loading = true;
-            work.error = None;
-            work.form_error = None;
-            work.load_stage = "Reanalizando foto girada (serie, lectura y código)…".into();
+            work.ai_error = None;
+            work.ai_result = None;
+            work.bidir_code = None;
+            work.value.clear();
             work.viewer.ensure(ctx, &path, new_rot);
             work.viewer.reset_view();
             if let Some(batch) = self.batch.as_mut() {
                 batch.rotations[index] = new_rot;
             }
         }
-        self.spawn_review_at(ctx, index, path, new_rot);
+        self.spawn_ai(ctx);
     }
 
-    /// Poll background OCR/AI results. Called from every frame.
-    pub fn poll_batch(&mut self, ctx: &Context) {
+    /// Poll background AI results. Called from every frame.
+    pub fn poll_batch(&mut self, _ctx: &Context) {
         let mut messages = Vec::new();
         if let Some(batch) = self.batch.as_ref() {
             while let Ok(msg) = batch.rx.try_recv() {
@@ -1483,71 +1446,8 @@ impl GuiApp {
         }
         for msg in messages {
             match msg {
-                OcrMsg::Assign(done) => self.handle_assign_done(ctx, done),
                 OcrMsg::Ai(done) => self.handle_ai_done(done),
             }
-        }
-    }
-
-    fn handle_assign_done(&mut self, ctx: &Context, done: crate::photo::AssignDone) {
-        let matches_current = self
-            .batch
-            .as_ref()
-            .map(|b| b.stage == BatchStage::Review && b.index == done.index && b.work.as_ref().map(|w| !w.path.is_empty()).unwrap_or(false))
-            .unwrap_or(false);
-        if !matches_current {
-            return;
-        }
-        let Some(mut work) = self.batch.as_mut().and_then(|b| b.work.take()) else { return };
-        work.loading = false;
-        work.rotation = done.rotation;
-        work.viewer.ensure(ctx, &work.path, done.rotation);
-        if done.manual_rotation || !done.text.is_empty() || !done.numbers.is_empty() {
-            work.viewer.reset_view();
-        }
-        work.error = done.error;
-        work.serial_text = done.text;
-        work.numbers = done.numbers;
-        work.ocr = done.ocr;
-        work.bidir_code = done.bidir_code;
-        if work.serial_field.trim().is_empty() || !done.manual_rotation {
-            let probe = match_serial_text(&work.serial_text, &self.meters);
-            let suggestion = suggest_serial_from_text(&work.serial_text).into_iter().next();
-            let token = if let Some(best) = probe.best() {
-                best.matched_text.clone()
-            } else if let Some(s) = suggestion {
-                s
-            } else {
-                let toks = letocons_core::serial_tokens(&work.serial_text);
-                toks.first().cloned().unwrap_or_default()
-            };
-            work.serial_field = token;
-        }
-        work.serial_result = match_serial_text(&work.serial_field, &self.meters);
-        if let Some(id) = work.serial_result.confident_meter_id {
-            work.selected_meter_id = Some(id);
-        } else if work.selected_meter_id.is_none() {
-            work.selected_meter_id = self.selected_meter_id.or_else(|| self.meters.first().map(|m| m.id));
-        }
-        if work.date.is_empty() {
-            let filename = Path::new(&work.path).file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let date = ocr::photo_taken_date(Path::new(&work.path))
-                .or_else(|| date_from_filename(filename))
-                .unwrap_or(self.today);
-            work.date = date.format("%Y-%m-%d").to_string();
-        }
-        work.selected_number = work.numbers.iter().position(|n| {
-            let nres = match_serial_text(&n.text, &self.meters);
-            if let Some(id) = work.serial_result.confident_meter_id {
-                nres.confident_meter_id == Some(id)
-            } else {
-                let norm = letocons_core::normalize_serial(&n.text);
-                !work.serial_field.is_empty() && norm.contains(&letocons_core::normalize_serial(&work.serial_field))
-            }
-        });
-        sync_work_meter(&self.db, &mut work, &self.meters, self.today, false);
-        if let Some(batch) = self.batch.as_mut() {
-            batch.work = Some(work);
         }
     }
 
@@ -1560,34 +1460,45 @@ impl GuiApp {
         if !matches_current {
             return;
         }
-        let result = match done.result {
-            Ok(ai) => ai,
+        match done.result {
+            Ok(ai_res) => {
+                let Some(mut work) = self.batch.as_mut().and_then(|b| b.work.take()) else { return };
+                let meters = self.meters.clone();
+                work.ai_loading = false;
+                work.ai_error = None;
+                work.ai_result = Some(ai_res.clone());
+                if !ai_res.serial.trim().is_empty() {
+                    work.serial_field = ai_res.serial.trim().to_string();
+                    work.serial_result = match_serial_text(&work.serial_field, &meters);
+                    if let Some(id) = work.serial_result.confident_meter_id {
+                        work.selected_meter_id = Some(id);
+                    }
+                } else {
+                    work.serial_result = match_serial_text(&work.serial_field, &meters);
+                }
+                let code = ai_res.register_code.trim();
+                work.bidir_code = if code.is_empty() { None } else { Some(code.to_string()) };
+                sync_work_meter(&self.db, &mut work, &meters, self.today, true);
+                if let Some(val) = ai::normalize_ai_reading(&ai_res.reading) {
+                    work.value = val;
+                }
+                if work.date.is_empty() {
+                    let filename = Path::new(&work.path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    let date = img::photo_taken_date(Path::new(&work.path))
+                        .or_else(|| date_from_filename(filename))
+                        .unwrap_or(self.today);
+                    work.date = date.format("%Y-%m-%d").to_string();
+                }
+                if let Some(batch) = self.batch.as_mut() {
+                    batch.work = Some(work);
+                }
+            }
             Err(e) => {
                 if let Some(work) = self.batch.as_mut().and_then(|b| b.work.as_mut()) {
                     work.ai_loading = false;
                     work.ai_error = Some(e.to_string());
                 }
-                return;
             }
-        };
-        let Some(mut work) = self.batch.as_mut().and_then(|b| b.work.take()) else { return };
-        let meters = self.meters.clone();
-        work.ai_loading = false;
-        work.ai_error = None;
-        work.ai_result = Some(result.clone());
-        // 1) Serial -> meter match.
-        apply_ai_analysis(&mut work, true, &result, &meters);
-        // 2) Reload registers for the matched meter and reset/prefill OCR reading.
-        sync_work_meter(&self.db, &mut work, &meters, self.today, true);
-        // 3) Reading + register code.
-        apply_ai_analysis(&mut work, false, &result, &meters);
-        if let Some(mid) = work.selected_meter_id {
-            if let Some(m) = meters.iter().find(|m| m.id == mid).cloned() {
-                recompute_verify_candidates(&self.db, m, &mut work, self.today, false);
-            }
-        }
-        if let Some(batch) = self.batch.as_mut() {
-            batch.work = Some(work);
         }
     }
 
@@ -1606,9 +1517,8 @@ impl GuiApp {
         let prep = {
             let Some(batch) = self.batch.as_ref() else { return };
             let Some(work) = batch.work.as_ref() else { return };
-            if work.loading {
-                return;
-            }
+            let ai_reading = work.ai_result.as_ref().and_then(|a| ai::normalize_ai_reading(&a.reading));
+            let ai_value = ai_reading.as_ref().and_then(|s| s.parse::<f64>().ok());
             (
                 batch.index,
                 work.path.clone(),
@@ -1617,8 +1527,8 @@ impl GuiApp {
                 work.date.clone(),
                 work.value.clone(),
                 work.note.trim().to_string(),
-                work.ocr.top().map(|c| c.value),
-                work.ocr.top().map(|c| c.digits.clone()),
+                ai_value,
+                ai_reading,
             )
         };
         let (index, path, meter_id_opt, reg_id_opt, date_s, value_s, note, top_value, ocr_text) = prep;
@@ -1664,7 +1574,7 @@ impl GuiApp {
             }
             let byte_size = std::fs::metadata(src).map(|m| m.len() as i64).unwrap_or(0);
             let filename = src.file_name().and_then(|s| s.to_str()).unwrap_or("foto").to_string();
-            let taken = ocr::photo_taken_iso(src)
+            let taken = img::photo_taken_iso(src)
                 .or_else(|| date_from_filename(&filename).map(|d| format!("{d}T00:00:00")));
             let purge_after = (Utc::now() + Duration::days(90)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let photo_id = self.db.add_photo(
@@ -1698,7 +1608,7 @@ impl GuiApp {
                 self.meters = self.db.list_meters(false).unwrap_or_default();
                 let _ = self.load_meter_data(meter_id);
                 self.photos = self.db.list_photos().unwrap_or_default();
-                let (next_index, finished, saved, skipped, total) = {
+                let (finished, saved, skipped, total) = {
                     let Some(batch) = self.batch.as_mut() else {
                         self.toast_ok(msg);
                         return;
@@ -1706,10 +1616,8 @@ impl GuiApp {
                     batch.saved += 1;
                     batch.index = index + 1;
                     batch.work = None;
-                    let finished = batch.index >= batch.paths.len();
-                    (batch.index, finished, batch.saved, batch.skipped, batch.paths.len())
+                    (batch.index >= batch.paths.len(), batch.saved, batch.skipped, batch.paths.len())
                 };
-                let _ = next_index;
                 if finished {
                     self.batch = None;
                     self.toast_ok(format!(
@@ -1730,22 +1638,36 @@ impl GuiApp {
     }
 }
 
-/// Reload the registers for the selected meter, map the bidirectional code/default register,
-/// and recompute OCR reading candidates (optionally clearing the value first).
-pub fn sync_work_meter(db: &Db, work: &mut PhotoWork, meters: &[Meter], today: NaiveDate, reset_value: bool) {
+/// Reload the registers for the selected meter, map the AI bidirectional role / default register,
+/// and optionally clear the reading value.
+pub fn sync_work_meter(db: &Db, work: &mut PhotoWork, meters: &[Meter], _today: NaiveDate, reset_value: bool) {
     if reset_value {
         work.value.clear();
-        work.value_touched = false;
     }
-    let Some(mid) = work.selected_meter_id else { return };
+    let Some(mid) = work.selected_meter_id else {
+        work.registers.clear();
+        work.register_id = None;
+        return;
+    };
     work.registers = db.list_registers(mid).unwrap_or_default();
-    let meter = meters.iter().find(|m| m.id == mid).cloned();
-    let mapped = if meter.as_ref().map(|m| m.meter_type == "bidirectional").unwrap_or(false) {
-        work.bidir_code
-            .as_deref()
-            .and_then(ocr::bidir_register_role)
-            .and_then(RegisterRole::parse)
-            .and_then(|role| work.registers.iter().find(|r| r.enabled && r.role == role).map(|r| r.id))
+    let meter = meters.iter().find(|m| m.id == mid);
+    let role = work
+        .ai_result
+        .as_ref()
+        .and_then(|ai| {
+            let r = ai.register_role.trim();
+            if !r.is_empty() {
+                Some(r.to_string())
+            } else if !ai.register_code.trim().is_empty() {
+                img::bidir_register_role(&ai.register_code).map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+        .or_else(|| work.bidir_code.as_deref().and_then(img::bidir_register_role).map(|s| s.to_string()));
+    let mapped = if meter.map(|m| m.meter_type == "bidirectional").unwrap_or(false) {
+        role.and_then(|r| RegisterRole::parse(&r))
+            .and_then(|r| work.registers.iter().find(|x| x.enabled && x.role == r).map(|x| x.id))
     } else {
         None
     };
@@ -1761,102 +1683,5 @@ pub fn sync_work_meter(db: &Db, work: &mut PhotoWork, meters: &[Meter], today: N
         .or(valid_current)
         .or(consumption)
         .or_else(|| work.registers.first().map(|r| r.id));
-    if let Some(m) = meter {
-        recompute_verify_candidates(db, m, work, today, true);
-    }
 }
 
-/// Apply a Gemini suggestion to the current photo fields (always editable by the human).
-pub fn apply_ai_analysis(work: &mut PhotoWork, assign: bool, ai: &GeminiAnalysis, meters: &[Meter]) {
-    if assign {
-        if !ai.serial.trim().is_empty() {
-            work.serial_field = ai.serial.trim().to_string();
-            work.serial_result = match_serial_text(&work.serial_field, meters);
-            if let Some(id) = work.serial_result.confident_meter_id {
-                work.selected_meter_id = Some(id);
-            }
-            let norm_s = letocons_core::normalize_serial(&work.serial_field);
-            work.selected_number = work.numbers.iter().position(|n| {
-                let nn = letocons_core::normalize_serial(&n.text);
-                !norm_s.is_empty() && (nn == norm_s || nn.contains(&norm_s))
-            });
-        }
-        return;
-    }
-    if !ai.reading.trim().is_empty() {
-        if let Some(val) = ai::normalize_ai_reading(&ai.reading) {
-            work.value = val.clone();
-            work.value_touched = true;
-            if let Some(pos) = work
-                .numbers
-                .iter()
-                .position(|n| n.value_text == val || n.digits == val)
-            {
-                work.selected_number = Some(pos);
-            }
-        }
-    }
-    let code = ai.register_code.trim();
-    if !code.is_empty() {
-        work.bidir_code = Some(code.to_string());
-        let role = if ai.register_role.is_empty() {
-            ocr::bidir_register_role(code)
-        } else {
-            Some(ai.register_role.as_str())
-        };
-        if let Some(role) = role.and_then(RegisterRole::parse) {
-            if let Some(r) = work.registers.iter().find(|r| r.enabled && r.role == role) {
-                work.register_id = Some(r.id);
-            }
-        }
-    }
-}
-
-/// Select the best OCR candidates for the chosen meter/register/date.
-pub fn recompute_verify_candidates(db: &Db, meter: Meter, work: &mut PhotoWork, today: NaiveDate, auto_fill: bool) {
-    let reg = work.registers.iter().find(|r| Some(r.id) == work.register_id);
-    let date = parse_date(&work.date).unwrap_or(today);
-    let expected = expected_digits(&meter);
-    let (prev, days) = match reg {
-        Some(r) => {
-            let rd = db.list_readings(r.id).unwrap_or_default();
-            let prev = rd
-                .iter()
-                .filter(|x| x.reading_date < date)
-                .max_by_key(|x| x.reading_date)
-                .map(|x| (x.value, (date - x.reading_date).num_days()));
-            match prev {
-                Some((v, d)) => (Some(v), d),
-                None => (None, 1),
-            }
-        }
-        None => (None, 1),
-    };
-    let mut ranked: Vec<ocr::OcrCandidate> = work.ocr.candidates.clone();
-    ranked.sort_by(|a, b| {
-        ocr::adjusted_score(b, expected, prev, days)
-            .partial_cmp(&ocr::adjusted_score(a, expected, prev, days))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    work.top_candidates = ranked
-        .into_iter()
-        .take(4)
-        .map(|c| {
-            let ok = ocr::candidate_is_valid(&c, prev, days);
-            (c, ok)
-        })
-        .collect();
-    if auto_fill && !work.value_touched {
-        if meter.meter_type == "analog" {
-            work.value.clear();
-        } else if let Some(best) = ocr::best_valid_candidate(&work.ocr, expected, prev, days) {
-            if prev.is_some() {
-                work.value = best.digits.clone();
-            } else {
-                work.value.clear();
-            }
-        } else {
-            work.value.clear();
-        }
-    }
-}

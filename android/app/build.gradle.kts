@@ -28,8 +28,8 @@ android {
         applicationId = "com.letobank.letocons"
         minSdk = 26
         targetSdk = 36
-        versionCode = 48
-        versionName = "0.4.5"
+        versionCode = 49
+        versionName = "0.4.6"
     }
 
     signingConfigs {
@@ -76,7 +76,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")

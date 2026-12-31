@@ -10,7 +10,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbImage};
 use letocons_core::serial::normalize_serial;
-use letocons_ocr as ocr;
+use crate::imageutil as img;
 use std::path::Path;
 use std::time::Duration;
 
@@ -75,7 +75,7 @@ pub fn encode_photo_jpeg(path: &Path, rotation: u32, max_side: u32, quality: u8)
     if !path.exists() {
         return Err(anyhow!("La foto ya no existe: {}", path.display()));
     }
-    let (w, h, rgb) = ocr::load_photo_rgb(path, rotation).context("No se pudo leer la foto")?;
+    let (w, h, rgb) = img::load_photo_rgb(path, rotation).context("No se pudo leer la foto")?;
     let img = RgbImage::from_raw(w, h, rgb).ok_or_else(|| anyhow!("Imagen inválida"))?;
     let mut img = DynamicImage::ImageRgb8(img);
     if w.max(h) > max_side {
@@ -174,7 +174,7 @@ pub fn parse_analysis_text(text: &str) -> Result<GeminiAnalysis> {
         explanation: get(&["explanation", "explicacion", "explicación", "notes"]),
     };
     if a.register_role.is_empty() && !a.register_code.is_empty() {
-        if let Some(role) = ocr::bidir_register_role(&a.register_code) {
+        if let Some(role) = img::bidir_register_role(&a.register_code) {
             a.register_role = role.to_string();
         }
     }

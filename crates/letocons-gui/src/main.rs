@@ -1,6 +1,7 @@
 mod ai;
 mod app;
 mod config;
+mod imageutil;
 mod lang;
 mod photo;
 mod theme;
