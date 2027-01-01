@@ -86,6 +86,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -2039,6 +2041,20 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var syncPanelMessage by remember { mutableStateOf(storedSyncLastStatus(ctx)) }
     var syncPanelTime by remember { mutableStateOf(storedSyncLastTime(ctx)) }
     val syncScope = rememberCoroutineScope()
+    val qrSyncScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val text = result.contents
+        if (!text.isNullOrBlank()) {
+            val pair = parseSyncPairingLink(text)
+            if (pair == null) {
+                syncPanelMessage = "El QR no contiene un enlace de emparejamiento de letocons."
+            } else {
+                syncUrlInput = pair.first
+                syncTokenInput = pair.second
+                saveSyncSettings(ctx, pair.first, pair.second, syncAuto)
+                syncPanelMessage = "QR leído: ${pair.first}"
+            }
+        }
+    }
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -2106,6 +2122,16 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(Modifier.horizontalScroll(rememberScrollState())) {
+                Button(onClick = {
+                    val opts = ScanOptions()
+                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        .setPrompt(tr("Escanea el QR de Ajustes → Sincronización LAN en letocons"))
+                        .setBeepEnabled(false)
+                        .setOrientationLocked(false)
+                    qrSyncScanner.launch(opts)
+                }, modifier = Modifier.padding(end = 6.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) {
+                    Mono("Escanear QR", color = Bg, size = 11, bold = true)
+                }
                 OutlinedButton(onClick = {
                     val pair = parseSyncPairingLink(syncLinkInput)
                     if (pair == null) {

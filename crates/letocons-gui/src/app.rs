@@ -13,7 +13,7 @@ pub enum BatchStage {
 use crate::theme::{load_palette, Palette};
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Local, NaiveDate, Utc};
-use eframe::egui::Context;
+use eframe::egui::{Context, TextureHandle};
 use letocons_core::analysis::{daily_series, DailyPoint, Granularity};
 use letocons_core::db::Db;
 use letocons_core::exchange::{
@@ -229,6 +229,8 @@ pub struct GuiApp {
     pub sync_generation: u64,
     pub sync_message: Option<String>,
     pub sync_port_input: String,
+    pub sync_qr_key: Option<String>,
+    pub sync_qr_tex: Option<TextureHandle>,
 }
 
 impl GuiApp {
@@ -292,6 +294,8 @@ impl GuiApp {
             sync_generation: 0,
             sync_message: None,
             sync_port_input: config_port_text_before_move,
+            sync_qr_key: None,
+            sync_qr_tex: None,
         };
         let seeded_now = if app.db.list_meters(true)?.is_empty() && !seed::is_seeded(&app.db) {
             seed::seed_meters(&app.db)? > 0

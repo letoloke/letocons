@@ -16,6 +16,22 @@ use letocons_core::model::*;
 use letocons_core::tariff::{cycle_for_meter, meter_cost_for_range};
 use std::path::Path;
 
+fn qr_texture(ctx: &Context, text: &str) -> Option<egui::TextureHandle> {
+    let out = std::process::Command::new("qrencode")
+        .args(["-t", "PNG", "-s", "5", "-m", "2", "-o", "-", text])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&out.stdout).ok()?.to_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    );
+    Some(ctx.load_texture("letocons_sync_qr", color, egui::TextureOptions::NEAREST))
+}
+
 fn fmt_date(d: NaiveDate, lang: Lang) -> String {
     let m_es = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
     let m_en = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -1924,6 +1940,38 @@ impl GuiApp {
                             self.toast_ok("Enlace de emparejamiento copiado");
                         }
                     });
+                    if self.sync_qr_key.as_deref() != Some(pairing.as_str()) {
+                        self.sync_qr_key = Some(pairing.clone());
+                        self.sync_qr_tex = qr_texture(ui.ctx(), &pairing);
+                    }
+                    if let Some(tex) = &self.sync_qr_tex {
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            let sz = tex.size_vec2();
+                            let scale = (280.0 / sz.x.max(sz.y)).min(1.0);
+                            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                tex.id(),
+                                egui::vec2(sz.x * scale, sz.y * scale),
+                            )));
+                            ui.label(
+                                RichText::new(lang.t(
+                                    "Escanea este QR en Android: Ajustes → Sincronización LAN → Escanear QR",
+                                    "Scan this QR in Android: Settings → LAN sync → Scan QR",
+                                ))
+                                .size(11.0)
+                                .color(palette.fg),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(lang.t(
+                                "QR no disponible: instala el paquete qrencode (o usa el enlace/URL y token).",
+                                "QR unavailable: install the qrencode package (or use the link/URL and token).",
+                            ))
+                            .size(11.0)
+                            .color(palette.warn),
+                        );
+                    }
                     ui.label(
                         RichText::new(lang.t(
                             "Android: Ajustes → Sincronización LAN → pega el enlace (o URL y token) → Sincronizar ahora. La sincronización combina ambos lados: sube las lecturas del teléfono y descarga las del escritorio.",
