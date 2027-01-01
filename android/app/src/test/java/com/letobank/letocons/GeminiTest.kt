@@ -1,6 +1,7 @@
 package com.letobank.letocons
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -43,6 +44,26 @@ class GeminiTest {
         assertEquals("gemini-3.5-flash-lite", normalizeGeminiModel("models/gemini-2.5-flash"))
         assertEquals("gemini-3.5-flash-lite", normalizeGeminiModel("  "))
         assertEquals("gemini-custom", normalizeGeminiModel("models/gemini-custom"))
+    }
+
+    @Test fun parsesOpenRouterHttpBody() {
+        val body = """{"choices":[{"message":{"role":"assistant","content":"```json\n{\"serial\":\"CFE XYZ789\",\"reading\":\"009876\",\"register_code\":\"1\",\"register_role\":\"\",\"meter_kind\":\"electricity\",\"meter_type\":\"bidirectional\",\"confidence\":\"high\",\"explanation\":\"ok\"}\n```"}}]}"""
+        val a = parseOpenRouterHttpBody(body)!!
+        assertEquals("CFE XYZ789", a.serial)
+        assertEquals("009876", a.reading)
+        assertEquals("consumption", a.registerRole)
+        assertEquals("electricity", a.meterKind)
+    }
+
+    @Test fun onlyAllowsOpenRouterFreeModels() {
+        assertTrue(isOpenRouterFreeModel("google/gemma-4-31b-it:free"))
+        assertTrue(isOpenRouterFreeModel("openrouter/free"))
+        assertTrue(!isOpenRouterFreeModel("openai/gpt-4o"))
+        assertTrue(!isOpenRouterFreeModel(""))
+        assertEquals(OPENROUTER_DEFAULT_MODEL, normalizeOpenRouterModel(""))
+        assertNotNull(validateAiSettings("openrouter", "", "", "sk-or-test", "openai/gpt-4o"))
+        assertNull(validateAiSettings("openrouter", "", "", "sk-or-test", "google/gemma-4-31b-it:free"))
+        assertNull(validateAiSettings("gemini", "g-key", "gemini-3.5-flash-lite", "", OPENROUTER_DEFAULT_MODEL))
     }
 
 }

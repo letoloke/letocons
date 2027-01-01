@@ -831,6 +831,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
     var photoTaken by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var duplicates by remember { mutableStateOf<Map<Int, DuplicatePhoto>>(emptyMap()) }
     var aiResults by remember { mutableStateOf<Map<Int, GeminiAnalysis>>(emptyMap()) }
+    var aiSources by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var aiStamps by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
     var aiErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var aiLoadingIndex by remember { mutableStateOf<Int?>(null) }
@@ -852,6 +853,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         photoTaken = emptyMap()
         duplicates = emptyMap()
         aiResults = emptyMap()
+        aiSources = emptyMap()
         aiStamps = emptyMap()
         aiErrors = emptyMap()
         aiLoadingIndex = null
@@ -899,10 +901,9 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
             aiLoadingIndex = null
             return@LaunchedEffect
         }
-        val key = geminiKey(ctx)
-        if (key.isBlank()) {
+        if (!isAiConfigured(ctx)) {
             aiLoadingIndex = null
-            aiErrors = aiErrors + (idx to "Configura tu clave de Gemini en Ajustes → Análisis con IA.")
+            aiErrors = aiErrors + (idx to "Configura tu clave de Gemini o de OpenRouter en Ajustes → Análisis con IA.")
             return@LaunchedEffect
         }
         aiLoadingIndex = idx
@@ -910,10 +911,11 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         val rot = rotations[idx] ?: 0
         try {
             val result = withContext(Dispatchers.IO) {
-                analyzePhotoWithGemini(ctx, uri, rot, key, geminiModel(ctx))
+                analyzePhotoWithAi(ctx, uri, rot)
             }
             val nextStamp = (aiStamps.values.maxOrNull() ?: 0) + 1
-            aiResults = aiResults + (idx to result)
+            aiResults = aiResults + (idx to result.analysis)
+            aiSources = aiSources + (idx to "${result.providerLabel} · ${result.model}")
             aiStamps = aiStamps + (idx to nextStamp)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -934,6 +936,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         photoTaken = emptyMap()
         duplicates = emptyMap()
         aiResults = emptyMap()
+        aiSources = emptyMap()
         aiStamps = emptyMap()
         aiErrors = emptyMap()
         aiLoadingIndex = null
@@ -972,6 +975,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                 photoTaken = emptyMap()
                 duplicates = emptyMap()
                 aiResults = emptyMap()
+                aiSources = emptyMap()
                 aiStamps = emptyMap()
                 aiErrors = emptyMap()
                 aiLoadingIndex = null
@@ -1004,6 +1008,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
             photoTaken = emptyMap()
             duplicates = emptyMap()
             aiResults = emptyMap()
+            aiSources = emptyMap()
             aiStamps = emptyMap()
             aiErrors = emptyMap()
             aiLoadingIndex = null
@@ -1015,13 +1020,13 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         }
     }
 
-    val aiConfigured = geminiKey(ctx).isNotBlank()
-    val aiModel = geminiModel(ctx)
+    val aiConfigured = isAiConfigured(ctx)
+    val aiDefaultSource = aiRouteLabel(ctx)
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
         if (notice != null) Panel("Aviso") { Mono(notice ?: "", color = Green, size = 12) }
         if (stage == "idle") {
-            Panel("Fotos · solo IA (Gemini)") {
-                Mono("Esta rama lee las fotos de medidores únicamente con IA (Gemini). No se usa OCR local (ni ML Kit ni Tesseract).", color = Fg, size = 12)
+            Panel("Fotos · solo IA (Gemini / OpenRouter)") {
+                Mono("Esta rama lee las fotos de medidores únicamente con IA (Gemini u OpenRouter gratis). No se usa OCR local (ni ML Kit ni Tesseract).", color = Fg, size = 12)
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth()) {
                     Button(onClick = {
@@ -1029,7 +1034,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                     }, modifier = Modifier.weight(1f).padding(end = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("◉ Tomar foto", color = Bg, size = 12, bold = true) }
                     Button(onClick = { galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.weight(1.4f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("🖼 Elegir fotos (lote)", color = Fg, size = 12, bold = true) }
                 }
-                Mono("Configura tu clave de Gemini en Ajustes → Análisis con IA. Cada foto se envía automáticamente a Google Gemini para leer serie/medidor, lectura y código de registro; tú revisas y confirmas antes de guardar.", color = Muted, size = 11, modifier = Modifier.padding(top = 8.dp))
+                Mono("Configura en Ajustes → Análisis con IA tu clave de Gemini, de OpenRouter gratis, o ambas con respaldo automático. Cada foto se envía automáticamente a la IA configurada para leer serie/medidor, lectura y código de registro; tú revisas y confirmas antes de guardar.", color = Muted, size = 11, modifier = Modifier.padding(top = 8.dp))
                 Mono("Nada se guarda sin tu confirmación. Las fotos confirmadas se guardan como auditoría 90 días y no se incluyen en el paquete .letocons.zip.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
             }
             Panel("Fotos recientes · ${data.photos.size}") {
@@ -1043,7 +1048,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
         } else {
             val total = batch.size
             Panel("Lote · foto ${index + 1}/$total · solo IA") {
-                Mono("● Gemini lee la foto · medidor y lectura en un solo paso", color = Accent, size = 11, bold = true)
+                Mono("● La IA lee la foto · medidor y lectura en un solo paso", color = Accent, size = 11, bold = true)
                 Spacer(Modifier.height(4.dp))
                 val dup = duplicates[index]
                 if (dup != null) {
@@ -1067,6 +1072,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                                     val nextRot = ((rotations[idx] ?: 0) + 90) % 360
                                     rotations = rotations + (idx to nextRot)
                                     aiResults = aiResults - idx
+                                    aiSources = aiSources - idx
                                     aiErrors = aiErrors - idx
                                     aiRefresh += 1
                                 }
@@ -1081,7 +1087,7 @@ fun PhotoScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onR
                             aiError = aiErrors[index],
                             aiLoading = aiLoadingIndex == index,
                             aiConfigured = aiConfigured,
-                            aiModel = aiModel,
+                            aiSource = aiSources[index] ?: aiDefaultSource,
                             onAnalyzeAi = {
                                 if (aiLoadingIndex != index) {
                                     aiErrors = aiErrors - index
@@ -1321,17 +1327,17 @@ private fun AiAssistPanel(
     aiError: String?,
     aiLoading: Boolean,
     aiConfigured: Boolean,
-    aiModel: String,
+    aiSource: String,
     onAnalyze: () -> Unit,
 ) {
-    Panel("Asistente IA · Gemini") {
-        Mono("Modelo: $aiModel", color = Muted, size = 11)
+    Panel("Asistente IA") {
+        Mono("Proveedor: $aiSource", color = Muted, size = 11)
         Spacer(Modifier.height(4.dp))
         if (aiLoading) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
                 androidx.compose.material3.CircularProgressIndicator(color = Accent, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                 Spacer(Modifier.width(8.dp))
-                Mono("Analizando la foto con Gemini…", color = Fg, size = 12)
+                Mono("Analizando la foto con IA…", color = Fg, size = 12)
             }
         } else {
             OutlinedButton(onClick = onAnalyze, modifier = Modifier.fillMaxWidth()) {
@@ -1346,9 +1352,9 @@ private fun AiAssistPanel(
             }
         }
         if (!aiConfigured) {
-            Mono("Sin clave de Gemini: configúrala en Ajustes → Análisis con IA.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
+            Mono("Sin clave de IA: configúrala en Ajustes → Análisis con IA.", color = Yellow, size = 11, modifier = Modifier.padding(top = 4.dp))
         }
-        Mono("La foto se envía automáticamente a Google Gemini al abrirla o girarla para leer serie/medidor, lectura y código de registro. Revisa la sugerencia; nunca se guarda automáticamente.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+        Mono("La foto se envía automáticamente a la IA configurada (Gemini u OpenRouter gratis) al abrirla o girarla para leer serie/medidor, lectura y código de registro. Revisa la sugerencia; nunca se guarda automáticamente.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
         if (aiError != null) {
             Mono("✖ $aiError", color = Red, size = 11, modifier = Modifier.padding(top = 4.dp))
         }
@@ -1358,7 +1364,7 @@ private fun AiAssistPanel(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(SurfaceCol)
                     .border(1.dp, Green, RoundedCornerShape(6.dp)).padding(8.dp)
             ) {
-                Mono("Sugerencia Gemini · confianza: ${aiResult.confidence.ifBlank { "—" }}", color = Green, size = 12, bold = true)
+                Mono("Sugerencia IA · confianza: ${aiResult.confidence.ifBlank { "—" }}", color = Green, size = 12, bold = true)
                 if (aiResult.serial.isNotBlank()) Mono("Serie: ${aiResult.serial}", color = Fg, size = 12, modifier = Modifier.padding(top = 2.dp))
                 if (aiResult.reading.isNotBlank()) Mono("Lectura: ${aiResult.reading}", color = Fg, size = 12, modifier = Modifier.padding(top = 2.dp))
                 if (aiResult.registerCode.isNotBlank() || aiResult.registerRole.isNotBlank()) {
@@ -1401,7 +1407,7 @@ private fun BatchReviewStep(
     aiError: String? = null,
     aiLoading: Boolean = false,
     aiConfigured: Boolean = true,
-    aiModel: String = "",
+    aiSource: String = "",
     onAnalyzeAi: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
@@ -1514,7 +1520,7 @@ private fun BatchReviewStep(
                 ) { Mono("Saltar esta foto", color = Bg, size = 12, bold = true) }
             }
         }
-        AiAssistPanel(aiResult, aiError, aiLoading, aiConfigured, aiModel) { onAnalyzeAi?.invoke() }
+        AiAssistPanel(aiResult, aiError, aiLoading, aiConfigured, aiSource) { onAnalyzeAi?.invoke() }
         Spacer(Modifier.height(4.dp))
 
         // ---------- Meter / serial section (from Gemini)
@@ -1738,9 +1744,26 @@ private fun AddMeterFromBatchDialog(
 }
 
 @Composable
+private fun AiDocLink(label: String, url: String) {
+    val uriHandler = LocalUriHandler.current
+    Column(Modifier.padding(top = 4.dp)) {
+        Mono(label, color = Muted, size = 10)
+        Text(
+            text = url,
+            color = Accent,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            textDecoration = TextDecoration.Underline,
+            modifier = Modifier
+                .clickable { uriHandler.openUri(url) }
+                .padding(vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
 fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     val ctx = LocalContext.current
-    val uriHandler = LocalUriHandler.current
     var message by remember { mutableStateOf<String?>(null) }
     var showAddMeter by remember { mutableStateOf(false) }
     var showAddTarget by remember { mutableStateOf(false) }
@@ -1751,9 +1774,15 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var groupKind by rememberSaveable { mutableStateOf("electricity") }
     var editingGroup by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deletingGroup by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var aiProvider by remember { mutableStateOf(storedAiProvider(ctx)) }
     var geminiKeyInput by remember { mutableStateOf(storedGeminiKey(ctx)) }
     var geminiModelInput by remember { mutableStateOf(storedGeminiModel(ctx)) }
     var showGeminiKey by remember { mutableStateOf(false) }
+    var openRouterKeyInput by remember { mutableStateOf(storedOpenRouterKey(ctx)) }
+    var openRouterModelInput by remember { mutableStateOf(storedOpenRouterModel(ctx)) }
+    var showOpenRouterKey by remember { mutableStateOf(false) }
+    var fallbackOpenRouter by remember { mutableStateOf(storedOpenRouterFallback(ctx)) }
+    var aiSettingsError by remember { mutableStateOf<String?>(null) }
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -1813,15 +1842,30 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp),
             )
         }
-        Panel("Análisis con IA · Gemini") {
+        Panel("Análisis con IA · Gemini / OpenRouter") {
             Mono(
-                "En la rama allia, Gemini es el único lector de fotos: no hay OCR local (ML Kit/Tesseract). Cada foto se envía automáticamente a Google Gemini al abrirla en Fotos. La clave se guarda solo en este dispositivo y no se incluye en paquetes ni respaldos.",
+                "En la rama allia no hay OCR local (ML Kit/Tesseract). Elige el proveedor principal: Gemini u OpenRouter gratis. Si Gemini falla y el respaldo está activo, se usa OpenRouter gratis automáticamente. Las claves se guardan solo en este dispositivo y no se incluyen en paquetes ni respaldos.",
                 color = Muted, size = 11,
             )
             Spacer(Modifier.height(6.dp))
+            Mono("Proveedor principal", color = Muted, size = 11)
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                Chip("Gemini", aiProvider == AI_PROVIDER_GEMINI) { aiProvider = AI_PROVIDER_GEMINI; aiSettingsError = null; message = null }
+                Chip("OpenRouter (gratis)", aiProvider == AI_PROVIDER_OPENROUTER) { aiProvider = AI_PROVIDER_OPENROUTER; aiSettingsError = null; message = null }
+            }
+            Chip("Respaldo: si Gemini falla, usar OpenRouter gratis", fallbackOpenRouter) {
+                fallbackOpenRouter = !fallbackOpenRouter
+                aiSettingsError = null
+                message = null
+            }
+            Mono("Ruta activa: ${aiRouteLabel(ctx)}", color = Muted, size = 10, modifier = Modifier.padding(top = 2.dp))
+            Mono("OpenRouter aquí solo acepta modelos gratuitos de visión (el id debe terminar en :free).", color = Muted, size = 10, modifier = Modifier.padding(top = 2.dp))
+
+            Spacer(Modifier.height(8.dp))
+            Mono("Gemini", color = Accent, size = 12, bold = true)
             OutlinedTextField(
                 value = geminiKeyInput,
-                onValueChange = { geminiKeyInput = it; message = null },
+                onValueChange = { geminiKeyInput = it; aiSettingsError = null; message = null },
                 label = { Text(tr("API key de Gemini")) },
                 singleLine = true,
                 visualTransformation = if (showGeminiKey) VisualTransformation.None else PasswordVisualTransformation(),
@@ -1831,40 +1875,80 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 TextButton(onClick = { showGeminiKey = !showGeminiKey }) {
                     Mono(if (showGeminiKey) "Ocultar clave" else "Mostrar clave", color = Accent, size = 11, bold = true)
                 }
-                Mono(if (geminiKey(ctx).isNotBlank()) "Clave configurada" else "Sin clave: la IA no se usará", color = if (geminiKey(ctx).isNotBlank()) Green else Yellow, size = 11)
+                Mono(if (geminiKey(ctx).isNotBlank()) "Clave configurada" else "Sin clave de Gemini", color = if (geminiKey(ctx).isNotBlank()) Green else Yellow, size = 11)
             }
             OutlinedTextField(
                 value = geminiModelInput,
-                onValueChange = { geminiModelInput = it; message = null },
-                label = { Text(tr("Modelo (por defecto gemini-3.5-flash-lite)")) },
+                onValueChange = { geminiModelInput = it; aiSettingsError = null; message = null },
+                label = { Text(tr("Modelo Gemini (por defecto gemini-3.5-flash-lite)")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Spacer(Modifier.height(6.dp))
+            AiDocLink("Obtén tu clave gratis en Google AI Studio:", "https://aistudio.google.com/apikey")
+
+            Spacer(Modifier.height(10.dp))
+            Mono("OpenRouter (modelos gratuitos con visión)", color = Accent, size = 12, bold = true)
+            OutlinedTextField(
+                value = openRouterKeyInput,
+                onValueChange = { openRouterKeyInput = it; aiSettingsError = null; message = null },
+                label = { Text(tr("API key de OpenRouter")) },
+                singleLine = true,
+                visualTransformation = if (showOpenRouterKey) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { showOpenRouterKey = !showOpenRouterKey }) {
+                    Mono(if (showOpenRouterKey) "Ocultar clave" else "Mostrar clave", color = Accent, size = 11, bold = true)
+                }
+                Mono(if (openRouterKey(ctx).isNotBlank()) "Clave configurada" else "Sin clave de OpenRouter", color = if (openRouterKey(ctx).isNotBlank()) Green else Yellow, size = 11)
+            }
+            OutlinedTextField(
+                value = openRouterModelInput,
+                onValueChange = { openRouterModelInput = it; aiSettingsError = null; message = null },
+                label = { Text(tr("Modelo gratuito OpenRouter (termina en :free)")) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Mono("Modelos gratuitos de visión sugeridos (toca uno):", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 2.dp)) {
+                for (m in OPENROUTER_FREE_VISION_MODELS) {
+                    Chip(m, openRouterModelInput.trim() == m) {
+                        openRouterModelInput = m
+                        aiSettingsError = null
+                        message = null
+                    }
+                }
+            }
+            Mono("Los modelos :free de OpenRouter tienen límites (aprox. 20 peticiones/min y 50/día; 1,000/día tras comprar $10 de crédito). Los nombres cambian con frecuencia: el campo Modelo es editable y puedes consultar la colección actual. Revisa los términos de privacidad de OpenRouter; los modelos gratuitos pueden usar los datos según su política.", color = Muted, size = 10, modifier = Modifier.padding(top = 4.dp))
+            AiDocLink("Crea tu cuenta y API key en OpenRouter:", "https://openrouter.ai/keys")
+            AiDocLink("Modelos gratuitos con visión (colección OpenRouter):", "https://openrouter.ai/collections/free-models")
+            AiDocLink("Documentación / inicio rápido de OpenRouter:", "https://openrouter.ai/docs/quickstart")
+
+            if (aiSettingsError != null) {
+                Mono("✖ ${aiSettingsError}", color = Red, size = 11, modifier = Modifier.padding(top = 6.dp))
+            }
+            Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
-                    saveGeminiSettings(ctx, geminiKeyInput, geminiModelInput)
-                    geminiKeyInput = storedGeminiKey(ctx)
-                    geminiModelInput = storedGeminiModel(ctx)
-                    message = "Ajustes de IA guardados."
+                    val err = validateAiSettings(aiProvider, geminiKeyInput, geminiModelInput, openRouterKeyInput, openRouterModelInput)
+                    if (err != null) {
+                        aiSettingsError = err
+                        message = null
+                    } else {
+                        saveAiSettings(ctx, aiProvider, geminiKeyInput, geminiModelInput, openRouterKeyInput, openRouterModelInput, fallbackOpenRouter)
+                        aiProvider = storedAiProvider(ctx)
+                        geminiKeyInput = storedGeminiKey(ctx)
+                        geminiModelInput = storedGeminiModel(ctx)
+                        openRouterKeyInput = storedOpenRouterKey(ctx)
+                        openRouterModelInput = storedOpenRouterModel(ctx)
+                        fallbackOpenRouter = storedOpenRouterFallback(ctx)
+                        aiSettingsError = null
+                        message = "Ajustes de IA guardados."
+                    }
                 },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg),
             ) { Mono("Guardar ajustes de IA", color = Bg, size = 12, bold = true) }
-            Column(Modifier.padding(top = 4.dp)) {
-                Mono("Obtén tu clave gratis en Google AI Studio:", color = Muted, size = 10)
-                Text(
-                    text = "https://aistudio.google.com/apikey",
-                    color = Accent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    textDecoration = TextDecoration.Underline,
-                    modifier = Modifier
-                        .clickable { uriHandler.openUri("https://aistudio.google.com/apikey") }
-                        .padding(vertical = 2.dp),
-                )
-                Mono("Toca el enlace para abrir Google AI Studio en el navegador. Las fotos se envían solo con tu acción explícita; revisa siempre la sugerencia antes de guardar.", color = Muted, size = 10)
-            }
         }
         Panel("Grupos") {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
