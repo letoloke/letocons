@@ -34,6 +34,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum Tab {
     Resumen,
     Graficas,
+    Hojas,
     Historial,
     Medidores,
     Costos,

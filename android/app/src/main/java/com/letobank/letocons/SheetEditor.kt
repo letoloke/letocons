@@ -47,11 +47,34 @@ import androidx.compose.ui.window.DialogProperties
  * are available at the bottom / row end. Every committed edit is saved immediately.
  */
 @Composable
+fun SheetsScreen(data: AppData) {
+    SheetEditorContent(data, null, null, onClose = null, modifier = Modifier.fillMaxSize().padding(10.dp))
+}
+
+@Composable
 fun EditSheetDialog(
     data: AppData,
     initialMeterId: Long?,
     initialRegisterId: Long?,
     onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
+            SheetEditorContent(
+                data, initialMeterId, initialRegisterId, onClose = onDismiss,
+                modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SheetEditorContent(
+    data: AppData,
+    initialMeterId: Long?,
+    initialRegisterId: Long?,
+    onClose: (() -> Unit)?,
+    modifier: Modifier = Modifier,
 ) {
     val ctx = LocalContext.current
     val active = data.meters.filter { !it.archived }
@@ -70,12 +93,12 @@ fun EditSheetDialog(
     var deleting by remember { mutableStateOf<Reading?>(null) }
     val readings = remember(tick, meter?.id, reg?.id) { reg?.readings?.sortedBy { it.date } ?: emptyList() }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
-            Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(10.dp)) {
+            Column(modifier = modifier) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Mono("▦ Hoja de cálculo", color = Accent, size = 18, bold = true, modifier = Modifier.weight(1f))
-                    TextButton(onClick = onDismiss) { Mono("Cerrar ✓", color = Accent, size = 13, bold = true) }
+                    if (onClose != null) {
+                        TextButton(onClick = onClose) { Mono("Cerrar ✓", color = Accent, size = 13, bold = true) }
+                    }
                 }
                 Mono("Toca una celda para editarla. Medidor/Grupo/Serie/Registro afectan al medidor o registro actual; Fecha/Valor/Nota a esa lectura. Desliza horizontalmente para ver todas las columnas.", color = Muted, size = 11)
                 Spacer(Modifier.height(6.dp))
@@ -132,8 +155,6 @@ fun EditSheetDialog(
                     }
                 }
             }
-        }
-    }
 
     val c = cell
     val reading = c?.readingId?.let { id -> reg?.readings?.firstOrNull { it.id == id } }

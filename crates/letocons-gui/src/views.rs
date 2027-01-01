@@ -75,22 +75,24 @@ impl GuiApp {
         self.poll_sync();
         self.poll_batch(ctx);
         self.handle_dropped_photos(ctx);
-        // 1-8 switch tabs when no text field is being edited.
+        // 1-9 switch tabs when no text field is being edited.
         if !ctx.wants_keyboard_input() {
             let keys = [
                 egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4,
                 egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8,
+                egui::Key::Num9,
             ];
             for (i, key) in keys.iter().enumerate() {
                 if ctx.input(|inp| inp.key_pressed(*key)) {
                     let tab = match i {
                         0 => Tab::Resumen,
                         1 => Tab::Graficas,
-                        2 => Tab::Historial,
-                        3 => Tab::Medidores,
-                        4 => Tab::Costos,
-                        5 => Tab::Metas,
-                        6 => Tab::Fotos,
+                        2 => Tab::Hojas,
+                        3 => Tab::Historial,
+                        4 => Tab::Medidores,
+                        5 => Tab::Costos,
+                        6 => Tab::Metas,
+                        7 => Tab::Fotos,
                         _ => Tab::Ajustes,
                     };
                     self.active_tab = tab;
@@ -105,6 +107,7 @@ impl GuiApp {
             .show(ctx, |ui| match self.active_tab {
                 Tab::Resumen => self.draw_resumen(ui),
                 Tab::Graficas => self.draw_graficas(ui),
+                Tab::Hojas => self.draw_hojas(ui),
                 Tab::Historial => self.draw_historial(ui),
                 Tab::Medidores => self.draw_medidores(ui),
                 Tab::Costos => self.draw_costos(ui),
@@ -176,6 +179,7 @@ impl GuiApp {
                     let tabs = [
                         (Tab::Resumen, lang.t("Resumen", "Summary")),
                         (Tab::Graficas, lang.t("Gráficas", "Charts")),
+                        (Tab::Hojas, lang.t("Hojas", "Sheets")),
                         (Tab::Historial, lang.t("Historial", "History")),
                         (Tab::Medidores, lang.t("Medidores", "Meters")),
                         (Tab::Costos, lang.t("Costos", "Costs")),
@@ -1109,6 +1113,210 @@ impl GuiApp {
             .size(11.0)
             .color(palette.muted),
         );
+    }
+
+    // ------------------------------------------------------------ Hojas
+
+    fn draw_hojas(&mut self, ui: &mut Ui) {
+        let palette = self.palette.clone();
+        let lang = self.lang;
+        let meters = self.meters.clone();
+        if meters.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(lang.t("Aún no hay medidores.", "No meters yet.")).color(palette.muted));
+                if ui.button(lang.t("+ Nuevo medidor", "+ New meter")).clicked() {
+                    self.open_new_meter_form();
+                }
+            });
+            return;
+        }
+        let current_id = self
+            .selected_meter_id
+            .filter(|id| meters.iter().any(|m| m.id == *id))
+            .or_else(|| meters.first().map(|m| m.id));
+        let Some(meter) = meters.iter().find(|m| Some(m.id) == current_id).cloned() else { return };
+        let regs = self.registers.clone();
+        let readings = self.readings.clone();
+        let selected_reg = self.selected_register_cloned();
+        let mut meter_change: Option<i64> = None;
+        let mut reg_change: Option<i64> = None;
+        let mut edit_meter = false;
+        let mut edit_register = false;
+        let mut new_register = false;
+        let mut new_reading = false;
+        let mut edit_reading: Option<Reading> = None;
+        let mut del_reading: Option<Reading> = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(lang.t("Hojas", "Sheets")).size(20.0).strong().color(palette.accent));
+            ui.separator();
+            ui.label(lang.t("Medidor", "Meter"));
+            ComboBox::from_id_salt("sheet_meter")
+                .selected_text(&meter.name)
+                .show_ui(ui, |ui| {
+                    for m in &meters {
+                        if ui.selectable_label(m.id == meter.id, format!("{} · {}", m.name, m.kind.label())).clicked() {
+                            meter_change = Some(m.id);
+                        }
+                    }
+                });
+            if regs.len() > 1 {
+                ComboBox::from_id_salt("sheet_register")
+                    .selected_text(selected_reg.as_ref().map(|r| r.name.clone()).unwrap_or_default())
+                    .show_ui(ui, |ui| {
+                        for r in &regs {
+                            if ui.selectable_label(selected_reg.as_ref().map(|x| x.id) == Some(r.id), format!("{} · {}", r.name, role_label(r.role, lang))).clicked() {
+                                reg_change = Some(r.id);
+                            }
+                        }
+                    });
+            }
+            if ui.button(lang.t("Editar medidor", "Edit meter")).clicked() {
+                edit_meter = true;
+            }
+            if ui.button(lang.t("＋ Nueva lectura", "＋ New reading")).clicked() {
+                new_reading = true;
+            }
+            if ui.button(lang.t("＋ Nuevo registro", "＋ New register")).clicked() {
+                new_register = true;
+            }
+            if let Some(r) = &selected_reg {
+                if ui.button(lang.t("Editar registro", "Edit register")).clicked() {
+                    edit_register = true;
+                    let _ = r;
+                }
+            }
+        });
+        if let Some(id) = meter_change {
+            self.select_meter(id);
+            return;
+        }
+        if let Some(id) = reg_change {
+            self.select_register(id);
+            return;
+        }
+        ui.label(
+            RichText::new(lang.t(
+                "Hoja de cálculo: toca una celda para editarla. Las columnas de medidor/grupo/serie abren el medidor; Registro abre el registro; Fecha/Valor/Nota editan esa lectura. Cada cambio se guarda al instante.",
+                "Spreadsheet: click a cell to edit it. Meter/group/serial cells open the meter; Register opens the register; Date/Value/Note edit that reading. Every change saves immediately.",
+            ))
+            .size(11.0)
+            .color(palette.muted),
+        );
+        ui.add_space(6.0);
+        let cell = |ui: &mut Ui, text: &str, width: f32| -> bool {
+            ui.add_sized(
+                [width, 26.0],
+                egui::Button::new(RichText::new(if text.is_empty() { " " } else { text }).size(11.0).monospace())
+                    .fill(palette.panel2)
+                    .stroke(Stroke::new(0.5_f32, palette.border))
+                    .corner_radius(2.0),
+            )
+            .clicked()
+        };
+        Frame::new()
+            .fill(palette.panel)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(8)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Grid::new("sheets_grid").striped(false).num_columns(9).spacing([3.0, 3.0]).show(ui, |ui| {
+                        for h in [
+                            lang.t("Medidor", "Meter"),
+                            lang.t("Tipo", "Kind"),
+                            lang.t("Grupo", "Group"),
+                            lang.t("Serie", "Serial"),
+                            lang.t("Registro", "Register"),
+                            lang.t("Fecha", "Date"),
+                            lang.t("Valor", "Value"),
+                            lang.t("Nota", "Note"),
+                            lang.t("Acciones", "Actions"),
+                        ] {
+                            ui.label(RichText::new(h).strong().color(palette.accent));
+                        }
+                        ui.end_row();
+                        let mut sorted = readings.clone();
+                        sorted.sort_by_key(|r| r.reading_date);
+                        if sorted.is_empty() {
+                            ui.label(RichText::new(format!("{} · {}", meter.name, meter.kind.label())).size(11.0));
+                            ui.label(RichText::new(type_label(&meter.meter_type, lang)).size(11.0));
+                            ui.label(RichText::new(meter.location.clone().unwrap_or_else(|| lang.t("Sin grupo", "Ungrouped").to_string())).size(11.0));
+                            ui.label(RichText::new(meter.serial.clone().unwrap_or_else(|| "—".into())).size(11.0));
+                            ui.label(RichText::new(selected_reg.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| "—".into())).size(11.0));
+                            ui.label(RichText::new(lang.t("Sin lecturas todavía", "No readings yet")).color(palette.muted).size(11.0));
+                            ui.label("");
+                            ui.label("");
+                            if ui.small_button(lang.t("＋ Lectura", "＋ Reading")).clicked() {
+                                new_reading = true;
+                            }
+                            ui.end_row();
+                        }
+                        for r in &sorted {
+                            let group_label = meter.location.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| lang.t("Sin grupo", "Ungrouped").to_string());
+                            let type_txt = type_label(&meter.meter_type, lang);
+                            if cell(ui, &meter.name, 130.0) { edit_meter = true; }
+                            if cell(ui, &type_txt, 80.0) { edit_meter = true; }
+                            if cell(ui, &group_label, 90.0) { edit_meter = true; }
+                            if cell(ui, meter.serial.as_deref().unwrap_or("—"), 95.0) { edit_meter = true; }
+                            if cell(ui, selected_reg.as_ref().map(|x| x.name.as_str()).unwrap_or("—"), 90.0) { edit_register = true; }
+                            if cell(ui, &fmt_date(r.reading_date, lang), 95.0) { edit_reading = Some(r.clone()); }
+                            if cell(ui, &format!("{} {}", fmt_num(r.value, meter.reading_decimals.max(0) as usize), meter.kind.default_unit()), 90.0) { edit_reading = Some(r.clone()); }
+                            if cell(ui, r.note.as_deref().unwrap_or("—"), 140.0) { edit_reading = Some(r.clone()); }
+                            ui.horizontal(|ui| {
+                                if ui.small_button(lang.t("Editar", "Edit")).clicked() {
+                                    edit_reading = Some(r.clone());
+                                }
+                                if ui.small_button(lang.t("Borrar", "Delete")).clicked() {
+                                    del_reading = Some(r.clone());
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        if !self.readings.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} {}",
+                    lang.t("Filas", "Rows"),
+                    readings.len(),
+                    lang.t("lecturas (ordenadas por fecha)", "readings (sorted by date)")
+                ))
+                .size(11.0)
+                .color(palette.muted),
+            );
+        }
+        if edit_meter {
+            self.open_edit_meter_form(&meter);
+        } else if edit_register {
+            if let Some(r) = &selected_reg {
+                self.open_edit_register_form(r);
+            } else {
+                self.toast_warn("Selecciona un registro");
+            }
+        } else if new_register {
+            self.open_new_register_form();
+        } else if new_reading {
+            self.open_new_reading();
+        } else if let Some(r) = edit_reading {
+            self.open_edit_reading(&r);
+        } else if let Some(r) = del_reading {
+            self.pending_confirm = Some(ConfirmState {
+                title: lang.t("Borrar lectura", "Delete reading").into(),
+                message: format!(
+                    "{}: {} · {} {} ({})?",
+                    selected_reg.as_ref().map(|x| x.name.clone()).unwrap_or_default(),
+                    fmt_date(r.reading_date, lang),
+                    fmt_num(r.value, meter.reading_decimals.max(0) as usize),
+                    meter.kind.default_unit(),
+                    lang.t("esta acción no se puede deshacer", "this cannot be undone")
+                ),
+                action: PendingConfirm::DeleteReading(r.id),
+            });
+        }
     }
 
     // ------------------------------------------------------------ Historial

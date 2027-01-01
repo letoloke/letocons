@@ -368,16 +368,17 @@ fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickC
         }
         Box(modifier = Modifier.weight(1f)) {
             when (tab) {
-                0 -> DashboardScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction, onAdd = { addMeterId = meter?.id; editingReading = null; showAddDialog = true }, onGoPhotos = { tab = 3 })
+                0 -> DashboardScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction, onAdd = { addMeterId = meter?.id; editingReading = null; showAddDialog = true }, onGoPhotos = { tab = 4 })
                 1 -> ChartsScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction)
-                2 -> HistoryScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction, onReload = onReload, onEdit = { m, r, rd -> addMeterId = m.id; editingReading = m to (r to rd); showAddDialog = true })
-                3 -> PhotoScreen(data, meter, onSelectMeter = selectMeterAction, onReload = onReload)
-                4 -> SettingsScreen(data, onReload = onReload)
+                2 -> SheetsScreen(data)
+                3 -> HistoryScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction, onReload = onReload, onEdit = { m, r, rd -> addMeterId = m.id; editingReading = m to (r to rd); showAddDialog = true })
+                4 -> PhotoScreen(data, meter, onSelectMeter = selectMeterAction, onReload = onReload)
+                5 -> SettingsScreen(data, onReload = onReload)
             }
         }
         // Bottom navigation.
         Row(modifier = Modifier.fillMaxWidth().background(SurfaceCol).border(1.dp, BorderC).padding(vertical = 6.dp).navigationBarsPadding()) {
-            val tabs = listOf("▰" to "Inicio", "⠿" to "Gráficas", "☰" to "Historial", "◉" to "Foto", "⚙" to "Ajustes")
+            val tabs = listOf("▰" to "Inicio", "⠿" to "Gráficas", "▦" to "Hojas", "☰" to "Historial", "◉" to "Foto", "⚙" to "Ajustes")
             for ((i, t) in tabs.withIndex()) {
                 val active = tab == i
                 Column(
