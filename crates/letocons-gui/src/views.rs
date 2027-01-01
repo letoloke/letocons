@@ -490,15 +490,47 @@ impl GuiApp {
             .show(ui, |ui| {
                 ui.label(RichText::new(lang.t("Alertas y metas", "Alerts and targets")).strong().color(palette.accent));
                 let mut lines = 0usize;
-                let days_missing = last.as_ref().map(|r| (today - r.reading_date).num_days()).unwrap_or(999);
-                if readings.is_empty() || days_missing >= 2 {
+                let missing_dates: Vec<NaiveDate> = match last.as_ref().map(|r| r.reading_date) {
+                    Some(d) if d < today => {
+                        let mut v = Vec::new();
+                        let mut x = d + Duration::days(1);
+                        while x <= today {
+                            v.push(x);
+                            x += Duration::days(1);
+                        }
+                        v
+                    }
+                    _ => Vec::new(),
+                };
+                if readings.is_empty() {
                     lines += 1;
-                    let msg = if readings.is_empty() {
-                        lang.t("Sin lecturas para este registro.", "No readings for this register.").to_string()
+                    ui.label(RichText::new(format!("! {}", lang.t("Sin lecturas para este registro.", "No readings for this register."))).color(palette.warn));
+                } else if !missing_dates.is_empty() {
+                    lines += 1;
+                    let heading = if lang == Lang::En {
+                        format!("Missing {} reading date(s) in {}:", missing_dates.len(), reg.name)
                     } else {
-                        format!("{} {} {}", lang.t("Faltan", "Missing"), days_missing, lang.t("día(s) de lectura en", "reading day(s) in"))
+                        format!("Faltan {} fecha(s) de lectura en {}:", missing_dates.len(), reg.name)
                     };
-                    ui.label(RichText::new(format!("! {}", msg)).color(palette.warn));
+                    ui.label(RichText::new(heading).strong().color(palette.warn));
+                    let shown = missing_dates.len().min(31);
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, d) in missing_dates.iter().take(shown).enumerate() {
+                            ui.label(RichText::new(format!("{}. {}", i + 1, fmt_date(*d, lang))).size(12.0).color(palette.warn));
+                        }
+                    });
+                    if missing_dates.len() > shown {
+                        let rest = missing_dates.len() - shown;
+                        ui.label(
+                            RichText::new(if lang == Lang::En {
+                                format!("+ {} more missing date(s) (total {})", rest, missing_dates.len())
+                            } else {
+                                format!("+ {} fecha(s) más sin lectura (total {})", rest, missing_dates.len())
+                            })
+                            .size(11.0)
+                            .color(palette.muted),
+                        );
+                    }
                 }
                 for a in detect_anomalies(&pts, AnomalyOptions::default()).into_iter().rev().take(2) {
                     lines += 1;

@@ -388,7 +388,17 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
     val readings = reg?.readings ?: emptyList()
     val last = readings.maxByOrNull { it.date }
     val lastDate = last?.let { parseDateLoose(it.date) }
-    val daysMissing = lastDate?.let { ChronoUnit.DAYS.between(it, today).coerceAtLeast(0L).toInt() }
+    val missingDates = remember(lastDate, today) {
+        val out = ArrayList<LocalDate>()
+        if (lastDate != null && lastDate.isBefore(today)) {
+            var d = lastDate.plusDays(1)
+            while (!d.isAfter(today)) {
+                out.add(d)
+                d = d.plusDays(1)
+            }
+        }
+        out
+    }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
         MeterChips(active.filter { it.kind == meter.kind }, groupsFor(data, meter.kind), meter.id, onSelectMeter)
@@ -402,15 +412,14 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
             )
             val status = when {
                 last == null -> "⚠ Sin lecturas: pulsa 'Registrar lectura' o 'Foto' para empezar."
-                daysMissing != null && daysMissing >= 2 -> "⚠ Faltan $daysMissing día(s) de lectura."
-                daysMissing == 0 -> "✓ Lectura de hoy registrada."
-                else -> "✓ Lectura al día."
+                missingDates.isNotEmpty() -> "⚠ Faltan ${missingDates.size} fecha(s) de lectura."
+                else -> "✓ Lectura de hoy registrada."
             }
-            Mono(status, color = if (last == null || (daysMissing ?: 0) >= 2) Yellow else Green, size = 12, bold = true, modifier = Modifier.padding(top = 3.dp))
+            Mono(status, color = if (last == null || missingDates.isNotEmpty()) Yellow else Green, size = 12, bold = true, modifier = Modifier.padding(top = 3.dp))
         }
         Row(modifier = Modifier.fillMaxWidth()) {
             Button(onClick = onAdd, modifier = Modifier.weight(1f).padding(end = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("＋ Lectura", color = Bg, size = 12, bold = true) }
-            Button(onClick = onGoPhotos, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("◉ Foto + OCR", color = Fg, size = 12, bold = true) }
+            Button(onClick = onGoPhotos, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("◉ Foto IA", color = Fg, size = 12, bold = true) }
         }
         Spacer(Modifier.height(10.dp))
 
@@ -463,9 +472,19 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
         // Alerts and targets.
         Panel("Alertas y metas") {
             var any = false
-            if (last == null || (daysMissing ?: 0) >= 2) {
+            if (last == null) {
                 any = true
-                Mono(if (last == null) "⚠ Sin lecturas para este registro." else "⚠ Faltan $daysMissing día(s) de lectura en ${reg?.name ?: "el registro"}.", color = Yellow, size = 12)
+                Mono("⚠ Sin lecturas para este registro.", color = Yellow, size = 12)
+            } else if (missingDates.isNotEmpty()) {
+                any = true
+                Mono("⚠ Faltan ${missingDates.size} fecha(s) de lectura en ${reg?.name ?: "el registro"}:", color = Yellow, size = 12, bold = true)
+                val shown = missingDates.take(31)
+                for ((i, d) in shown.withIndex()) {
+                    Mono("  ${i + 1}. ${fmtDateEs(d)}", color = Yellow, size = 11)
+                }
+                if (missingDates.size > shown.size) {
+                    Mono("  … y ${missingDates.size - shown.size} fecha(s) más (total ${missingDates.size})", color = Muted, size = 11)
+                }
             }
             for (a in detectAnomalies(points).takeLast(2).reversed()) {
                 any = true
