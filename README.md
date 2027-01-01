@@ -263,7 +263,7 @@ On branch `allia`, `letocons-gui` and Android do not use `letocons-ocr` or ML Ki
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.6.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.6.2.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -308,7 +308,7 @@ While the desktop app is running (`letocons-gui` or the TUI), it also serves a s
 
 - **Desktop GUI:** **Ajustes → Sincronización LAN con Android** shows the server URL, token, pairing link (`letocons://connect?url=...&token=...`) with copy buttons and a **scannable QR code** of that pairing link; enable/disable and change the port there. QR rendering uses the `qrencode` command (package `qrencode`); if it is missing the link/URL/token still work.
 - **Desktop TUI:** **9 Ajustes** shows the same URL, token and pairing link; press **`y`** to toggle the server.
-- **Android:** **Ajustes → Sincronización LAN con el escritorio**. Tap **Escanear QR** and point the camera at the desktop QR code to pair instantly; or paste the pairing link with **Usar enlace** (the app also handles `letocons://connect?...` deep links), or type the URL + token manually. **Probar** checks `/api/ping`; **Sincronizar ahora** pushes the phone bundle to the desktop and pulls the merged desktop bundle back. With automatic sync enabled, the app does the same every 30 seconds while open (and on launch).
+- **Android:** **Ajustes → Sincronización LAN con el escritorio**. Tap **Escanear QR** (the scanner is forced to portrait/vertical mode) and point the camera at the desktop QR code to pair instantly; or paste the pairing link with **Usar enlace** (the app also handles `letocons://connect?...` deep links), or type the URL + token manually. **Probar** checks `/api/ping`; **Sincronizar ahora** pushes the phone bundle to the desktop and pulls the merged desktop bundle back. With automatic sync enabled, the app does the same every 30 seconds while open (and on launch).
 - **Merge rules** are exactly the bundle rules below: meters match by serial/name, registers by name, readings by (register, date) with newer `updated_at` winning, tariffs when newer; nothing is deleted and audit photos stay on each device.
 - **Protocol:** `GET /api/ping`, `GET /api/export` (`.letocons.zip`), `POST /api/import` (`.letocons.zip`), all requiring `X-Sync-Token: <token>` (or `Authorization: Bearer <token>`). Plain HTTP without TLS — use only on a trusted local network; no cloud or Tailscale hop is used.
 

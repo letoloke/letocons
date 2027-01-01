@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Only used for optional, user-triggered Gemini photo analysis; the app works offline otherwise. -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -42,6 +43,12 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/letocons_widget_info" />
         </receiver>
+
+        <!-- Force the embedded QR scanner to stay in portrait/vertical mode. -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="portrait"
+            tools:replace="android:screenOrientation" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

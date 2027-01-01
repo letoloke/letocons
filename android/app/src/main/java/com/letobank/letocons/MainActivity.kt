@@ -2127,7 +2127,7 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                         .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                         .setPrompt(tr("Escanea el QR de Ajustes → Sincronización LAN en letocons"))
                         .setBeepEnabled(false)
-                        .setOrientationLocked(false)
+                        .setOrientationLocked(true)
                     qrSyncScanner.launch(opts)
                 }, modifier = Modifier.padding(end = 6.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) {
                     Mono("Escanear QR", color = Bg, size = 11, bold = true)
