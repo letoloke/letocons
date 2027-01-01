@@ -10,6 +10,7 @@ use letocons_core::exchange::*;
 use letocons_core::model::*;
 use letocons_core::seed;
 use letocons_core::serial::*;
+use letocons_core::sync::SyncServer;
 use letocons_core::tariff::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::path::{Path, PathBuf};
@@ -423,6 +424,9 @@ pub struct App {
     pub meter_hits: Vec<(u16, u16, u16, i64)>,
     /// Clickable group rows in the meter tree: (row, x0, x1, kind, group name; None = ungrouped).
     pub group_hits: Vec<(u16, u16, u16, MeterKind, Option<String>)>,
+    /// LAN sync server for the Android companion.
+    pub sync_server: Option<SyncServer>,
+    pub sync_generation: u64,
 }
 
 impl App {
@@ -473,6 +477,8 @@ impl App {
             tab_hits: Vec::new(),
             meter_hits: Vec::new(),
             group_hits: Vec::new(),
+            sync_server: None,
+            sync_generation: 0,
         };
         crate::i18n::set_language(&app.config.language);
         let seeded_now = if app.db.list_meters(true)?.is_empty() && !seed::is_seeded(&app.db) {
@@ -509,7 +515,52 @@ impl App {
             app.toast("Datos de demostración cargados: 4 medidores", ToastKind::Ok);
         }
         app.notify_pending();
+        app.start_sync_server(false);
         Ok(app)
+    }
+
+    pub fn start_sync_server(&mut self, announce: bool) -> bool {
+        self.sync_server = None;
+        self.sync_generation = 0;
+        if !self.config.sync_enabled {
+            return false;
+        }
+        match SyncServer::start(
+            &self.paths.db_path,
+            &self.paths.data_dir,
+            self.config.sync_port,
+            &self.config.sync_token,
+        ) {
+            Ok(server) => {
+                let msg = format!("Sync LAN activo: {}", server.url());
+                self.sync_server = Some(server);
+                if announce {
+                    self.toast(msg, ToastKind::Ok);
+                }
+                true
+            }
+            Err(e) => {
+                if announce {
+                    self.toast(format!("No se pudo iniciar Sync LAN: {e}"), ToastKind::Err);
+                }
+                false
+            }
+        }
+    }
+
+    pub fn set_sync_enabled(&mut self, enabled: bool) {
+        self.config.sync_enabled = enabled;
+        let _ = save_config(&self.paths.config_path, &self.config);
+        if enabled {
+            if !self.start_sync_server(true) {
+                self.config.sync_enabled = false;
+                let _ = save_config(&self.paths.config_path, &self.config);
+            }
+        } else {
+            self.sync_server = None;
+            self.sync_generation = 0;
+            self.toast("Sync LAN desactivado", ToastKind::Info);
+        }
     }
 
     pub fn theme(&self) -> &Theme {
@@ -1096,6 +1147,17 @@ impl App {
             self.today = now_today;
             self.notify_pending();
         }
+        let remote_gen = self.sync_server.as_ref().map(|s| s.generation()).unwrap_or(self.sync_generation);
+        if remote_gen != self.sync_generation {
+            self.sync_generation = remote_gen;
+            if let Some(id) = self.selected_meter_id {
+                if let Ok(Some(m)) = self.db.get_meter(id) {
+                    self.sync_group_context(&m);
+                }
+            }
+            let _ = self.backup_db();
+            self.toast("Datos sincronizados desde Android", ToastKind::Ok);
+        }
         if let Some(t) = &self.toast {
             if t.at.elapsed() > StdDuration::from_secs(6) {
                 self.toast = None;
@@ -1342,6 +1404,10 @@ impl App {
                 _ => {}
             },
             Screen::Settings => match key.code {
+                KeyCode::Char('y') => {
+                    let enabled = !self.config.sync_enabled;
+                    self.set_sync_enabled(enabled);
+                }
                 KeyCode::Char('l') => self.toggle_language(),
                 KeyCode::Char('d') => self.toggle_daily_backup(),
                 KeyCode::Char('g') => {

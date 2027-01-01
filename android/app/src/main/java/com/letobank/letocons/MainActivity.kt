@@ -56,6 +56,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -289,6 +291,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW && intent.data?.scheme?.equals("letocons", ignoreCase = true) == true) {
+            parseSyncPairingLink(intent.dataString.orEmpty())?.let { (url, token) ->
+                saveSyncSettings(applicationContext, url, token, storedSyncAuto(applicationContext))
+            }
+        }
         if (intent?.action == ACTION_QUICK_READING || intent?.getBooleanExtra("open_add_reading", false) == true) {
             val id = intent.getLongExtra("meter_id", -1L)
             quickMeterId = if (id > 0) id else null
@@ -326,6 +333,18 @@ fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickC
     val activeGroup = selectedGroup?.takeIf { g -> meter != null && activeMeters.any { it.kind == meter.kind && groupName(it).equals(g, ignoreCase = true) } }
     val selectMeterAction: (Long) -> Unit = { id -> selectedGroup = null; selectedMeterId = id }
     val selectGroupAction: (String) -> Unit = { g -> selectedGroup = g }
+
+    // Optional automatic LAN sync with the desktop app (push phone changes, pull desktop changes).
+    val latestData by rememberUpdatedState(data)
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (storedSyncAuto(ctx) && syncConfigured(ctx)) {
+                val res = withContext(Dispatchers.IO) { runCatching { syncWithDesktop(ctx, latestData) } }
+                if (res.isSuccess) onReload()
+            }
+            delay(30_000)
+        }
+    }
 
     var showAddDialog by remember { mutableStateOf(false) }
     var addMeterId by remember { mutableStateOf<Long?>(null) }
@@ -2012,6 +2031,14 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var showOpenRouterKey by remember { mutableStateOf(false) }
     var fallbackOpenRouter by remember { mutableStateOf(storedOpenRouterFallback(ctx)) }
     var aiSettingsError by remember { mutableStateOf<String?>(null) }
+    var syncUrlInput by remember { mutableStateOf(storedSyncUrl(ctx)) }
+    var syncTokenInput by remember { mutableStateOf(storedSyncToken(ctx)) }
+    var syncLinkInput by remember { mutableStateOf("") }
+    var syncAuto by remember { mutableStateOf(storedSyncAuto(ctx)) }
+    var syncBusy by remember { mutableStateOf(false) }
+    var syncPanelMessage by remember { mutableStateOf(storedSyncLastStatus(ctx)) }
+    var syncPanelTime by remember { mutableStateOf(storedSyncLastTime(ctx)) }
+    val syncScope = rememberCoroutineScope()
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -2065,6 +2092,138 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg),
         ) { Mono("Exportar y enviar por LocalSend", color = Bg, size = 12, bold = true) }
         if (message != null) Panel("Aviso") { Mono(message ?: "", color = Green, size = 12) }
+        Panel("Sincronización LAN con el escritorio") {
+            Mono(
+                "Sincroniza sin LocalSend ni nube mientras letocons esté abierto en la computadora: ambos dispositivos deben estar en la misma red. El teléfono sube sus lecturas y descarga los cambios del escritorio (mismo formato .letocons.zip). En el escritorio: Ajustes → Sincronización LAN → copia el enlace o la URL y el token. HTTP sin TLS: úsalo solo en una red de confianza.",
+                color = Muted, size = 11,
+            )
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = syncLinkInput,
+                onValueChange = { syncLinkInput = it; syncPanelMessage = storedSyncLastStatus(ctx) },
+                label = { Text(tr("Enlace de emparejamiento (letocons://connect?...)")) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                OutlinedButton(onClick = {
+                    val pair = parseSyncPairingLink(syncLinkInput)
+                    if (pair == null) {
+                        syncPanelMessage = "Enlace no válido. Pega el enlace letocons://connect?... copiado del escritorio."
+                    } else {
+                        syncUrlInput = pair.first
+                        syncTokenInput = pair.second
+                        val server = pair.first
+                        val tok = pair.second
+                        syncLinkInput = ""
+                        saveSyncSettings(ctx, server, tok, syncAuto)
+                        syncPanelMessage = "Enlace cargado y guardado: $server"
+                    }
+                }, modifier = Modifier.padding(end = 6.dp)) { Mono("Usar enlace", color = Fg, size = 11) }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = syncUrlInput,
+                onValueChange = { syncUrlInput = it; syncPanelMessage = storedSyncLastStatus(ctx) },
+                label = { Text(tr("Servidor (http://IP:8788)")) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = syncTokenInput,
+                onValueChange = { syncTokenInput = it; syncPanelMessage = storedSyncLastStatus(ctx) },
+                label = { Text(tr("Token de sincronización")) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                Chip("Sincronización automática (cada 30 s)", syncAuto) {
+                    syncAuto = !syncAuto
+                    saveSyncAuto(ctx, syncAuto)
+                    syncPanelMessage = if (syncAuto) "Sincronización automática activada." else "Sincronización automática desactivada."
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                OutlinedButton(onClick = {
+                    val pair = parseSyncPairingLink(syncUrlInput)
+                    val rawUrl = pair?.first ?: syncUrlInput
+                    val rawToken = pair?.second ?: syncTokenInput
+                    val url = normalizeSyncUrl(rawUrl)
+                    val tok = rawToken.trim()
+                    if (url.isBlank() || tok.isBlank()) {
+                        syncPanelMessage = "Indica el servidor y el token de sincronización."
+                    } else {
+                        syncUrlInput = url
+                        syncTokenInput = tok
+                        saveSyncSettings(ctx, url, tok, syncAuto)
+                        syncPanelMessage = "Ajustes de sincronización guardados."
+                        message = syncPanelMessage
+                    }
+                }, modifier = Modifier.padding(end = 6.dp)) { Mono("Guardar", color = Fg, size = 11) }
+                OutlinedButton(onClick = {
+                    val pair = parseSyncPairingLink(syncUrlInput)
+                    val url = normalizeSyncUrl(pair?.first ?: syncUrlInput)
+                    val tok = pair?.second ?: syncTokenInput.trim()
+                    if (url.isBlank() || tok.isBlank()) {
+                        syncPanelMessage = "Indica el servidor y el token antes de probar."
+                    } else {
+                        syncBusy = true
+                        syncPanelMessage = "Probando conexión…"
+                        syncScope.launch {
+                            val res = withContext(Dispatchers.IO) { runCatching { pingSyncServer(url, tok) } }
+                            syncBusy = false
+                            syncPanelMessage = if (res.isSuccess) {
+                                "Conexión correcta · letocons ${res.getOrNull()}"
+                            } else {
+                                "Error: ${res.exceptionOrNull()?.message ?: "sin conexión"}"
+                            }
+                        }
+                    }
+                }, enabled = !syncBusy, modifier = Modifier.padding(end = 6.dp)) { Mono("Probar", color = Fg, size = 11) }
+                Button(onClick = {
+                    val pair = parseSyncPairingLink(syncUrlInput)
+                    val url = normalizeSyncUrl(pair?.first ?: syncUrlInput)
+                    val tok = pair?.second ?: syncTokenInput.trim()
+                    if (url.isBlank() || tok.isBlank()) {
+                        syncPanelMessage = "Indica el servidor y el token de sincronización."
+                    } else {
+                        syncUrlInput = url
+                        syncTokenInput = tok
+                        saveSyncSettings(ctx, url, tok, syncAuto)
+                        syncBusy = true
+                        syncPanelMessage = "Sincronizando…"
+                        syncScope.launch {
+                            val res = withContext(Dispatchers.IO) { runCatching { syncWithDesktop(ctx, data) } }
+                            syncBusy = false
+                            if (res.isSuccess) {
+                                val r = res.getOrThrow()
+                                onReload()
+                                syncPanelMessage = r.message
+                                message = r.message
+                            } else {
+                                val err = res.exceptionOrNull()?.message ?: "sin conexión"
+                                syncPanelMessage = "Error: $err"
+                                message = "Error de sincronización: $err"
+                            }
+                            syncPanelTime = storedSyncLastTime(ctx)
+                        }
+                    }
+                }, enabled = !syncBusy, colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) {
+                    Mono(if (syncBusy) "Sincronizando…" else "Sincronizar ahora", color = Bg, size = 11, bold = true)
+                }
+            }
+            if (syncPanelMessage.isNotBlank()) {
+                Mono(
+                    syncPanelMessage,
+                    color = if (syncPanelMessage.startsWith("Error")) Red else if (syncPanelMessage.startsWith("Sincronizado")) Green else Muted,
+                    size = 11,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            if (syncPanelTime.isNotBlank()) {
+                Mono("Última sincronización: $syncPanelTime", color = Muted, size = 10, modifier = Modifier.padding(top = 2.dp))
+            }
+        }
         Panel("Idioma") {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 Chip("Español", currentLang == "es") {

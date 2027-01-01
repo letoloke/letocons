@@ -9,6 +9,7 @@ pub mod exchange;
 pub mod model;
 pub mod seed;
 pub mod serial;
+pub mod sync;
 pub mod tariff;
 
 pub use analysis::*;
@@ -18,6 +19,7 @@ pub use exchange::*;
 pub use model::*;
 pub use seed::*;
 pub use serial::*;
+pub use sync::*;
 pub use tariff::*;
 
 /// Default data directory: `$XDG_DATA_HOME/letocons` (usually `~/.local/share/letocons`).

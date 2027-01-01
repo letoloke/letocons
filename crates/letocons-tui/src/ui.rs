@@ -619,7 +619,7 @@ impl App {
                     " Pulsa Enter para enfocar el campo de archivo · 1-9/Tab cambiar sección · Esc Resumen · ? ayuda · q salir".into()
                 }
             }
-            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · d respaldo diario · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete".into(),
+            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · d respaldo diario · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete · y sync LAN".into(),
         }
     }
 
@@ -2161,7 +2161,7 @@ impl App {
         let m_count = self.meters().len();
         let r_count = self.db.list_all_readings().unwrap_or_default().len();
         let p_count = self.db.list_photos().unwrap_or_default().len();
-        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(13), Constraint::Min(8)]).split(i);
+        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(17), Constraint::Min(8)]).split(i);
         let kv = |k: &str, v: String| -> Line<'static> {
             Line::from(vec![Span::styled(format!("  {:<26}", k), fg(&t, t.muted)), Span::styled(v, fg(&t, t.fg))])
         };
@@ -2183,8 +2183,12 @@ impl App {
             kv("Avisos de escritorio", format!("{}  (t cambia)  ·  faltantes, metas y saltos anómalos", if self.config.notifications { "activados" } else { "desactivados" })),
             kv("Idioma", format!("{}  (l cambia: Español / English)", crate::i18n::language_display())),
             kv("Retención de fotos", format!("90 días · purgar ahora con p  ({} en archivo)", p_count)),
+            kv("Sync LAN Android", format!("{}  (y cambia · puerto {} en config.toml)", if self.sync_server.is_some() { "activado" } else { "desactivado" }, self.config.sync_port)),
+            kv("  Servidor", self.sync_server.as_ref().map(|s| s.url().to_string()).unwrap_or_else(|| letocons_core::sync::sync_url(self.config.sync_port))),
+            kv("  Token", self.config.sync_token.clone()),
+            kv("  Emparejar Android", self.sync_server.as_ref().map(|s| s.pairing_uri()).unwrap_or_else(|| letocons_core::sync::pairing_uri(&letocons_core::sync::sync_url(self.config.sync_port), &self.config.sync_token))),
         ];
-        frame.render_widget(Paragraph::new(tr_text(Text::from(info))).style(Style::default().bg(t.bg)), rows[0]);
+        frame.render_widget(Paragraph::new(tr_text(Text::from(info))).style(Style::default().bg(t.bg)).wrap(Wrap { trim: true }), rows[0]);
         let actions = vec![
             Line::from(Span::styled("Acciones e intercambio", bold(&t, t.accent))),
             Line::from(Span::styled("  c  Crear un respaldo ahora (snapshot SQLite + fotos nuevas)", fg(&t, t.fg))),
@@ -2192,6 +2196,7 @@ impl App {
             Line::from(Span::styled("  e  Exportar todas las lecturas a CSV", fg(&t, t.fg))),
             Line::from(Span::styled("  z  Exportar paquete .letocons.zip para Android (medidores, lecturas, tarifas, metas, fotos)", fg(&t, t.fg))),
             Line::from(Span::styled("  i  Importar paquete .letocons.zip desde Android (previsualiza antes de aplicar)", fg(&t, t.fg))),
+            Line::from(Span::styled("  y  Activar/desactivar Sync LAN (la app Android se sincroniza por la red local sin LocalSend)", fg(&t, t.fg))),
             Line::from(Span::styled("  p  Purgar fotos con más de 90 días (las lecturas se conservan)", fg(&t, t.fg))),
             Line::from(Span::styled("", fg(&t, t.muted))),
             Line::from(Span::styled("Cada cambio confirmado crea un snapshot en la carpeta de respaldo; las fotos nuevas se copian una vez y se purgan también a los 90 días.", fg(&t, t.muted))),

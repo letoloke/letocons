@@ -56,6 +56,7 @@ fn paint_dot(ui: &mut Ui, color: Color32, size: f32) {
 impl GuiApp {
     pub fn ui(&mut self, ctx: &Context) {
         self.last_ctx = Some(ctx.clone());
+        self.poll_sync();
         self.poll_batch(ctx);
         self.handle_dropped_photos(ctx);
         // 1-8 switch tabs when no text field is being edited.
@@ -1855,6 +1856,85 @@ impl GuiApp {
                             });
                         }
                     });
+                });
+            ui.add_space(8.0);
+            // LAN sync with the Android app.
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(8)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(lang.t("Sincronización LAN con Android", "LAN sync with Android")).strong().color(palette.accent));
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Mientras letocons esté abierto, la app Android puede sincronizar directamente por la red local (sin LocalSend ni nube). Ambos dispositivos deben estar en la misma red. HTTP sin TLS: úsalo solo en una red de confianza.",
+                            "While letocons is running, the Android app can sync directly over the local network (no LocalSend or cloud). Both devices must be on the same network. Plain HTTP without TLS: use on a trusted network only.",
+                        ))
+                        .size(11.0)
+                        .color(palette.muted),
+                    );
+                    let mut enabled = self.config.sync_enabled;
+                    if ui.checkbox(&mut enabled, lang.t("Activar servidor de sincronización LAN", "Enable LAN sync server")).changed() {
+                        self.set_sync_enabled(enabled);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(lang.t("Puerto", "Port"));
+                        ui.add(egui::TextEdit::singleline(&mut self.sync_port_input).desired_width(70.0));
+                        if ui.button(lang.t("Aplicar / reiniciar", "Apply / restart")).clicked() {
+                            self.save_sync_port();
+                        }
+                        ui.label(
+                            RichText::new(if self.sync_server.is_some() {
+                                lang.t("● Activo", "● Running")
+                            } else if self.config.sync_enabled {
+                                lang.t("✖ No activo", "✖ Not running")
+                            } else {
+                                lang.t("○ Desactivado", "○ Disabled")
+                            })
+                            .color(if self.sync_server.is_some() { palette.ok } else { palette.warn }),
+                        );
+                    });
+                    let running_url = self.sync_server.as_ref().map(|s| s.url().to_string());
+                    let url = running_url.clone().unwrap_or_else(|| letocons_core::sync::sync_url(self.config.sync_port));
+                    let token = self.sync_server.as_ref().map(|s| s.token().to_string()).unwrap_or_else(|| self.config.sync_token.clone());
+                    let pairing = letocons_core::sync::pairing_uri(&url, &token);
+                    egui::Grid::new("sync_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        ui.label(RichText::new(lang.t("Servidor", "Server")).color(palette.muted));
+                        ui.label(RichText::new(&url).monospace().color(palette.fg));
+                        ui.end_row();
+                        ui.label(RichText::new("Token").color(palette.muted));
+                        ui.label(RichText::new(&token).monospace().color(palette.fg));
+                        ui.end_row();
+                        ui.label(RichText::new(lang.t("Enlace", "Pairing link")).color(palette.muted));
+                        ui.label(RichText::new(&pairing).monospace().size(10.0).color(palette.muted));
+                        ui.end_row();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(lang.t("Copiar URL", "Copy URL")).clicked() {
+                            ui.ctx().copy_text(url.clone());
+                            self.toast_ok("URL copiada");
+                        }
+                        if ui.button(lang.t("Copiar token", "Copy token")).clicked() {
+                            ui.ctx().copy_text(token.clone());
+                            self.toast_ok("Token copiado");
+                        }
+                        if ui.button(lang.t("Copiar enlace de emparejamiento", "Copy pairing link")).clicked() {
+                            ui.ctx().copy_text(pairing.clone());
+                            self.toast_ok("Enlace de emparejamiento copiado");
+                        }
+                    });
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Android: Ajustes → Sincronización LAN → pega el enlace (o URL y token) → Sincronizar ahora. La sincronización combina ambos lados: sube las lecturas del teléfono y descarga las del escritorio.",
+                            "Android: Settings → LAN sync → paste the pairing link (or URL and token) → Sync now. Sync merges both sides: uploads phone readings and downloads desktop changes.",
+                        ))
+                        .size(11.0)
+                        .color(palette.muted),
+                    );
+                    if let Some(msg) = &self.sync_message {
+                        ui.label(RichText::new(msg).size(11.0).color(if self.sync_server.is_some() { palette.ok } else { palette.warn }));
+                    }
                 });
             ui.add_space(8.0);
             // Import/export.

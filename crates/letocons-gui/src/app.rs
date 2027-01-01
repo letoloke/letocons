@@ -22,6 +22,7 @@ use letocons_core::exchange::{
 use letocons_core::model::*;
 use letocons_core::seed;
 use letocons_core::serial::{match_serial_text, suggest_serial_from_text, SerialMatchResult};
+use letocons_core::sync::SyncServer;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -223,6 +224,11 @@ pub struct GuiApp {
     pub gemini_key_input: String,
     pub gemini_model_input: String,
     pub gemini_show_key: bool,
+    // LAN sync server (Android companion)
+    pub sync_server: Option<SyncServer>,
+    pub sync_generation: u64,
+    pub sync_message: Option<String>,
+    pub sync_port_input: String,
 }
 
 impl GuiApp {
@@ -241,6 +247,7 @@ impl GuiApp {
             .as_deref()
             .map(ai::normalize_model)
             .unwrap_or_else(|| ai::DEFAULT_MODEL.to_string());
+        let config_port_text_before_move = config.sync_port.to_string();
         let mut app = Self {
             db,
             paths,
@@ -281,6 +288,10 @@ impl GuiApp {
             gemini_key_input,
             gemini_model_input,
             gemini_show_key: false,
+            sync_server: None,
+            sync_generation: 0,
+            sync_message: None,
+            sync_port_input: config_port_text_before_move,
         };
         let seeded_now = if app.db.list_meters(true)?.is_empty() && !seed::is_seeded(&app.db) {
             seed::seed_meters(&app.db)? > 0
@@ -301,6 +312,7 @@ impl GuiApp {
         if seeded_now {
             app.toast_ok("Datos iniciales cargados");
         }
+        app.start_sync_server(false);
         if !initial_photos.is_empty() {
             app.active_tab = Tab::Fotos;
             let ctx = cc.egui_ctx.clone();
@@ -323,6 +335,102 @@ impl GuiApp {
     }
     pub fn active_toast(&self) -> Option<&Toast> {
         self.toast.as_ref().filter(|t| t.at.elapsed() < StdDuration::from_secs(7))
+    }
+
+    // ------------------------------------------------------------ LAN sync
+
+    pub fn start_sync_server(&mut self, announce: bool) {
+        self.sync_server = None;
+        self.sync_generation = 0;
+        if !self.config.sync_enabled {
+            self.sync_message = Some("Sincronización LAN desactivada.".to_string());
+            return;
+        }
+        match SyncServer::start(
+            &self.paths.db_path,
+            &self.paths.data_dir,
+            self.config.sync_port,
+            &self.config.sync_token,
+        ) {
+            Ok(server) => {
+                let msg = format!(
+                    "Sincronización LAN activa en {} · token {}",
+                    server.url(),
+                    server.token()
+                );
+                self.sync_server = Some(server);
+                self.sync_message = Some(msg.clone());
+                if announce {
+                    self.toast_ok(msg);
+                }
+            }
+            Err(e) => {
+                let msg = format!(
+                    "No se pudo iniciar la sincronización LAN en el puerto {}: {e}",
+                    self.config.sync_port
+                );
+                self.sync_server = None;
+                self.sync_message = Some(msg.clone());
+                if announce {
+                    self.toast_err(msg);
+                }
+            }
+        }
+    }
+
+    pub fn set_sync_enabled(&mut self, enabled: bool) {
+        self.config.sync_enabled = enabled;
+        if let Err(e) = save_config(&self.paths.config_path, &self.config) {
+            self.toast_err(format!("No se pudo guardar la configuración: {e}"));
+            return;
+        }
+        if enabled {
+            self.start_sync_server(true);
+        } else {
+            self.sync_server = None;
+            self.sync_generation = 0;
+            self.sync_message = Some("Sincronización LAN desactivada.".to_string());
+            self.toast("Sincronización LAN desactivada", ToastKind::Info);
+        }
+    }
+
+    pub fn save_sync_port(&mut self) {
+        match self.sync_port_input.trim().parse::<u16>() {
+            Ok(p) if p > 0 => {
+                self.config.sync_port = p;
+                if let Err(e) = save_config(&self.paths.config_path, &self.config) {
+                    self.toast_err(format!("No se pudo guardar la configuración: {e}"));
+                    return;
+                }
+                self.start_sync_server(true);
+            }
+            _ => {
+                self.sync_port_input = self.config.sync_port.to_string();
+                self.toast_err("Puerto inválido (usa 1–65535)");
+            }
+        }
+    }
+
+    pub fn poll_sync(&mut self) {
+        let gen = match &self.sync_server {
+            Some(s) => s.generation(),
+            None => return,
+        };
+        if gen == self.sync_generation {
+            return;
+        }
+        self.sync_generation = gen;
+        match self.reload() {
+            Ok(()) => {
+                self.backup_after_change();
+                self.sync_message = Some(format!(
+                    "Datos recibidos desde Android ({} sincronización(es)).",
+                    gen
+                ));
+                self.toast_ok("Datos sincronizados desde Android");
+            }
+            Err(e) => self.toast_err(format!("No se pudo recargar tras sincronizar: {e}")),
+        }
     }
 
     // ------------------------------------------------------------ loading

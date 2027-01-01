@@ -29,7 +29,7 @@ The repository ships with **neutral demonstration data** only: four made-up mete
 | Android app (AI photo reading) | Kotlin + Jetpack Compose + Gemini / OpenRouter free vision AI photo reading with provider selector + fallback (no local ML Kit OCR on branch allia); release APK attached to GitHub Releases; seeded, navigation, quick-reading intent and bundle round-trip smoke-tested on an emulator |
 | Daily reminder | `letocons remind` + `systemd --user` timer (`contrib/systemd/`) |
 | Hyprland | Live Omarchy theme following, `notify-send` alerts, floating/blur/opacity window rule and `SUPER + ALT + L` binding (`contrib/hypr/`) |
-| Server / Tailscale / live sync | **Out of scope for v1** — local-only. Android and desktop exchange `.letocons.zip` files. |
+| Cloud / Tailscale sync | **Out of scope** — local-first. Android and desktop sync over the local LAN (or exchange `.letocons.zip` files); there is no cloud service. |
 | Windows | Not packaged/tested; the TUI and egui GUI are expected to compile with Rust on Windows |
 | Standalone graphical desktop app | Built as `letocons-gui` (`crates/letocons-gui`, Rust + egui): shares the same SQLite DB, config, audit photos and `.letocons.zip` format with TUI and Android |
 
@@ -263,7 +263,7 @@ On branch `allia`, `letocons-gui` and Android do not use `letocons-ocr` or ML Ki
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.5.0.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.6.0.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 
@@ -298,9 +298,19 @@ adb install -r app/build/outputs/apk/release/app-release.apk
   - **Gráficas**: with a group selected, shows one combined series and combined heatmap for all its meters; otherwise day/week/month, line/bars braille chart, window paging, compare consumption registers of the same kind, stats, projection, anomalies and a month calendar heatmap.
   - **Historial**: readings for the selected register, usage per day, edit/delete, add manual reading.
   - **Foto (batches · AI only)**: camera (`TakePicture`) or multi-select gallery (`PickMultipleVisualMedia`, up to 50 per batch). When each photo opens, **Gemini analyzes it automatically** and fills serial/meter, reading and register code on one screen (large preview with pinch/pan zoom). Review/correct serial, meter, register, date, value and note; confirm once to save both. The **⟳ 90°** button rotates and re-runs Gemini (**Reintentar con IA** on failure); **Omitir foto** is always available; if the same photo (SHA-256) was already registered, a warning shows the previous meter/date/reading with **Saltar esta foto**. There is no local OCR; a Gemini key is required in Ajustes. Cancelling stops the rest while keeping saved readings; 90-day audit copy.
-  - **Ajustes**: a duplicated **Exportar y enviar por LocalSend** button at the very top (same action as in *Intercambio con el escritorio*), language selector (**Español / English**, saved on device), **Análisis con IA · Gemini / OpenRouter** provider selector (Gemini / OpenRouter free), API keys + models for both, automatic Gemini → OpenRouter free fallback, clickable links to https://aistudio.google.com/apikey, https://openrouter.ai/keys, https://openrouter.ai/collections/free-models and https://openrouter.ai/docs/quickstart (keys stored only on device), **Grupos** manager (add/rename/delete), export/import `.letocons.zip`, export CSV, meters grouped by location, new meter, new target, active targets, about. Each meter row has **Editar** and **Borrar**: edit name, kind, serial, group, meter type, decimals and notes (works even with no readings); delete with confirmation removes the meter with its registers/readings/targets and unlinks audit photos (export a `.letocons.zip` first if you want a backup). Each meter can be assigned to a group from the new/edit dialogs and from the **Grupo** column of the spreadsheet editor. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
+  - **Ajustes**: a duplicated **Exportar y enviar por LocalSend** button at the very top (same action as in *Intercambio con el escritorio*), **Sincronización LAN con el escritorio** panel (pairing link `letocons://connect?...` or server URL + token, **Probar**, **Guardar**, **Sincronizar ahora**, automatic sync every 30 s while the app is open, last sync time/status), language selector (**Español / English**, saved on device), **Análisis con IA · Gemini / OpenRouter** provider selector (Gemini / OpenRouter free), API keys + models for both, automatic Gemini → OpenRouter free fallback, clickable links to https://aistudio.google.com/apikey, https://openrouter.ai/keys, https://openrouter.ai/collections/free-models and https://openrouter.ai/docs/quickstart (keys stored only on device), **Grupos** manager (add/rename/delete), export/import `.letocons.zip`, export CSV, meters grouped by location, new meter, new target, active targets, about. Each meter row has **Editar** and **Borrar**: edit name, kind, serial, group, meter type, decimals and notes (works even with no readings); delete with confirmation removes the meter with its registers/readings/targets and unlinks audit photos (export a `.letocons.zip` first if you want a backup). Each meter can be assigned to a group from the new/edit dialogs and from the **Grupo** column of the spreadsheet editor. Tariff editing and billed-period editing are desktop-only in v1; they travel in the bundle.
 - **Widget**: "letocons · lectura rápida" (3×2): shows the latest reading for the first active meter with readings, and one tap opens the app with the **Nueva lectura** dialog already open (`ACTION_QUICK_READING`).
 - **Permissions**: the `INTERNET` permission is used to send photos to the configured AI provider (Google Gemini and/or OpenRouter) for AI photo reading on branch `allia`. Camera photos are taken through the system camera via `FileProvider`; no CAMERA permission is required.
+
+### LAN sync with the desktop (no LocalSend or cloud)
+
+While the desktop app is running (`letocons-gui` or the TUI), it also serves a small LAN sync endpoint on port **8788** (change `sync_port` / turn it off with `sync_enabled = false` in `~/.config/letocons/config.toml`). A shared `sync_token` is generated on first launch and saved in `config.toml`.
+
+- **Desktop GUI:** **Ajustes → Sincronización LAN con Android** shows the server URL, token and pairing link (`letocons://connect?url=...&token=...`) with copy buttons; enable/disable and change the port there.
+- **Desktop TUI:** **9 Ajustes** shows the same URL, token and pairing link; press **`y`** to toggle the server.
+- **Android:** **Ajustes → Sincronización LAN con el escritorio**. Paste the pairing link and press **Usar enlace** (the app also handles `letocons://connect?...` deep links), or type the URL + token manually. **Probar** checks `/api/ping`; **Sincronizar ahora** pushes the phone bundle to the desktop and pulls the merged desktop bundle back. With automatic sync enabled, the app does the same every 30 seconds while open (and on launch).
+- **Merge rules** are exactly the bundle rules below: meters match by serial/name, registers by name, readings by (register, date) with newer `updated_at` winning, tariffs when newer; nothing is deleted and audit photos stay on each device.
+- **Protocol:** `GET /api/ping`, `GET /api/export` (`.letocons.zip`), `POST /api/import` (`.letocons.zip`), all requiring `X-Sync-Token: <token>` (or `Authorization: Bearer <token>`). Plain HTTP without TLS — use only on a trusted local network; no cloud or Tailscale hop is used.
 
 ### Exchanging data with the desktop
 
@@ -391,7 +401,7 @@ These are intentionally parked for a future release; they are not part of the cu
   - Start with a smaller milestone if desired: push/pull the current wide CSV view first, then add two-way editing of the full multi-tab schema.
   - Privacy: readings and serials would live in the user's Google account and be visible to anyone the sheet is shared with; photos remain local. Update privacy wording before shipping.
 
-- **Existing future work** (see [Known limitations / next steps](#known-limitations--next-steps)): live desktop↔Android server sync (`letocons serve` + Tailscale), Windows packaging, further Android parity, and shared Rust core via UniFFI.
+- **Existing future work** (see [Known limitations / next steps](#known-limitations--next-steps)): remote/Tailscale sync (`letocons serve` + systemd), Windows packaging, further Android parity, and shared Rust core via UniFFI.
 
 ## Known limitations / next steps
 

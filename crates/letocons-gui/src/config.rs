@@ -20,15 +20,21 @@ pub struct Config {
     /// UI language: "es" (default) or "en".
     #[serde(default = "default_language")]
     pub language: String,
-    /// Last LocalSend destination alias or IP used by `z` (optional).
-    #[serde(default)]
-    pub localsend_target: Option<String>,
     /// Optional Google Gemini API key for AI photo analysis (also reads GEMINI_API_KEY).
     #[serde(default)]
     pub gemini_api_key: Option<String>,
     /// Optional Gemini model id (default: gemini-3.5-flash-lite).
     #[serde(default)]
     pub gemini_model: Option<String>,
+    /// Start the LAN sync endpoint while the desktop app is running.
+    #[serde(default = "default_true")]
+    pub sync_enabled: bool,
+    /// Port for the Android companion LAN sync endpoint (default 8788).
+    #[serde(default = "default_sync_port")]
+    pub sync_port: u16,
+    /// Shared synchronization token generated on first launch.
+    #[serde(default)]
+    pub sync_token: String,
 }
 
 fn default_keep() -> usize {
@@ -40,6 +46,9 @@ fn default_true() -> bool {
 fn default_language() -> String {
     "es".to_string()
 }
+fn default_sync_port() -> u16 {
+    letocons_core::sync::DEFAULT_SYNC_PORT
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -49,9 +58,11 @@ impl Default for Config {
             notifications: true,
             daily_backup: true,
             language: default_language(),
-            localsend_target: None,
             gemini_api_key: None,
             gemini_model: None,
+            sync_enabled: true,
+            sync_port: letocons_core::sync::DEFAULT_SYNC_PORT,
+            sync_token: String::new(),
         }
     }
 }
@@ -100,25 +111,44 @@ impl Paths {
 }
 
 pub fn load_config(path: &Path, data_dir: &Path) -> Config {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(mut cfg) = toml::from_str::<Config>(&text) {
-            if cfg.backup_keep == 0 {
-                // 0 is a valid explicit value only if it was present; default otherwise.
-                cfg.backup_keep = cfg.backup_keep.max(0);
+    let mut changed = false;
+    let mut cfg = if let Ok(text) = std::fs::read_to_string(path) {
+        match toml::from_str::<Config>(&text) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                changed = true;
+                Config {
+                    backup_dir: Some(data_dir.join("backups").to_string_lossy().to_string()),
+                    ..Default::default()
+                }
             }
-            if !cfg.language.eq_ignore_ascii_case("en") && !cfg.language.eq_ignore_ascii_case("es") {
-                cfg.language = "es".to_string();
-            } else {
-                cfg.language = cfg.language.to_ascii_lowercase();
-            }
-            return cfg;
         }
-    }
-    let cfg = Config {
-        backup_dir: Some(data_dir.join("backups").to_string_lossy().to_string()),
-        ..Default::default()
+    } else {
+        changed = true;
+        Config {
+            backup_dir: Some(data_dir.join("backups").to_string_lossy().to_string()),
+            ..Default::default()
+        }
     };
-    let _ = save_config(path, &cfg);
+    if cfg.backup_keep == 0 {
+        cfg.backup_keep = cfg.backup_keep.max(0);
+    }
+    if !cfg.language.eq_ignore_ascii_case("en") && !cfg.language.eq_ignore_ascii_case("es") {
+        cfg.language = "es".to_string();
+    } else {
+        cfg.language = cfg.language.to_ascii_lowercase();
+    }
+    if cfg.sync_port == 0 {
+        cfg.sync_port = letocons_core::sync::DEFAULT_SYNC_PORT;
+        changed = true;
+    }
+    if cfg.sync_token.trim().len() < 16 {
+        cfg.sync_token = letocons_core::sync::generate_token();
+        changed = true;
+    }
+    if changed {
+        let _ = save_config(path, &cfg);
+    }
     cfg
 }
 
@@ -129,23 +159,4 @@ pub fn save_config(path: &Path, cfg: &Config) -> anyhow::Result<()> {
     let text = toml::to_string_pretty(cfg)?;
     std::fs::write(path, text)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_roundtrip_with_optional_localsend_target() {
-        for target in [None, Some("Kind Raspberry".to_string())] {
-            let dir = std::env::temp_dir().join(format!("letocons-cfg-test-{}-{}", std::process::id(), target.is_some()));
-            let path = dir.join("config.toml");
-            let mut cfg = Config::default();
-            cfg.localsend_target = target.clone();
-            save_config(&path, &cfg).unwrap();
-            let loaded = load_config(&path, &dir);
-            assert_eq!(loaded.localsend_target, target);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
 }
