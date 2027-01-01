@@ -239,7 +239,7 @@ letocons-gui --data-dir DIR --config FILE
 - **Medidores**: meter details, add/edit/delete meters, registers (Consumo / Exportación / Otro, enabled flag), and kind-scoped group management.
 - **Costos**: current cycle consumption, energy, IVA, fixed charge, export credit and total; tariff editor (flat or block tiers, cycle anchor/days, feed-in); billed periods list and add/delete.
 - **Metas**: targets with progress bars and Ok / Warning (>=90%) / Exceeded state; add/edit/delete.
-- **Ajustes**: Español/English toggle (same `language` setting), data paths, backup folder picker, backups to keep, automatic daily backup, notifications toggle, backup now, purge old photos, CSV/Excel import with preview, CSV export, `.letocons.zip` export/import, counts/about.
+- **Ajustes**: Español/English toggle (same `language` setting), data paths, (all desktop edit popups close with **Esc**, the **✕** button, or by clicking outside the window), backup folder picker, backups to keep, automatic daily backup, notifications toggle, backup now, purge old photos, CSV/Excel import with preview, CSV export, `.letocons.zip` export/import, counts/about.
 - **Keyboard**: `1`–`8` switch tabs; when no text field is focused, `Enter` saves the current photo review and `Esc` cancels the batch. The Omarchy theme palette (`colors.toml`) is followed automatically.
 
 **AI photo reading on this branch (no local OCR):** configure **Ajustes -> Análisis con IA · Gemini / OpenRouter**. The desktop GUI uses Google Gemini (`GEMINI_API_KEY` or the key in Settings; default `gemini-3.5-flash-lite`; settings card has a clickable **https://aistudio.google.com/apikey** link). **Android supports a provider selector**:
@@ -264,7 +264,7 @@ On branch `allia`, `letocons-gui` and Android do not use `letocons-ocr` or ML Ki
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.7.0.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.7.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 

@@ -69,6 +69,20 @@ fn paint_dot(ui: &mut Ui, color: Color32, size: f32) {
     ui.painter().circle_filled(rect.center(), size * 0.38, color);
 }
 
+fn modal_header(ui: &mut Ui, title: &str, palette: &crate::theme::Palette) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(16.0).strong().color(palette.accent));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.small_button("✕").clicked() {
+                close = true;
+            }
+        });
+    });
+    ui.separator();
+    close
+}
+
 impl GuiApp {
     pub fn ui(&mut self, ctx: &Context) {
         self.last_ctx = Some(ctx.clone());
@@ -2273,15 +2287,13 @@ impl GuiApp {
 
         // Reading form.
         if let Some(mut form) = self.reading_form.take() {
-            let mut open = true;
             let mut save = false;
             let mut cancel = false;
             let title = if form.id.is_some() { lang.t("Editar lectura", "Edit reading") } else { lang.t("Nueva lectura", "New reading") };
-            egui::Window::new(title)
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::new("reading_form_modal")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                if modal_header(ui, title, &palette) { cancel = true; }
+
                     ui.label(lang.t("Fecha (AAAA-MM-DD)", "Date (YYYY-MM-DD)"));
                     ui.add(egui::TextEdit::singleline(&mut form.date).desired_width(160.0));
                     ui.label(lang.t("Valor de la lectura", "Reading value"));
@@ -2303,14 +2315,13 @@ impl GuiApp {
             if save {
                 self.reading_form = Some(form);
                 self.save_reading_form();
-            } else if open && !cancel {
+            } else if !cancel && !resp.should_close() {
                 self.reading_form = Some(form);
             }
         }
 
         // Meter form.
         if let Some(mut form) = self.meter_form.take() {
-            let mut open = true;
             let mut save = false;
             let mut cancel = false;
             let title = match (form.id.is_some(), form.from_photo_index.is_some(), lang) {
@@ -2321,11 +2332,10 @@ impl GuiApp {
                 (false, _, Lang::Es) => "Nuevo medidor",
                 (false, _, Lang::En) => "New meter",
             };
-            egui::Window::new(title)
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::new("meter_form_modal")).show(ctx, |ui| {
+                ui.set_width(520.0);
+                if modal_header(ui, title, &palette) { cancel = true; }
+
                     egui::Grid::new("meter_form_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label(lang.t("Nombre", "Name"));
                         ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(240.0));
@@ -2410,18 +2420,20 @@ impl GuiApp {
             if save {
                 self.meter_form = Some(form);
                 self.save_meter_form();
-            } else if open && !cancel {
+            } else if !cancel && !resp.should_close() {
                 self.meter_form = Some(form);
             }
         }
 
         // Register form.
         if let Some(mut form) = self.register_form.take() {
-            let mut open = true;
             let mut save = false;
             let mut cancel = false;
             let title = if form.id.is_some() { lang.t("Editar registro", "Edit register") } else { lang.t("Nuevo registro", "New register") };
-            egui::Window::new(title).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::new("register_form_modal")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                if modal_header(ui, title, &palette) { cancel = true; }
+
                 ui.label(lang.t("Nombre", "Name"));
                 ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(220.0));
                 ui.label(lang.t("Rol", "Role"));
@@ -2450,21 +2462,19 @@ impl GuiApp {
             if save {
                 self.register_form = Some(form);
                 self.save_register_form();
-            } else if open && !cancel {
+            } else if !cancel && !resp.should_close() {
                 self.register_form = Some(form);
             }
         }
 
         // Tariff form.
         if let Some(mut form) = self.tariff_form.take() {
-            let mut open = true;
             let mut save = false;
             let mut cancel = false;
-            egui::Window::new(lang.t("Editar tarifa", "Edit tariff"))
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::new("tariff_form_modal")).show(ctx, |ui| {
+                ui.set_width(540.0);
+                if modal_header(ui, lang.t("Editar tarifa", "Edit tariff"), &palette) { cancel = true; }
+
                     egui::Grid::new("tariff_form_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label(lang.t("Nombre", "Name"));
                         ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(260.0));
@@ -2542,14 +2552,13 @@ impl GuiApp {
             if save {
                 self.tariff_form = Some(form);
                 self.save_tariff_form();
-            } else if open && !cancel {
+            } else if !cancel && !resp.should_close() {
                 self.tariff_form = Some(form);
             }
         }
 
         // Target form.
         if let Some(mut form) = self.target_form.take() {
-            let mut open = true;
             let mut save = false;
             let mut cancel = false;
             let regs: Vec<(String, i64)> = self
@@ -2565,7 +2574,10 @@ impl GuiApp {
                         .map(move |r| (format!("{} · {}", m.name, r.name), r.id))
                 })
                 .collect();
-            egui::Window::new(lang.t("Meta", "Target")).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::new("target_form_modal")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                if modal_header(ui, lang.t("Meta", "Target"), &palette) { cancel = true; }
+
                 ui.label(lang.t("Registro", "Register"));
                 let reg_name = regs.iter().find(|(_, id)| *id == form.register_id).map(|(n, _)| n.clone()).unwrap_or_default();
                 ComboBox::from_id_salt("target_form_reg").selected_text(reg_name).show_ui(ui, |ui| {
@@ -2637,21 +2649,19 @@ impl GuiApp {
             if save {
                 self.target_form = Some(form);
                 self.save_target_form();
-            } else if open && !cancel {
+            } else if !cancel && !resp.should_close() {
                 self.target_form = Some(form);
             }
         }
 
         // CSV import preview.
         if let Some((path, rep)) = self.import_preview.take() {
-            let mut open = true;
             let mut apply = false;
             let mut cancel = false;
-            egui::Window::new(lang.t("Previsualizar importación", "Preview import"))
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::new("import_preview_modal")).show(ctx, |ui| {
+                ui.set_width(480.0);
+                if modal_header(ui, lang.t("Previsualizar importación", "Preview import"), &palette) { cancel = true; }
+
                     ui.label(RichText::new(Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or(&path)).strong());
                     ui.label(rep.summary());
                     for w in rep.warnings.iter().take(8) {
@@ -2668,17 +2678,19 @@ impl GuiApp {
                 });
             if apply {
                 self.apply_import_csv(&path);
-            } else if open && !cancel {
+            } else if !cancel && !resp.should_close() {
                 self.import_preview = Some((path, rep));
             }
         }
 
         // Confirmation dialog.
         if let Some(state) = self.pending_confirm.take() {
-            let mut open = true;
             let mut yes = false;
             let mut no = false;
-            egui::Window::new(state.title.clone()).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::new("confirm_modal")).show(ctx, |ui| {
+                ui.set_width(480.0);
+                if modal_header(ui, &state.title, &palette) { no = true; }
+
                 ui.label(&state.message);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -2693,7 +2705,7 @@ impl GuiApp {
             if yes {
                 self.pending_confirm = Some(state);
                 self.confirm_pending();
-            } else if open && !no {
+            } else if !no && !resp.should_close() {
                 self.pending_confirm = Some(state);
             }
         }
