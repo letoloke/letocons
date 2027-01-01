@@ -166,7 +166,7 @@ Meters can be assigned to a **grupo / ubicación**. Groups are **kind-scoped**: 
 
 - Both apps read the photo's EXIF capture date/time and use its calendar date as the proposed reading date in the photo verification step. The full timestamp is stored in the local audit photo record (`taken_at`); audit photos themselves never travel in `.letocons.zip` bundles.
 - Precedence: **EXIF `DateTimeOriginal` → `DateTimeDigitized` → `DateTime`**, then a date embedded in the filename (`20YYMMDD...`), then today. The date remains editable before confirming the reading.
-- Android uses AndroidX `ExifInterface` (JPEG/PNG/WebP/HEIF as supported by the device); the desktop Rust parser reads JPEG APP1 and TIFF EXIF directly (HEIC without readable EXIF falls back to filename/today). The assignment preview shows the detected photo date; older photos without metadata still work.
+- Android uses AndroidX `EXIFInterface` (JPEG/PNG/WebP/HEIF as supported by the device); the desktop Rust parser reads JPEG APP1 and TIFF EXIF directly (HEIC without readable EXIF falls back to filename/today). The assignment preview shows the detected photo date; older photos without metadata still work.
 
 ### Import formats
 
@@ -264,7 +264,7 @@ On branch `allia`, `letocons-gui` and Android do not use `letocons-ocr` or ML Ki
 
 Source: `android/` (package `com.letobank.letocons`). Requirements: JDK 17+ (Android Studio JBR works), Android SDK platform 36 / 37.2, network for the first Gradle dependency resolution.
 
-**Easiest install:** download `letocons-android-0.7.1.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
+**Easiest install:** download `letocons-android-0.7.2.apk` from the [Releases](../../releases) page, open it on the phone and allow installing from unknown apps (Play Protect may ask to install anyway). The official APK is signed with a dedicated release key, so future releases update over it directly.
 
 **Automatic updates with Obtainium:** install [Obtainium](https://github.com/ImranR98/Obtainium/releases), tap **Add App**, paste `https://github.com/letoloke/letocons`, leave the APK filter empty and turn *Include prereleases* off. Obtainium will download the APK attached to each GitHub Release and offer updates when the version increases.
 

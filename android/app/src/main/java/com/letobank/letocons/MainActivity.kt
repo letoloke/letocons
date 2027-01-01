@@ -1690,6 +1690,14 @@ private fun BatchReviewStep(
     val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
     val exifDate = photoTakenAt?.substringBefore('T')?.let { parseDateLoose(it) }
     var date by remember(index) { mutableStateOf((exifDate ?: dateFromName(initialName) ?: today).toString()) }
+    var dateEdited by remember(index) { mutableStateOf(false) }
+    // EXIF is read asynchronously after the first composition; apply it as soon as it arrives
+    // unless the user already changed the date field manually.
+    LaunchedEffect(exifDate, index) {
+        if (!dateEdited && exifDate != null) {
+            date = exifDate.toString()
+        }
+    }
     val existingReading = if (formReg != null) {
         val d = parseDateLoose(date)?.toString()
         if (d != null) formReg.readings.firstOrNull { it.date == d } else null
@@ -1842,7 +1850,7 @@ private fun BatchReviewStep(
             }
         }
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(value = date, onValueChange = { date = it; error = null }, label = { Text(tr("Fecha (AAAA-MM-DD)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = date, onValueChange = { date = it; dateEdited = true; error = null }, label = { Text(tr("Fecha (AAAA-MM-DD)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = value,
