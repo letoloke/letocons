@@ -22,6 +22,7 @@ use letocons_core::exchange::{
 use letocons_core::model::*;
 use letocons_core::seed;
 use letocons_core::serial::{match_serial_text, suggest_serial_from_text, SerialMatchResult};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration as StdDuration, Instant};
@@ -190,6 +191,8 @@ pub struct GuiApp {
     pub groups_electricity: Vec<String>,
     pub groups_water: Vec<String>,
     pub selected_meter_id: Option<i64>,
+    /// When set, Resumen/Gráficas show the combined view of this group (kind + location; None = ungrouped).
+    pub selected_group: Option<(MeterKind, Option<String>)>,
     pub registers: Vec<Register>,
     pub selected_register_id: Option<i64>,
     pub readings: Vec<Reading>,
@@ -250,6 +253,7 @@ impl GuiApp {
             groups_electricity: Vec::new(),
             groups_water: Vec::new(),
             selected_meter_id: None,
+            selected_group: None,
             registers: Vec::new(),
             selected_register_id: None,
             readings: Vec::new(),
@@ -334,6 +338,11 @@ impl GuiApp {
                 self.selected_meter_id = None;
             }
         }
+        if let Some((kind, group)) = self.selected_group.clone() {
+            if !self.meters.iter().any(|m| !m.archived && m.kind == kind && group_matches(m, group.as_deref())) {
+                self.selected_group = None;
+            }
+        }
         if self.selected_meter_id.is_none() {
             if let Some(m) = self.meters.first() {
                 self.selected_meter_id = Some(m.id);
@@ -378,6 +387,7 @@ impl GuiApp {
     }
 
     pub fn select_meter(&mut self, id: i64) {
+        self.selected_group = None;
         if self.selected_meter_id == Some(id) {
             return;
         }
@@ -387,6 +397,72 @@ impl GuiApp {
         if let Err(e) = self.load_meter_data(id) {
             self.toast_err(format!("No se pudo cargar el medidor: {e}"));
         }
+    }
+
+    /// Select a location group and show its combined data on Resumen and Gráficas.
+    pub fn select_group(&mut self, kind: MeterKind, group: Option<String>) {
+        self.selected_group = Some((kind, group.clone()));
+        let first = self
+            .meters
+            .iter()
+            .find(|m| !m.archived && m.kind == kind && group_matches(m, group.as_deref()))
+            .map(|m| m.id);
+        if let Some(id) = first {
+            if self.selected_meter_id != Some(id) {
+                self.selected_meter_id = Some(id);
+                self.selected_register_id = None;
+                self.history_row = None;
+                if let Err(e) = self.load_meter_data(id) {
+                    self.toast_err(format!("No se pudo cargar el medidor: {e}"));
+                }
+            }
+        }
+    }
+
+    pub fn selected_group_meters(&self) -> Vec<Meter> {
+        let Some((kind, group)) = &self.selected_group else {
+            return Vec::new();
+        };
+        self.meters
+            .iter()
+            .filter(|m| !m.archived && m.kind == *kind && group_matches(m, group.as_deref()))
+            .cloned()
+            .collect()
+    }
+
+    /// Combined daily consumption points for several meters (selected consumption registers, or the
+    /// first enabled register when none is marked consumption).
+    pub fn group_points(&self, meters: &[Meter]) -> Vec<DailyPoint> {
+        let mut sums: BTreeMap<NaiveDate, (f64, bool)> = BTreeMap::new();
+        for meter in meters {
+            let regs = self.db.list_registers(meter.id).unwrap_or_default();
+            let mut chosen: Vec<Register> = regs
+                .iter()
+                .filter(|r| r.enabled && r.role == RegisterRole::Consumption)
+                .cloned()
+                .collect();
+            if chosen.is_empty() {
+                chosen = regs.into_iter().filter(|r| r.enabled).take(1).collect();
+            }
+            for reg in chosen {
+                for p in self.full_points(reg.id) {
+                    let Some(v) = p.consumption else { continue };
+                    let entry = sums.entry(p.date).or_insert((0.0, false));
+                    entry.0 += v;
+                    entry.1 |= p.consumption_estimated;
+                }
+            }
+        }
+        sums.into_iter()
+            .map(|(date, (consumption, est))| DailyPoint {
+                date,
+                consumption: Some(consumption),
+                cumulative: None,
+                cumulative_estimated: false,
+                consumption_estimated: est,
+                reading_id: None,
+            })
+            .collect()
     }
 
     pub fn select_register(&mut self, id: i64) {
@@ -1685,3 +1761,16 @@ pub fn sync_work_meter(db: &Db, work: &mut PhotoWork, meters: &[Meter], _today: 
         .or_else(|| work.registers.first().map(|r| r.id));
 }
 
+
+
+fn group_matches(m: &Meter, group: Option<&str>) -> bool {
+    match group {
+        None => m.location.as_deref().map(|l| l.trim().is_empty()).unwrap_or(true),
+        Some(g) => m
+            .location
+            .as_deref()
+            .map(|l| l.trim().eq_ignore_ascii_case(g.trim()))
+            .unwrap_or(false)
+            && !g.trim().is_empty(),
+    }
+}

@@ -167,7 +167,14 @@ fun Panel(title: String? = null, modifier: Modifier = Modifier, content: @Compos
 }
 
 @Composable
-fun MeterChips(meters: List<Meter>, configuredGroups: List<String> = METER_GROUPS, selectedId: Long?, onSelect: (Long) -> Unit) {
+fun MeterChips(
+    meters: List<Meter>,
+    configuredGroups: List<String> = METER_GROUPS,
+    selectedId: Long?,
+    selectedGroup: String? = null,
+    onSelect: (Long) -> Unit,
+    onSelectGroup: ((String) -> Unit)? = null,
+) {
     // Callers pass one kind's meters/groups; defensively keep the selected meter's kind only so
     // electricity and water can never share a group chip or count.
     val kind = meters.firstOrNull { it.id == selectedId }?.kind ?: meters.firstOrNull()?.kind
@@ -176,6 +183,7 @@ fun MeterChips(meters: List<Meter>, configuredGroups: List<String> = METER_GROUP
     val groups = orderedActiveGroups(active, configuredGroups)
     val current = active.firstOrNull { it.id == selectedId }?.let { groupName(it) } ?: groups.firstOrNull() ?: UNGROUPED
     val curCanon = groups.firstOrNull { it.equals(current, ignoreCase = true) } ?: current
+    val activeGroup = selectedGroup?.let { sg -> groups.firstOrNull { it.equals(sg, ignoreCase = true) } ?: sg } ?: curCanon
     Column(modifier = Modifier.padding(bottom = 2.dp)) {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -184,16 +192,20 @@ fun MeterChips(meters: List<Meter>, configuredGroups: List<String> = METER_GROUP
             Mono("Grupo ", color = Muted, size = 10)
             for (g in groups) {
                 val count = active.count { groupName(it).equals(g, ignoreCase = true) }
-                val selected = g.equals(curCanon, ignoreCase = true)
+                val selected = selectedGroup != null && g.equals(activeGroup, ignoreCase = true)
                 Chip("$g ($count)", selected) {
-                    val first = active.firstOrNull { groupName(it).equals(g, ignoreCase = true) }
-                    if (first != null && first.id != selectedId) onSelect(first.id)
+                    if (onSelectGroup != null) {
+                        onSelectGroup(g)
+                    } else {
+                        val first = active.firstOrNull { groupName(it).equals(g, ignoreCase = true) }
+                        if (first != null && first.id != selectedId) onSelect(first.id)
+                    }
                 }
             }
         }
         Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-            for (m in active.filter { groupName(it).equals(curCanon, ignoreCase = true) }) {
-                Chip(m.name, m.id == selectedId) { onSelect(m.id) }
+            for (m in active.filter { groupName(it).equals(activeGroup, ignoreCase = true) }) {
+                Chip(m.name, selectedGroup == null && m.id == selectedId) { onSelect(m.id) }
             }
         }
     }
@@ -308,8 +320,12 @@ fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickC
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val activeMeters = data.meters.filter { !it.archived }
     var selectedMeterId by rememberSaveable { mutableLongStateOf(activeMeters.firstOrNull()?.id ?: -1L) }
+    var selectedGroup by rememberSaveable { mutableStateOf<String?>(null) }
     val meter = activeMeters.firstOrNull { it.id == selectedMeterId } ?: activeMeters.firstOrNull()
     LaunchedEffect(meter?.id) { if (meter != null && selectedMeterId != meter.id) selectedMeterId = meter.id }
+    val activeGroup = selectedGroup?.takeIf { g -> meter != null && activeMeters.any { it.kind == meter.kind && groupName(it).equals(g, ignoreCase = true) } }
+    val selectMeterAction: (Long) -> Unit = { id -> selectedGroup = null; selectedMeterId = id }
+    val selectGroupAction: (String) -> Unit = { g -> selectedGroup = g }
 
     var showAddDialog by remember { mutableStateOf(false) }
     var addMeterId by remember { mutableStateOf<Long?>(null) }
@@ -331,10 +347,10 @@ fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickC
         }
         Box(modifier = Modifier.weight(1f)) {
             when (tab) {
-                0 -> DashboardScreen(data, meter, onSelectMeter = { selectedMeterId = it }, onAdd = { addMeterId = meter?.id; editingReading = null; showAddDialog = true }, onGoPhotos = { tab = 3 })
-                1 -> ChartsScreen(data, meter, onSelectMeter = { selectedMeterId = it })
-                2 -> HistoryScreen(data, meter, onSelectMeter = { selectedMeterId = it }, onReload = onReload, onEdit = { m, r, rd -> addMeterId = m.id; editingReading = m to (r to rd); showAddDialog = true })
-                3 -> PhotoScreen(data, meter, onSelectMeter = { selectedMeterId = it }, onReload = onReload)
+                0 -> DashboardScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction, onAdd = { addMeterId = meter?.id; editingReading = null; showAddDialog = true }, onGoPhotos = { tab = 3 })
+                1 -> ChartsScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction)
+                2 -> HistoryScreen(data, meter, selectedGroup = activeGroup, onSelectMeter = selectMeterAction, onSelectGroup = selectGroupAction, onReload = onReload, onEdit = { m, r, rd -> addMeterId = m.id; editingReading = m to (r to rd); showAddDialog = true })
+                3 -> PhotoScreen(data, meter, onSelectMeter = selectMeterAction, onReload = onReload)
                 4 -> SettingsScreen(data, onReload = onReload)
             }
         }
@@ -373,10 +389,14 @@ fun LetoconsApp(data: AppData, openQuick: Boolean, quickMeterId: Long?, onQuickC
 // ------------------------------------------------------------------ Dashboard (Inicio)
 
 @Composable
-fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onAdd: () -> Unit, onGoPhotos: () -> Unit) {
+fun DashboardScreen(data: AppData, meter: Meter?, selectedGroup: String? = null, onSelectMeter: (Long) -> Unit, onSelectGroup: ((String) -> Unit)? = null, onAdd: () -> Unit, onGoPhotos: () -> Unit) {
     val active = data.meters.filter { !it.archived }
     if (meter == null) {
         EmptyState("Aún no hay medidores.\nAbre Ajustes para añadir uno o importa un paquete desde el escritorio.")
+        return
+    }
+    if (selectedGroup != null) {
+        DashboardGroupScreen(data, meter.kind, selectedGroup, active, selectedGroup, onSelectMeter, onSelectGroup, onAdd, onGoPhotos)
         return
     }
     var selectedRegId by remember(meter.id) { mutableStateOf(Store.defaultRegister(meter)?.id ?: -1L) }
@@ -401,7 +421,7 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
     }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-        MeterChips(active.filter { it.kind == meter.kind }, groupsFor(data, meter.kind), meter.id, onSelectMeter)
+        MeterChips(active.filter { it.kind == meter.kind }, groupsFor(data, meter.kind), meter.id, selectedGroup, onSelectMeter, onSelectGroup)
         RegisterChips(meter, reg?.id) { selectedRegId = it }
         Panel("Medidor") {
             Mono("${meter.name} · ${groupName(meter)} · ${if (meter.kind == "water") "Agua" else "Electricidad"} · ${meter.meterType}", color = Accent, size = 14, bold = true)
@@ -501,6 +521,129 @@ fun DashboardScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit,
 }
 
 @Composable
+fun DashboardGroupScreen(
+    data: AppData,
+    kind: String,
+    group: String,
+    active: List<Meter>,
+    selectedGroup: String?,
+    onSelectMeter: (Long) -> Unit,
+    onSelectGroup: ((String) -> Unit)?,
+    onAdd: () -> Unit,
+    onGoPhotos: () -> Unit,
+) {
+    val kindMeters = active.filter { it.kind == kind }
+    val meters = kindMeters.filter { groupName(it).equals(group, ignoreCase = true) }
+    val unit = kindUnit(kind)
+    val today = LocalDate.now()
+    val readingsKey = meters.sumOf { m -> m.registers.sumOf { it.readings.size } }
+    val points = remember(kind, group, readingsKey, today) { groupPoints(meters, today) }
+    val month = monthRange(today)
+    val last7 = today.minusDays(6)
+    val weekSum = sumRange(points, last7, today)
+    val monthSum = sumRange(points, month.first, today)
+    val monthFc = periodForecast(points, month.first, month.second, today)
+    val lastDay = points.lastOrNull { it.consumption != null }
+    val monthCost = groupCostForRange(meters, month.first, today)
+    val hasTariff = meters.any { it.tariff != null }
+    var cycleCost = 0.0
+    var cycleUsage = 0.0
+    var cycleMeters = 0
+    var cycleText = "—"
+    for (m in meters) {
+        val c = cycleForMeter(m, today) ?: continue
+        val cb = meterCostForRange(m, c.start, today)
+        cycleCost += cb.total
+        cycleUsage += cb.usage
+        cycleMeters++
+        if (cycleText == "—") cycleText = fmtDm(c.start) + " – " + fmtDm(c.lastDay)
+    }
+    val regStatuses = meters.flatMap { m ->
+        m.registers.filter { it.enabled }.map { r ->
+            val last = r.readings.maxByOrNull { it.date }?.let { parseDateLoose(it.date) }
+            Triple(m, r, missingReadingDates(last, today))
+        }
+    }
+    val anyMissing = regStatuses.any { it.third.isNotEmpty() || it.first.registers.none { r -> r.enabled && r.readings.isNotEmpty() } }
+
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        MeterChips(kindMeters, groupsFor(data, kind), meters.firstOrNull()?.id, selectedGroup, onSelectMeter, onSelectGroup)
+        Panel("Grupo") {
+            Mono("${group} · ${if (kind == "water") "Agua" else "Electricidad"} · ${meters.size} medidor(es)", color = Accent, size = 14, bold = true)
+            Mono("Datos combinados de: ${meters.joinToString(", ") { it.name }}", color = Fg, size = 11, modifier = Modifier.padding(top = 3.dp))
+            val status = when {
+                meters.isEmpty() -> "Sin medidores en este grupo."
+                regStatuses.all { it.third.isEmpty() && it.second.readings.isEmpty() } -> "⚠ Sin lecturas para este grupo."
+                anyMissing -> "⚠ Faltan fechas de lectura en el grupo."
+                else -> "✓ Lecturas del grupo al día."
+            }
+            Mono(status, color = if (meters.isEmpty() || anyMissing) Yellow else Green, size = 12, bold = true, modifier = Modifier.padding(top = 3.dp))
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = onAdd, modifier = Modifier.weight(1f).padding(end = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("＋ Lectura", color = Bg, size = 12, bold = true) }
+            Button(onClick = onGoPhotos, modifier = Modifier.weight(1f).padding(start = 5.dp), colors = ButtonDefaults.buttonColors(containerColor = Surface2, contentColor = Fg)) { Mono("◉ Foto IA", color = Fg, size = 12, bold = true) }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            StatCard("Último día", lastDay?.let { fmtQty(it.consumption ?: 0.0, decimalsFor(kind)) + " $unit" } ?: "—", lastDay?.let { (if (it.consumptionEstimated) "≈ " else "") + fmtDateEs(it.date) } ?: "requiere 2 lecturas", Modifier.weight(1f).padding(end = 5.dp))
+            StatCard("Últimos 7 días", fmtQty(weekSum, decimalsFor(kind)) + " $unit", "prom ${fmtQty(weekSum / 7.0, 2)} /día · ${meters.size} med.", Modifier.weight(1f).padding(start = 5.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            StatCard("Mes actual", fmtQty(monthSum, decimalsFor(kind)) + " $unit", "proy. ${monthFc?.let { fmtQty(it.projected, decimalsFor(kind)) } ?: "—"} · costo ${if (hasTariff && dataDays(points, month.first, today) > 0) fmtMoney(monthCost.total) else "—"}", Modifier.weight(1f).padding(end = 5.dp))
+            if (cycleMeters > 0 && cycleUsage > 0.0) {
+                StatCard("Ciclo actual", "costo " + fmtMoney(cycleCost), fmtQty(cycleUsage, decimalsFor(kind)) + " $unit · $cycleText · $cycleMeters med.", Modifier.weight(1f).padding(start = 5.dp))
+            } else {
+                StatCard("Ciclo actual", cycleText, if (cycleMeters > 0) "sin consumo aún" else "sin tarifa", Modifier.weight(1f).padding(start = 5.dp))
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        val windowStart = today.minusDays(6)
+        var vals: List<Double?> = (0..6).map { i -> points.firstOrNull { it.date == windowStart.plusDays(i.toLong()) }?.consumption }
+        if (vals.all { it == null } && points.any { it.consumption != null }) {
+            vals = points.filter { it.consumption != null }.takeLast(7).map { it.consumption }
+        }
+        Panel("Consumo diario combinado · últimos 7 días") {
+            if (vals.all { it == null }) {
+                Mono("Aún no hay consumo calculable en el grupo.", color = Muted, size = 12)
+            } else {
+                val maxV = max(0.001, vals.filterNotNull().maxOrNull() ?: 0.0)
+                BrailleChart(
+                    series = listOf(vals), mode = "bars", max = niceMax(maxV * 1.05),
+                    labels = listOf(fmtDm(windowStart), fmtDm(today)),
+                    colors = listOf(Blue),
+                )
+            }
+        }
+        Panel("Alertas y metas del grupo") {
+            var any = false
+            for ((m, r, missing) in regStatuses) {
+                if (r.readings.isEmpty()) {
+                    any = true
+                    Mono("⚠ ${m.name} · ${r.name}: sin lecturas.", color = Yellow, size = 12)
+                } else if (missing.isNotEmpty()) {
+                    any = true
+                    Mono("⚠ ${m.name} · ${r.name}: faltan ${missing.size} fecha(s):", color = Yellow, size = 12, bold = true)
+                    val shown = missing.take(31)
+                    for ((i, d) in shown.withIndex()) Mono("  ${i + 1}. ${fmtDateEs(d)}", color = Yellow, size = 11)
+                    if (missing.size > shown.size) Mono("  … y ${missing.size - shown.size} fecha(s) más (total ${missing.size})", color = Muted, size = 11)
+                }
+            }
+            for (a in detectAnomalies(points).takeLast(2).reversed()) {
+                any = true
+                Mono("▲ Salto el ${fmtDateEs(a.date)}: ${fmtQty(a.value, decimalsFor(kind))} $unit (habitual ${fmtQty(a.baselineMedian, decimalsFor(kind))}).", color = Yellow, size = 12)
+            }
+            for (t in evaluateTargets(data, today).filter { t -> t.state != "ok" && meters.any { m -> m.registers.any { r -> r.enabled && r.name == t.registerName && r.targets.any { it == t.target } } } }.take(4)) {
+                any = true
+                Mono("${if (t.state == "exceeded") "✖" else "⚠"} Meta ${metricLabel(t.target.metric)} ${periodLabel(t.target.period)}: ${fmtQty(t.pct, 0)}% (${fmtQty(t.current, 2)} / ${fmtQty(t.target.amount, 2)} ${if (t.target.metric == "cost") "$" else unit})", color = if (t.state == "exceeded") Red else Yellow, size = 12)
+            }
+            if (!any) Mono("Sin alertas en este grupo. Lecturas y metas en orden.", color = Green, size = 12)
+            if (!hasTariff) Mono("Sin tarifa configurada para los medidores de este grupo.", color = Yellow, size = 12)
+        }
+    }
+}
+
+@Composable
 fun StatCard(title: String, value: String, sub: String, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier.clip(RoundedCornerShape(12.dp)).background(SurfaceCol).border(1.dp, BorderC, RoundedCornerShape(12.dp)).padding(10.dp)
@@ -553,7 +696,7 @@ fun BrailleChart(series: List<List<Double?>>, mode: String, max: Double, labels:
 // ------------------------------------------------------------------ Gráficas
 
 @Composable
-fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
+fun ChartsScreen(data: AppData, meter: Meter?, selectedGroup: String? = null, onSelectMeter: (Long) -> Unit, onSelectGroup: ((String) -> Unit)? = null) {
     val active = data.meters.filter { !it.archived }
     if (meter == null) { EmptyState("Sin medidores."); return }
     var selectedRegId by remember(meter.id) { mutableStateOf(Store.defaultRegister(meter)?.id ?: -1L) }
@@ -568,11 +711,22 @@ fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
     val nBuckets = if (gran == "day") 30 else 12
     val kind = meter.kind
     val unit = kindUnit(kind)
+    val inGroup = selectedGroup != null
+    val groupMetersList = if (inGroup) active.filter { it.kind == kind && groupName(it).equals(selectedGroup, ignoreCase = true) } else emptyList()
+    val readingsKey = groupMetersList.sumOf { m -> m.registers.sumOf { it.readings.size } }
+    val groupPts = remember(selectedGroup, kind, readingsKey, today) { if (inGroup) groupPoints(groupMetersList, today) else emptyList() }
+    val compareView = compare && !inGroup
 
     data class Series(val label: String, val values: List<Double?>, val total: Double, val avg: Double, val est: Int)
     val chartSeries: List<Series>
     val starts: List<LocalDate>
-    if (compare) {
+    if (inGroup) {
+        val buckets = aggregate(groupPts, gran).filter { !it.start.isAfter(cutoff) }.takeLast(nBuckets)
+        starts = buckets.map { it.start }
+        val values = buckets.map { it.value }
+        val total = values.sum()
+        chartSeries = listOf(Series("Grupo $selectedGroup · ${groupMetersList.size} medidor(es)", values, total, if (values.isEmpty()) 0.0 else total / values.size, buckets.sumOf { it.estimatedDays }))
+    } else if (compare) {
         val maps = ArrayList<Pair<String, Map<LocalDate, UsageBucket>>>()
         val allStarts = sortedSetOf<LocalDate>()
         for (m in active.filter { it.kind == kind }) for (r in m.registers.filter { it.enabled && it.role == "consumption" }) {
@@ -598,10 +752,14 @@ fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
     val allNone = chartSeries.all { s -> s.values.all { it == null } }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-        MeterChips(active.filter { it.kind == meter.kind }, groupsFor(data, meter.kind), meter.id, onSelectMeter)
-        RegisterChips(meter, reg?.id) { selectedRegId = it }
+        MeterChips(active.filter { it.kind == meter.kind }, groupsFor(data, meter.kind), meter.id, selectedGroup, onSelectMeter, onSelectGroup)
+        if (!inGroup) RegisterChips(meter, reg?.id) { selectedRegId = it }
         Panel {
-            Mono("Medidor: ${meter.name}" + if (compare) " · comparando ${chartSeries.size} registro(s) de ${if (kind == "water") "agua" else "electricidad"}" else " · ${reg?.name ?: ""}", color = Accent, size = 12, bold = true)
+            Mono(
+                if (inGroup) "Grupo: $selectedGroup · ${groupMetersList.size} medidor(es) · datos combinados"
+                else "Medidor: ${meter.name}" + if (compare) " · comparando ${chartSeries.size} registro(s) de ${if (kind == "water") "agua" else "electricidad"}" else " · ${reg?.name ?: ""}",
+                color = Accent, size = 12, bold = true,
+            )
             Spacer(Modifier.height(6.dp))
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 Chip("Día", gran == "day") { gran = "day"; offset = 0 }
@@ -609,7 +767,7 @@ fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
                 Chip("Mes", gran == "month") { gran = "month"; offset = 0 }
                 Spacer(Modifier.width(8.dp))
                 Chip(if (mode == "line") "Vista: Línea" else "Vista: Barras", false) { mode = if (mode == "line") "bars" else "line" }
-                Chip(if (compare) "Comparar ✓" else "Comparar", compare) { compare = !compare }
+                if (!inGroup) Chip(if (compare) "Comparar ✓" else "Comparar", compare) { compare = !compare }
             }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(onClick = { offset += 1 }) { Mono("◀ anterior", color = Blue, size = 12) }
@@ -619,21 +777,21 @@ fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
             }
             Mono("Ventana: ${labels.firstOrNull() ?: "—"} → ${labels.lastOrNull() ?: "—"}", color = Muted, size = 11)
         }
-        Panel(if (compare) "Comparación por ${granLabel(gran)}" else "Consumo por ${granLabel(gran)}") {
+        Panel(if (compareView) "Comparación por ${granLabel(gran)}" else if (inGroup) "Consumo del grupo por ${granLabel(gran)}" else "Consumo por ${granLabel(gran)}") {
             if (allNone || chartSeries.isEmpty()) {
                 Mono("Sin datos en esta ventana. Añade lecturas o mueve la ventana con ◀ ▶.", color = Muted, size = 12)
             } else {
                 val maxV = max(0.001, chartSeries.flatMap { it.values }.filterNotNull().maxOrNull() ?: 0.0)
                 BrailleChart(
-                    series = chartSeries.map { it.values }, mode = if (compare) "line" else mode,
+                    series = chartSeries.map { it.values }, mode = if (compareView) "line" else mode,
                     max = niceMax(maxV * 1.08), labels = labels,
                     colors = listOf(Blue, Green, Mauve, Yellow, Accent, Red),
                     heightCells = 9,
                 )
             }
         }
-        Panel(if (compare) "Series comparadas" else "Estadísticas de la ventana") {
-            if (compare) {
+        Panel(if (compareView) "Series comparadas" else "Estadísticas de la ventana") {
+            if (compareView) {
                 for ((i, s) in chartSeries.withIndex()) {
                     Mono("● ${s.label}", color = listOf(Blue, Green, Mauve, Yellow, Accent, Red)[i % 6], size = 11, bold = true)
                     Mono("  total ${fmtQty(s.total, decimalsFor(kind))} $unit · prom ${fmtQty(s.avg, decimalsFor(kind))} $unit", color = Muted, size = 11)
@@ -642,7 +800,7 @@ fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
                 val s = chartSeries.first()
                 Mono("Total ventana: ${fmtQty(s.total, decimalsFor(kind))} $unit", color = Blue, size = 12, bold = true)
                 Mono("Promedio: ${fmtQty(s.avg, decimalsFor(kind))} $unit · días estimados: ${s.est}", color = Muted, size = 11)
-                val pts = reg?.let { fullPoints(it, today) } ?: emptyList()
+                val pts = if (inGroup) groupPts else (reg?.let { fullPoints(it, today) } ?: emptyList())
                 periodForecast(pts, monthRange(today).first, monthRange(today).second, today)?.let {
                     Mono("Proyección del mes: ${fmtQty(it.projected, decimalsFor(kind))} $unit", color = Muted, size = 11)
                 }
@@ -651,8 +809,8 @@ fun ChartsScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit) {
                 else Mono("Sin saltos anómalos recientes (28 días, mediana + MAD).", color = Green, size = 11)
             }
         }
-        // Calendar heatmap (selected register, anchor month).
-        val ptsCal = reg?.let { fullPoints(it, today) } ?: emptyList()
+        // Calendar heatmap (selected register or combined group, anchor month).
+        val ptsCal = if (inGroup) groupPts else (reg?.let { fullPoints(it, today) } ?: emptyList())
         Panel("Calor · ${monthNameEs(anchor.monthValue)} ${anchor.year}") {
             val (cells, _) = monthCells(anchor)
             val valsByDate = ptsCal.associateBy { it.date }
@@ -701,7 +859,15 @@ fun mixColor(a: Color, b: Color, t: Double): Color {
 // ------------------------------------------------------------------ Historial
 
 @Composable
-fun HistoryScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, onReload: () -> Unit, onEdit: (Meter, Register, Reading) -> Unit) {
+fun HistoryScreen(
+    data: AppData,
+    meter: Meter?,
+    selectedGroup: String? = null,
+    onSelectMeter: (Long) -> Unit,
+    onSelectGroup: ((String) -> Unit)? = null,
+    onReload: () -> Unit,
+    onEdit: (Meter, Register, Reading) -> Unit,
+) {
     val ctx = LocalContext.current
     val active = data.meters.filter { !it.archived }
     if (meter == null) { EmptyState("Sin medidores."); return }
@@ -711,48 +877,92 @@ fun HistoryScreen(data: AppData, meter: Meter?, onSelectMeter: (Long) -> Unit, o
     var showSheet by remember { mutableStateOf(false) }
     val unit = kindUnit(meter.kind)
     val today = LocalDate.now()
+    val inGroup = selectedGroup != null
+    val groupMetersList = if (inGroup) active.filter { it.kind == meter.kind && groupName(it).equals(selectedGroup, ignoreCase = true) } else emptyList()
     val points = remember(reg?.readings?.size, reg?.id, today) { reg?.let { fullPoints(it, today) } ?: emptyList() }
     val rows = reg?.readings?.sortedByDescending { it.date } ?: emptyList()
+    data class GroupRow(val meter: Meter, val reg: Register, val reading: Reading)
+    val groupRows: List<GroupRow> = if (inGroup) {
+        groupMetersList.flatMap { m ->
+            m.registers.filter { it.enabled }.flatMap { r ->
+                r.readings.map { rd -> GroupRow(m, r, rd) }
+            }
+        }.sortedByDescending { parseDateLoose(it.reading.date) ?: LocalDate.MIN }
+    } else emptyList()
+    val groupPointsList = remember(selectedGroup, meter.kind, groupMetersList.sumOf { m -> m.registers.sumOf { it.readings.size } }, today) {
+        if (inGroup) groupPoints(groupMetersList, today) else emptyList()
+    }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-        MeterChips(active.filter { it.kind == meter.kind }, groupsFor(data, meter.kind), meter.id, onSelectMeter)
-        RegisterChips(meter, reg?.id) { selectedRegId = it }
+        MeterChips(active.filter { it.kind == meter.kind }, groupsFor(data, meter.kind), meter.id, selectedGroup, onSelectMeter, onSelectGroup)
+        if (!inGroup) RegisterChips(meter, reg?.id) { selectedRegId = it }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Mono("Historial · ${rows.size} lectura(s)", color = Accent, size = 13, bold = true, modifier = Modifier.weight(1f))
-            OutlinedButton(onClick = { showSheet = true }, modifier = Modifier.padding(end = 6.dp)) { Mono("▦ Hoja", color = Fg, size = 11) }
+            Mono(
+                if (inGroup) "Historial del grupo $selectedGroup · ${groupRows.size} lectura(s)" else "Historial · ${rows.size} lectura(s)",
+                color = Accent, size = 13, bold = true, modifier = Modifier.weight(1f),
+            )
+            if (!inGroup) OutlinedButton(onClick = { showSheet = true }, modifier = Modifier.padding(end = 6.dp)) { Mono("▦ Hoja", color = Fg, size = 11) }
             Button(onClick = { showAdd = true }, colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg)) { Mono("＋ Añadir", color = Bg, size = 11, bold = true) }
         }
         Spacer(Modifier.height(8.dp))
-        if (rows.isEmpty()) Panel { Mono("Sin lecturas para este registro. Añade una manualmente o usa la pestaña Foto.", color = Muted, size = 12) }
-        for (r in rows) {
-            val pt = points.firstOrNull { it.date == (parseDateLoose(r.date) ?: today) }
-            Panel {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Mono("${fmtDateEs(parseDateLoose(r.date) ?: today)} · ${fmtQty(r.value, meter.readingDecimals)} $unit", color = Fg, size = 13, bold = true)
-                        val cons = pt?.consumption
-                        Mono("Uso/día: " + (cons?.let { fmtQty(it, decimalsFor(meter.kind)) + " $unit" + (if (pt.consumptionEstimated) " ~" else "") } ?: "—") + " · fuente ${sourceLabel(r.source)}", color = Muted, size = 11)
-                        if (!r.note.isNullOrBlank()) Mono(r.note ?: "", color = Muted, size = 11)
+        if (inGroup) {
+            if (groupRows.isEmpty()) Panel { Mono("Sin lecturas para los medidores de este grupo.", color = Muted, size = 12) }
+            for (row in groupRows) {
+                val m = row.meter; val r = row.reg; val rd = row.reading
+                val rowUnit = kindUnit(m.kind)
+                val pts = remember(rd.id, m.id, r.id, today) { fullPoints(r, today) }
+                val pt = pts.firstOrNull { it.date == (parseDateLoose(rd.date) ?: today) }
+                Panel {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Mono("${fmtDateEs(parseDateLoose(rd.date) ?: today)} · ${fmtQty(rd.value, m.readingDecimals)} $rowUnit", color = Fg, size = 13, bold = true)
+                            Mono("${m.name} · ${r.name} · uso/día: " + (pt?.consumption?.let { fmtQty(it, decimalsFor(m.kind)) + " $rowUnit" + (if (pt.consumptionEstimated) " ~" else "") } ?: "—") + " · ${sourceLabel(rd.source)}", color = Muted, size = 11)
+                            if (!rd.note.isNullOrBlank()) Mono(rd.note ?: "", color = Muted, size = 11)
+                        }
+                        TextButton(onClick = { onEdit(m, r, rd) }) { Mono("✎", color = Blue, size = 15) }
+                        TextButton(onClick = {
+                            r.readings.removeAll { it.id == rd.id }
+                            Store.save(ctx, data)
+                            onReload()
+                            Toast.makeText(ctx, "Lectura eliminada", Toast.LENGTH_SHORT).show()
+                        }) { Mono("🗑", color = Red, size = 14) }
                     }
-                    TextButton(onClick = { onEdit(meter, reg!!, r) }) { Mono("✎", color = Blue, size = 15) }
-                    TextButton(onClick = {
-                        reg?.readings?.removeAll { it.id == r.id }
-                        Store.save(ctx, data)
-                        onReload()
-                        Toast.makeText(ctx, "Lectura eliminada", Toast.LENGTH_SHORT).show()
-                    }) { Mono("🗑", color = Red, size = 14) }
+                }
+            }
+        } else {
+            if (rows.isEmpty()) Panel { Mono("Sin lecturas para este registro. Añade una manualmente o usa la pestaña Foto.", color = Muted, size = 12) }
+            for (r in rows) {
+                val pt = points.firstOrNull { it.date == (parseDateLoose(r.date) ?: today) }
+                Panel {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Mono("${fmtDateEs(parseDateLoose(r.date) ?: today)} · ${fmtQty(r.value, meter.readingDecimals)} $unit", color = Fg, size = 13, bold = true)
+                            val cons = pt?.consumption
+                            Mono("Uso/día: " + (cons?.let { fmtQty(it, decimalsFor(meter.kind)) + " $unit" + (if (pt.consumptionEstimated) " ~" else "") } ?: "—") + " · fuente ${sourceLabel(r.source)}", color = Muted, size = 11)
+                            if (!r.note.isNullOrBlank()) Mono(r.note ?: "", color = Muted, size = 11)
+                        }
+                        TextButton(onClick = { onEdit(meter, reg!!, r) }) { Mono("✎", color = Blue, size = 15) }
+                        TextButton(onClick = {
+                            reg?.readings?.removeAll { it.id == r.id }
+                            Store.save(ctx, data)
+                            onReload()
+                            Toast.makeText(ctx, "Lectura eliminada", Toast.LENGTH_SHORT).show()
+                        }) { Mono("🗑", color = Red, size = 14) }
+                    }
                 }
             }
         }
     }
     if (showAdd) {
+        val addMeter = if (inGroup) groupMetersList.firstOrNull() ?: meter else meter
+        val addReg = if (inGroup) Store.defaultRegister(addMeter)?.id else reg?.id
         AddReadingDialog(
-            data = data, initialMeterId = meter.id, initialRegisterId = reg?.id, editing = null,
+            data = data, initialMeterId = addMeter.id, initialRegisterId = addReg, editing = null,
             onDismiss = { showAdd = false },
             onSaved = { msg -> showAdd = false; onReload(); Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() },
         )
     }
-    if (showSheet) {
+    if (showSheet && !inGroup) {
         EditSheetDialog(data, meter.id, reg?.id, onDismiss = { showSheet = false; onReload() })
     }
 }
@@ -1845,6 +2055,15 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
 
     val currentLang = appLanguage
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        // Duplicated quick export shortcut at the very top of Settings.
+        Button(
+            onClick = {
+                try { message = shareBundleViaLocalSend(ctx, data) }
+                catch (e: Exception) { message = "Error al enviar por LocalSend: ${e.message}" }
+            },
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Bg),
+        ) { Mono("Exportar y enviar por LocalSend", color = Bg, size = 12, bold = true) }
         if (message != null) Panel("Aviso") { Mono(message ?: "", color = Green, size = 12) }
         Panel("Idioma") {
             Row(Modifier.horizontalScroll(rememberScrollState())) {

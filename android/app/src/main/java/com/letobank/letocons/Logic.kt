@@ -1033,6 +1033,52 @@ fun orderedActiveGroups(meters: List<Meter>, groups: List<String>): List<String>
 }
 
 
+/** Active meters of one kind belonging to a group (exact case-insensitive location match). */
+fun groupMeters(data: AppData, kind: String, group: String): List<Meter> =
+    data.meters.filter { !it.archived && it.kind == kind && groupName(it).equals(group, ignoreCase = true) }
+
+/** Combined daily consumption of a group: sum of each meter's consumption registers per date. */
+fun groupPoints(meters: List<Meter>, today: LocalDate): List<DailyPoint> {
+    val sums = sortedMapOf<LocalDate, Pair<Double, Boolean>>()
+    for (m in meters) {
+        val regs = m.registers.filter { it.enabled && it.role == "consumption" }
+            .ifEmpty { m.registers.filter { it.enabled }.take(1) }
+        for (r in regs) {
+            for (p in fullPoints(r, today)) {
+                val v = p.consumption ?: continue
+                val prev = sums[p.date]
+                sums[p.date] = if (prev == null) v to p.consumptionEstimated
+                else (prev.first + v) to (prev.second || p.consumptionEstimated)
+            }
+        }
+    }
+    return sums.map { (d, ve) -> DailyPoint(d, ve.first, null, false, ve.second) }
+}
+
+/** Sum cost breakdowns for every meter in a group that has a tariff. */
+fun groupCostForRange(meters: List<Meter>, start: LocalDate, end: LocalDate): CostBreakdown {
+    var usage = 0.0; var energy = 0.0; var tax = 0.0; var fixed = 0.0; var credit = 0.0; var total = 0.0
+    val byDay = sortedMapOf<LocalDate, Double>()
+    for (m in meters) {
+        val c = meterCostForRange(m, start, end)
+        usage += c.usage; energy += c.energy; tax += c.tax; fixed += c.fixed; credit += c.credit; total += c.total
+        for ((d, v) in c.byDay) byDay[d] = (byDay[d] ?: 0.0) + v
+    }
+    return CostBreakdown(usage, energy, tax, fixed, credit, total, byDay)
+}
+
+/** Dates after the last reading through today (inclusive) with no reading. */
+fun missingReadingDates(lastDate: LocalDate?, today: LocalDate): List<LocalDate> {
+    val out = ArrayList<LocalDate>()
+    if (lastDate == null) return out
+    var d = lastDate.plusDays(1)
+    while (!d.isAfter(today)) {
+        out.add(d)
+        d = d.plusDays(1)
+    }
+    return out
+}
+
 /** Remove a meter (its registers/readings/targets live inside it) and unlink audit photos. */
 fun deleteMeter(data: AppData, meter: Meter) {
     val regIds = meter.registers.map { it.id }.toSet()

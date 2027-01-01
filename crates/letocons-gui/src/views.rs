@@ -103,7 +103,21 @@ impl GuiApp {
         let palette = self.palette.clone();
         let lang = self.lang;
         let active = self.active_tab;
-        let meter_info = self.selected_meter().map(|m| (m.name.clone(), m.kind));
+        let group_info = self.selected_group.as_ref().map(|(kind, group)| {
+            let k = match (kind, lang) {
+                (MeterKind::Electricity, Lang::Es) => "Electricidad",
+                (MeterKind::Electricity, Lang::En) => "Electricity",
+                (MeterKind::Water, Lang::Es) => "Agua",
+                (MeterKind::Water, Lang::En) => "Water",
+            };
+            let g = group.as_deref().unwrap_or(lang.t("Sin grupo", "Ungrouped"));
+            (format!("{} · {}", k, g), *kind)
+        });
+        let meter_info = if group_info.is_none() {
+            self.selected_meter().map(|m| (m.name.clone(), m.kind))
+        } else {
+            None
+        };
         let mut new_tab: Option<Tab> = None;
         egui::TopBottomPanel::top("top_bar")
             .frame(Frame::new().fill(palette.panel).inner_margin(egui::Margin::symmetric(12, 8)))
@@ -113,6 +127,19 @@ impl GuiApp {
                     if let Some((name, kind)) = &meter_info {
                         paint_dot(ui, palette.kind_color(*kind), 14.0);
                         ui.label(RichText::new(name).size(14.0).color(palette.fg));
+                    }
+                    if let Some((label, kind)) = &group_info {
+                        paint_dot(ui, palette.kind_color(*kind), 14.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                lang.t("Grupo", "Group"),
+                                label
+                            ))
+                            .size(14.0)
+                            .strong()
+                            .color(palette.accent),
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
@@ -161,7 +188,9 @@ impl GuiApp {
         let groups_e = self.groups_electricity.clone();
         let groups_w = self.groups_water.clone();
         let selected = self.selected_meter_id;
+        let selected_group = self.selected_group.clone();
         let mut clicked: Option<i64> = None;
+        let mut clicked_group: Option<(MeterKind, Option<String>)> = None;
         let mut new_meter = false;
         let mut open_photos = false;
         egui::SidePanel::left("meter_tree")
@@ -208,47 +237,57 @@ impl GuiApp {
                         for g in &group_names {
                             let in_group: Vec<&&Meter> = kind_meters
                                 .iter()
-                                .filter(|m| m.location.as_deref().map(|l| l.eq_ignore_ascii_case(g)).unwrap_or(false))
+                                .filter(|m| m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(g)).unwrap_or(false))
                                 .collect();
                             if in_group.is_empty() {
                                 continue;
                             }
-                            egui::CollapsingHeader::new(RichText::new(format!("{} · {}", g, in_group.len())).color(palette.muted))
-                                .default_open(true)
-                                .show(ui, |ui| {
-                                    for m in in_group {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(8.0);
-                                            paint_dot(ui, palette.kind_color(kind), 12.0);
-                                            let is_sel = selected == Some(m.id);
-                                            let text = RichText::new(&m.name).color(if is_sel { palette.accent } else { palette.fg });
-                                            if ui.selectable_label(is_sel, text).clicked() {
-                                                clicked = Some(m.id);
-                                            }
-                                        });
+                            let is_group_sel = matches!(&selected_group, Some((k, Some(sg))) if *k == kind && sg.eq_ignore_ascii_case(g));
+                            let resp = ui.selectable_label(
+                                is_group_sel,
+                                RichText::new(format!("▾ {} · {} · {}", g, in_group.len(), lang.t("grupo", "group")))
+                                    .color(if is_group_sel { palette.accent } else { palette.muted }),
+                            );
+                            if resp.on_hover_text(lang.t("Ver datos combinados del grupo", "View combined group data")).clicked() {
+                                clicked_group = Some((kind, Some(g.clone())));
+                            }
+                            for m in in_group {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(12.0);
+                                    paint_dot(ui, palette.kind_color(kind), 12.0);
+                                    let is_sel = selected == Some(m.id) && selected_group.is_none();
+                                    let text = RichText::new(&m.name).color(if is_sel { palette.accent } else { palette.fg });
+                                    if ui.selectable_label(is_sel, text).clicked() {
+                                        clicked = Some(m.id);
                                     }
                                 });
+                            }
                         }
                         let ungrouped: Vec<&&Meter> = kind_meters
                             .iter()
                             .filter(|m| m.location.as_deref().map(|l| l.trim().is_empty()).unwrap_or(true))
                             .collect();
                         if !ungrouped.is_empty() {
-                            egui::CollapsingHeader::new(RichText::new(format!("{} · {}", lang.t("Sin grupo", "Ungrouped"), ungrouped.len())).color(palette.muted))
-                                .default_open(true)
-                                .show(ui, |ui| {
-                                    for m in ungrouped {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(8.0);
-                                            paint_dot(ui, palette.kind_color(kind), 12.0);
-                                            let is_sel = selected == Some(m.id);
-                                            let text = RichText::new(&m.name).color(if is_sel { palette.accent } else { palette.fg });
-                                            if ui.selectable_label(is_sel, text).clicked() {
-                                                clicked = Some(m.id);
-                                            }
-                                        });
+                            let is_group_sel = matches!(&selected_group, Some((k, None)) if *k == kind);
+                            let label = format!("▾ {} · {} · {}", lang.t("Sin grupo", "Ungrouped"), ungrouped.len(), lang.t("grupo", "group"));
+                            let resp = ui.selectable_label(
+                                is_group_sel,
+                                RichText::new(label).color(if is_group_sel { palette.accent } else { palette.muted }),
+                            );
+                            if resp.on_hover_text(lang.t("Ver datos combinados del grupo", "View combined group data")).clicked() {
+                                clicked_group = Some((kind, None));
+                            }
+                            for m in ungrouped {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(12.0);
+                                    paint_dot(ui, palette.kind_color(kind), 12.0);
+                                    let is_sel = selected == Some(m.id) && selected_group.is_none();
+                                    let text = RichText::new(&m.name).color(if is_sel { palette.accent } else { palette.fg });
+                                    if ui.selectable_label(is_sel, text).clicked() {
+                                        clicked = Some(m.id);
                                     }
                                 });
+                            }
                         }
                         ui.add_space(6.0);
                     }
@@ -266,6 +305,9 @@ impl GuiApp {
         if let Some(id) = clicked {
             self.select_meter(id);
         }
+        if let Some((kind, group)) = clicked_group {
+            self.select_group(kind, group);
+        }
         if new_meter {
             self.open_new_meter_form();
         }
@@ -279,6 +321,10 @@ impl GuiApp {
     fn draw_resumen(&mut self, ui: &mut Ui) {
         let palette = self.palette.clone();
         let lang = self.lang;
+        if self.selected_group.is_some() {
+            self.draw_resumen_group(ui);
+            return;
+        }
         let Some(meter) = self.selected_meter_cloned() else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(lang.t("Aún no hay medidores. Crea el primero con '+ Nuevo medidor'.", "No meters yet. Create the first with '+ New meter'.")).color(palette.muted));
@@ -562,11 +608,387 @@ impl GuiApp {
             });
     }
 
+    fn draw_resumen_group(&mut self, ui: &mut Ui) {
+        let palette = self.palette.clone();
+        let lang = self.lang;
+        let today = self.today;
+        let Some((kind, group)) = self.selected_group.clone() else { return };
+        let meters = self.selected_group_meters();
+        let group_name = group.as_deref().unwrap_or(lang.t("Sin grupo", "Ungrouped"));
+        let kind_label = match (kind, lang) {
+            (MeterKind::Electricity, Lang::Es) => "Electricidad",
+            (MeterKind::Electricity, Lang::En) => "Electricity",
+            (MeterKind::Water, Lang::Es) => "Agua",
+            (MeterKind::Water, Lang::En) => "Water",
+        };
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(lang.t("Resumen del grupo", "Group summary")).size(20.0).strong().color(palette.accent));
+                ui.label(RichText::new(format!("{} · {}", kind_label, group_name)).size(16.0).strong().color(palette.fg));
+                ui.label(RichText::new(format!("{} {}", meters.len(), lang.t("medidor(es) · datos combinados", "meter(s) · combined data"))).color(palette.muted));
+            });
+            if meters.is_empty() {
+                ui.add_space(12.0);
+                ui.label(RichText::new(lang.t("Sin medidores en este grupo.", "No meters in this group.")).color(palette.muted));
+                return;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    lang.t("Medidores", "Meters"),
+                    meters.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(" · ")
+                ))
+                .size(11.0)
+                .color(palette.muted),
+            );
+            let pts = self.group_points(&meters);
+            let last_day = pts.iter().rev().find(|p| p.consumption.is_some()).cloned();
+            let last_reading = meters
+                .iter()
+                .flat_map(|m| self.db.list_registers(m.id).unwrap_or_default())
+                .flat_map(|r| self.db.list_readings(r.id).unwrap_or_default())
+                .map(|r| r.reading_date)
+                .max();
+            let (m_start, m_end) = month_range(today);
+            let month_sum = sum_range(&pts, m_start, today);
+            let forecast = period_forecast(&pts, m_start, m_end, today, 14);
+            let week_start = today - Duration::days(6);
+            let week_sum = sum_range(&pts, week_start, today);
+            let unit = kind.default_unit();
+            let dec = match kind {
+                MeterKind::Electricity => 1usize,
+                MeterKind::Water => 3usize,
+            };
+            let status = match last_reading {
+                None => lang.t("Sin lecturas para este grupo.", "No readings for this group.").to_string(),
+                Some(d) => format!(
+                    "{} {}",
+                    lang.t("Última lectura del grupo:", "Latest reading in group:"),
+                    fmt_date(d, lang)
+                ),
+            };
+            ui.add_space(4.0);
+            ui.label(RichText::new(status).color(if last_reading.is_none() { palette.warn } else { palette.muted }));
+            ui.add_space(8.0);
+
+            // Combined stat cards.
+            let mut has_tariff = false;
+            let mut month_cost = 0.0f64;
+            let mut cycle_cost = 0.0f64;
+            let mut cycle_usage = 0.0f64;
+            let mut cycle_meters = 0usize;
+            let mut cycle_label = String::new();
+            for m in &meters {
+                if self.db.get_tariff(m.id).ok().flatten().is_some() {
+                    has_tariff = true;
+                    month_cost += meter_cost_for_range(&self.db, m.id, m_start, today)
+                        .map(|c| c.total)
+                        .unwrap_or(0.0);
+                    if let Ok(Some(c)) = cycle_for_meter(&self.db, m.id, today) {
+                        if let Ok(cb) = meter_cost_for_range(&self.db, m.id, c.start, today.min(c.last_day())) {
+                            cycle_cost += cb.total;
+                            cycle_usage += cb.usage;
+                            cycle_meters += 1;
+                            if cycle_label.is_empty() {
+                                cycle_label = format!("{} – {}", c.start.format("%d %b"), c.last_day().format("%d %b"));
+                            }
+                        }
+                    }
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                let last_val = match &last_day {
+                    Some(p) => format!("{} {}", fmt_num(p.consumption.unwrap_or(0.0), dec), unit),
+                    None => "—".to_string(),
+                };
+                let last_sub = match &last_day {
+                    Some(p) => format!("{}{}", fmt_date(p.date, lang), if p.consumption_estimated { " ~" } else { "" }),
+                    None => lang.t("requiere 2 lecturas", "needs 2 readings").to_string(),
+                };
+                stat_card(ui, &palette, lang.t("Último día", "Last day"), &last_val, &last_sub, palette.highlight);
+                let week_val = if pts.iter().any(|p| p.consumption.is_some()) {
+                    format!("{} {}", fmt_num(week_sum.total, dec), unit)
+                } else {
+                    "—".to_string()
+                };
+                let week_sub = format!(
+                    "{} {} {}/{} · {} {}",
+                    lang.t("prom", "avg"),
+                    fmt_num(week_sum.total / 7.0, 2),
+                    lang.t("día", "day"),
+                    lang.t("grupo", "group"),
+                    meters.len(),
+                    lang.t("med.", "meter(s)")
+                );
+                stat_card(ui, &palette, lang.t("Últimos 7 días", "Last 7 days"), &week_val, &week_sub, palette.accent);
+                let month_val = format!("{} {}", fmt_num(month_sum.total, dec), unit);
+                let month_sub = match &forecast {
+                    Some(f) => format!("{}: {} {}", lang.t("proyectado", "projected"), fmt_num(f.projected, dec), unit),
+                    None => format!("{} – {}", m_start.format("%d %b"), today.format("%d %b")),
+                };
+                stat_card(ui, &palette, lang.t("Mes actual", "This month"), &month_val, &month_sub, palette.highlight);
+                let cost_val = if cycle_meters > 0 && cycle_usage > 0.0 {
+                    format!("${}", fmt_num(cycle_cost, 2))
+                } else if has_tariff {
+                    format!("${}", fmt_num(month_cost, 2))
+                } else {
+                    "—".to_string()
+                };
+                let cost_sub = if cycle_meters > 0 {
+                    format!(
+                        "{} {} {} · {} {} · {}: ${:.2}",
+                        fmt_num(cycle_usage, dec),
+                        unit,
+                        cycle_label,
+                        lang.t("medidores con tarifa", "meter(s) with tariff"),
+                        cycle_meters,
+                        lang.t("mes", "month"),
+                        month_cost
+                    )
+                } else {
+                    lang.t("Sin tarifa", "No tariff").to_string()
+                };
+                stat_card(ui, &palette, lang.t("Ciclo actual", "Current cycle"), &cost_val, &cost_sub, palette.ok);
+            });
+            ui.add_space(8.0);
+
+            // Combined 7-day chart.
+            let chart_start = today - Duration::days(6);
+            let mut values: Vec<Option<f64>> = (0..7)
+                .map(|i| {
+                    let d = chart_start + Duration::days(i);
+                    pts.iter().find(|p| p.date == d).and_then(|p| p.consumption)
+                })
+                .collect();
+            let mut labels: Vec<String> = (0..7).map(|i| (chart_start + Duration::days(i)).format("%d %b").to_string()).collect();
+            if values.iter().all(|v| v.is_none()) && pts.iter().any(|p| p.consumption.is_some()) {
+                let avail: Vec<&DailyPoint> = pts.iter().filter(|p| p.consumption.is_some()).rev().take(7).collect();
+                values = avail.iter().rev().map(|p| p.consumption).collect();
+                labels = avail.iter().rev().map(|p| p.date.format("%d %b").to_string()).collect();
+            }
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(8)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} · {} {}",
+                            lang.t("Consumo diario combinado · últimos 7 días", "Combined daily usage · last 7 days"),
+                            group_name,
+                            meters.len(),
+                            lang.t("medidores", "meters")
+                        ))
+                        .strong()
+                        .color(palette.fg),
+                    );
+                    if values.iter().any(|v| v.is_some()) {
+                        daily_bars(ui, &palette, &values, &labels, palette.kind_color(kind), 190.0);
+                    } else {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(lang.t("Sin consumo calculable en este grupo todavía.", "No calculable usage in this group yet.")).color(palette.muted));
+                        });
+                        ui.add_space(30.0);
+                    }
+                });
+            ui.add_space(10.0);
+
+            // Combined alerts: missing dates per register, anomalies and targets.
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(8)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(lang.t("Alertas y metas del grupo", "Group alerts and targets")).strong().color(palette.accent));
+                    let mut lines = 0usize;
+                    for m in &meters {
+                        for r in self.db.list_registers(m.id).unwrap_or_default().into_iter().filter(|r| r.enabled) {
+                            let readings = self.db.list_readings(r.id).unwrap_or_default();
+                            match readings.last() {
+                                None => {
+                                    lines += 1;
+                                    ui.label(RichText::new(format!("! {} · {}: {}", m.name, r.name, lang.t("sin lecturas para este registro.", "no readings for this register."))).color(palette.warn));
+                                }
+                                Some(last) if last.reading_date < today => {
+                                    let mut missing = Vec::new();
+                                    let mut x = last.reading_date + Duration::days(1);
+                                    while x <= today {
+                                        missing.push(x);
+                                        x += Duration::days(1);
+                                    }
+                                    lines += 1;
+                                    let heading = format!(
+                                        "! {} · {} — {} {} {}",
+                                        m.name,
+                                        r.name,
+                                        lang.t("Faltan", "Missing"),
+                                        missing.len(),
+                                        lang.t("fecha(s) de lectura:", "reading date(s):")
+                                    );
+                                    ui.label(RichText::new(heading).strong().color(palette.warn));
+                                    let shown = missing.len().min(31);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (i, d) in missing.iter().take(shown).enumerate() {
+                                            ui.label(RichText::new(format!("{}. {}", i + 1, fmt_date(*d, lang))).size(12.0).color(palette.warn));
+                                        }
+                                    });
+                                    if missing.len() > shown {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "+ {} {} (total {})",
+                                                missing.len() - shown,
+                                                lang.t("fecha(s) más sin lectura", "more missing date(s)"),
+                                                missing.len()
+                                            ))
+                                            .size(11.0)
+                                            .color(palette.muted),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for a in detect_anomalies(&pts, AnomalyOptions::default()).into_iter().rev().take(2) {
+                        lines += 1;
+                        ui.label(
+                            RichText::new(format!(
+                                "^ {} {}: {} {} ({} {})",
+                                lang.t("Salto el", "Spike on"),
+                                fmt_date(a.date, lang),
+                                fmt_num(a.value, dec),
+                                unit,
+                                lang.t("habitual", "usual"),
+                                fmt_num(a.baseline_median, dec)
+                            ))
+                            .color(palette.warn),
+                        );
+                    }
+                    let ids: Vec<i64> = meters.iter().map(|m| m.id).collect();
+                    for s in evaluate_targets(&self.db, today).unwrap_or_default().into_iter().filter(|s| ids.contains(&s.meter_id) && s.state != TargetState::Ok).take(4) {
+                        lines += 1;
+                        let color = if s.state == TargetState::Exceeded { palette.err } else { palette.warn };
+                        let mark = if s.state == TargetState::Exceeded { "x" } else { "!" };
+                        ui.label(
+                            RichText::new(format!("{} {}: {}% ({})", mark, s.target_label(), fmt_num(s.pct, 0), fmt_num(s.current, dec)))
+                                .color(color),
+                        );
+                    }
+                    if !has_tariff {
+                        lines += 1;
+                        ui.label(RichText::new(lang.t("Sin tarifa configurada para los medidores del grupo.", "No tariff configured for the meters in this group.")).color(palette.warn));
+                    }
+                    if lines == 0 {
+                        ui.label(RichText::new(lang.t("Sin alertas. Lecturas y metas del grupo en orden.", "No alerts. Group readings and targets on track.")).color(palette.ok));
+                    }
+                });
+        });
+    }
+
     // ------------------------------------------------------------ Gráficas
 
     fn draw_graficas(&mut self, ui: &mut Ui) {
         let palette = self.palette.clone();
         let lang = self.lang;
+        if let Some((gkind, group)) = self.selected_group.clone() {
+            let meters = self.selected_group_meters();
+            let group_label = format!(
+                "{} · {}",
+                match (gkind, lang) {
+                    (MeterKind::Electricity, Lang::Es) => "Electricidad",
+                    (MeterKind::Electricity, Lang::En) => "Electricity",
+                    (MeterKind::Water, Lang::Es) => "Agua",
+                    (MeterKind::Water, Lang::En) => "Water",
+                },
+                group.as_deref().unwrap_or(lang.t("Sin grupo", "Ungrouped"))
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(lang.t("Gráficas", "Charts")).size(20.0).strong().color(palette.accent));
+                ui.label(RichText::new(format!("{}: {}", lang.t("Grupo", "Group"), group_label)).strong().color(palette.fg));
+                ui.label(RichText::new(format!("{} {}", meters.len(), lang.t("medidor(es) · datos combinados", "meter(s) · combined data"))).color(palette.muted));
+                ui.separator();
+                for g in [Granularity::Day, Granularity::Week, Granularity::Month] {
+                    let label = match (g, lang) {
+                        (Granularity::Day, Lang::Es) => "Día",
+                        (Granularity::Day, Lang::En) => "Day",
+                        (Granularity::Week, Lang::Es) => "Semana",
+                        (Granularity::Week, Lang::En) => "Week",
+                        (Granularity::Month, Lang::Es) => "Mes",
+                        (Granularity::Month, Lang::En) => "Month",
+                    };
+                    if ui.selectable_label(self.gran == g, label).clicked() {
+                        self.gran = g;
+                    }
+                }
+                ui.separator();
+                if ui.selectable_label(!self.chart_bars, lang.t("Líneas", "Lines")).clicked() {
+                    self.chart_bars = false;
+                }
+                if ui.selectable_label(self.chart_bars, lang.t("Barras", "Bars")).clicked() {
+                    self.chart_bars = true;
+                }
+            });
+            let pts = self.group_points(&meters);
+            let mut dates: Vec<NaiveDate> = Vec::new();
+            let mut values: Vec<Option<f64>> = Vec::new();
+            if self.gran == Granularity::Day {
+                let start = pts.len().saturating_sub(90);
+                for p in &pts[start..] {
+                    dates.push(p.date);
+                    values.push(p.consumption);
+                }
+            } else {
+                let buckets = aggregate(&pts, self.gran);
+                for b in buckets.iter().rev().take(60).rev() {
+                    dates.push(b.start);
+                    values.push(Some(b.value));
+                }
+            }
+            let total: f64 = values.iter().filter_map(|v| *v).sum();
+            let any = values.iter().any(|v| v.is_some());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} {} {} · {} {}",
+                    lang.t("Total combinado visible:", "Combined visible total:"),
+                    fmt_num(total, 2),
+                    gkind.default_unit(),
+                    lang.t("puntos", "points"),
+                    dates.len()
+                ))
+                .color(palette.muted),
+            );
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(8)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    if any {
+                        history_chart(ui, &palette, &dates, &values, self.chart_bars, palette.kind_color(gkind), 330.0);
+                    } else {
+                        ui.add_space(60.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(lang.t("Sin consumo calculable para este grupo.", "No calculable usage for this group.")).color(palette.muted));
+                        });
+                        ui.add_space(60.0);
+                    }
+                });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(lang.t(
+                    "Consumo diario sumado de todos los medidores del grupo. Cambia entre Día / Semana / Mes y Líneas / Barras.",
+                    "Daily usage summed across every meter in the group. Switch between Day / Week / Month and Lines / Bars.",
+                ))
+                .size(11.0)
+                .color(palette.muted),
+            );
+            return;
+        }
         let Some(meter) = self.selected_meter_cloned() else {
             ui.label(lang.t("Selecciona un medidor.", "Select a meter."));
             return;

@@ -350,4 +350,23 @@ class LogicTest {
         assertFalse(shouldAutoAssignExactSerial(null, 100, true, 3))
     }
 
+    @Test fun groupCombinesMetersAndMissingDates() {
+        val data = AppData()
+        val a = Store.addMeter(data, "Luz A", "electricity", "DEMO-A1", "Casa", "digital", 0, null)
+        val b = Store.addMeter(data, "Luz B", "electricity", "DEMO-B1", "Casa", "digital", 0, null)
+        Store.addMeter(data, "Agua", "water", "DEMO-W1", "Casa", "mechanical", 3, null)
+        val ra = Store.defaultRegister(a)!!
+        val rb = Store.defaultRegister(b)!!
+        Store.upsertReading(data, ra, "2026-01-01", 100.0, "manual", null, null)
+        Store.upsertReading(data, ra, "2026-01-04", 130.0, "manual", null, null)
+        Store.upsertReading(data, rb, "2026-01-01", 200.0, "manual", null, null)
+        Store.upsertReading(data, rb, "2026-01-04", 260.0, "manual", null, null)
+        val group = groupMeters(data, "electricity", "casa")
+        assertEquals(listOf(a.id, b.id), group.map { it.id })
+        val pts = groupPoints(group, d("2026-01-04"))
+        assertEquals(90.0, pts.sumOf { it.consumption ?: 0.0 }, 1e-9)
+        assertEquals(listOf(d("2026-01-05"), d("2026-01-06")), missingReadingDates(d("2026-01-04"), d("2026-01-06")))
+        assertEquals(emptyList<LocalDate>(), missingReadingDates(null, d("2026-01-06")))
+    }
+
 }

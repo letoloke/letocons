@@ -593,7 +593,7 @@ impl App {
         let t = self.theme();
         let _ = t;
         match self.screen {
-            Screen::Dashboard => " ↑↓/[ ] medidor · Shift+↑↓ ordenar · v grupo/medidor · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · Esc Resumen · ? ayuda · q salir".into(),
+            Screen::Dashboard => " ↑↓/[ ] medidor · clic grupo / { } grupo · v grupo/medidor · Shift+↑↓ ordenar · r registro · a lectura · f foto · i importar · 1-9/Tab secciones · Esc Resumen · ? ayuda · q salir".into(),
             Screen::Charts => " ↑↓/[ ] medidor · g periodo · m línea/barras · c comparar · ←→ mover · Inicio hoy · r registro · a lectura · ? ayuda".into(),
             Screen::History => {
                 if self.history_sheet {
@@ -634,6 +634,7 @@ impl App {
         let li = inner(area);
         frame.render_widget(block, area);
         self.meter_hits.clear();
+        self.group_hits.clear();
         if total == 0 {
             let p = Paragraph::new(tr_text("Sin medidores.\nVe a Medidores (4) y pulsa a.")).style(fg(t, t.muted));
             frame.render_widget(p, li);
@@ -646,17 +647,37 @@ impl App {
             .unwrap_or(0);
         let h = li.height as usize;
         let offset = if h == 0 || sel_row < h { 0 } else { sel_row + 1 - h };
+        let mut row_kind = MeterKind::Electricity;
         for (row, item) in rows.iter().skip(offset).take(h).enumerate() {
             let y = li.y + row as u16;
             match item {
                 MeterTreeRow::Kind { kind, count } => {
+                    row_kind = *kind;
                     let line = format!("▾ {} ({})", kind.label(), count);
                     put(frame.buffer_mut(), li, li.x, y, &clip(&line, li.width as usize), bold(t, t.accent));
                 }
                 MeterTreeRow::Group { name, count, .. } => {
                     let label = name.as_deref().unwrap_or("Sin grupo");
-                    let line = format!("  ▾ {} ({})", label, count);
-                    put(frame.buffer_mut(), li, li.x, y, &clip(&line, li.width as usize), fg(t, t.muted));
+                    let is_sel_group = self.dashboard_group_view
+                        && self.group_kind == row_kind
+                        && match name {
+                            Some(g) => self.group_filter.as_deref().map(|f| !f.is_empty() && f.eq_ignore_ascii_case(g)).unwrap_or(false),
+                            None => self.group_filter.as_deref().map(|f| f.is_empty()).unwrap_or(false),
+                        };
+                    let line = if is_sel_group {
+                        format!("  ▾ {} ({}) · grupo", label, count)
+                    } else {
+                        format!("  ▾ {} ({})", label, count)
+                    };
+                    put(
+                        frame.buffer_mut(),
+                        li,
+                        li.x,
+                        y,
+                        &clip(&line, li.width as usize),
+                        if is_sel_group { bold(t, t.accent) } else { fg(t, t.muted) },
+                    );
+                    self.group_hits.push((y, li.x, li.x + li.width - 1, row_kind, name.clone()));
                 }
                 MeterTreeRow::Meter(m) => {
                     let selected = Some(m.id) == sel_id;
@@ -1146,6 +1167,23 @@ impl App {
         }
         let reg = self.selected_register().unwrap_or_else(|| regs[0].clone());
         let today = self.today;
+        let group_mode = self.dashboard_group_view && !self.context_meters().is_empty();
+        let group_pts: Vec<DailyPoint> = if group_mode {
+            group_kind_map(self, &self.context_meters(), self.group_kind, today)
+                .into_iter()
+                .map(|(date, v)| DailyPoint {
+                    date,
+                    consumption: Some(v),
+                    cumulative: None,
+                    cumulative_estimated: false,
+                    consumption_estimated: false,
+                    reading_id: None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let compare_view = self.compare && !group_mode;
         let anchor = chart_anchor(today, self.chart_gran, self.chart_offset);
         let n_buckets = match self.chart_gran {
             Granularity::Day => 30usize,
@@ -1165,7 +1203,22 @@ impl App {
         }
         let mut chart_series: Vec<ChartSeries> = Vec::new();
         let mut bucket_starts: Vec<NaiveDate> = Vec::new();
-        if self.compare {
+        if group_mode {
+            let buckets: Vec<UsageBucket> = aggregate(&group_pts, gran).into_iter().filter(|b| b.start <= cutoff).collect();
+            let tail: Vec<UsageBucket> = buckets.into_iter().rev().take(n_buckets).collect::<Vec<_>>().into_iter().rev().collect();
+            bucket_starts = tail.iter().map(|b| b.start).collect();
+            let values: Vec<Option<f64>> = tail.iter().map(|b| Some(b.value)).collect();
+            let total = tail.iter().map(|b| b.value).sum();
+            let estimated = tail.iter().map(|b| b.estimated_days).sum();
+            let count = tail.len();
+            chart_series.push(ChartSeries {
+                label: format!("Grupo {} · {} medidor(es)", self.group_filter_label(), self.context_meters().len()),
+                values,
+                total,
+                avg: if count > 0 { total / count as f64 } else { 0.0 },
+                estimated_days: estimated,
+            });
+        } else if compare_view {
             // First pass: collect the union of bucket starts across all comparable registers.
             let mut maps: Vec<(String, BTreeMap<NaiveDate, UsageBucket>)> = Vec::new();
             for (m, rlist) in self.meters_and_registers() {
@@ -1224,22 +1277,30 @@ impl App {
             .constraints([Constraint::Length(2), Constraint::Min(10), Constraint::Length(5)])
             .split(area);
         let ctrl_area = rows[0];
-        let c1 = Line::from(vec![
-            Span::styled("Medidor: ", fg(&t, t.muted)),
-            Span::styled(meter.name.clone(), bold(&t, t.accent)),
-            Span::styled("  [ ]  ", fg(&t, t.muted)),
-            Span::styled("Registro: ", fg(&t, t.muted)),
-            Span::styled(reg.name.clone(), bold(&t, t.fg)),
-            Span::styled("  (r)  ", fg(&t, t.muted)),
-            Span::styled(if self.compare { format!("Comparando {} registros de {}", chart_series.len(), meter.kind.label()) } else { format!("Vista individual") }, fg(&t, if self.compare { t.ok } else { t.muted })),
-        ]);
+        let c1 = if group_mode {
+            Line::from(vec![
+                Span::styled("Grupo: ", fg(&t, t.muted)),
+                Span::styled(self.group_filter_label(), bold(&t, t.accent)),
+                Span::styled(format!("  ·  {} medidor(es)  ·  datos combinados (v)", self.context_meters().len()), fg(&t, t.ok)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("Medidor: ", fg(&t, t.muted)),
+                Span::styled(meter.name.clone(), bold(&t, t.accent)),
+                Span::styled("  [ ]  ", fg(&t, t.muted)),
+                Span::styled("Registro: ", fg(&t, t.muted)),
+                Span::styled(reg.name.clone(), bold(&t, t.fg)),
+                Span::styled("  (r)  ", fg(&t, t.muted)),
+                Span::styled(if compare_view { format!("Comparando {} registros de {}", chart_series.len(), meter.kind.label()) } else { format!("Vista individual") }, fg(&t, if compare_view { t.ok } else { t.muted })),
+            ])
+        };
         let c2 = Line::from(vec![
             Span::styled("Periodo: ", fg(&t, t.muted)),
             Span::styled(format!("{} (g)", gran.label()), bold(&t, t.highlight)),
             Span::styled("  ·  Vista: ", fg(&t, t.muted)),
             Span::styled(format!("{} (m)", if self.chart_mode == ChartMode::Line { "Línea" } else { "Barras" }), bold(&t, t.highlight)),
             Span::styled("  ·  Comparar: ", fg(&t, t.muted)),
-            Span::styled(if self.compare { "Sí (c)" } else { "No (c)" }, bold(&t, if self.compare { t.ok } else { t.highlight })),
+            Span::styled(if compare_view { "Sí (c)" } else { "No (c)" }, bold(&t, if compare_view { t.ok } else { t.highlight })),
             Span::styled("  ·  Ventana: ", fg(&t, t.muted)),
             Span::styled(format!("{} → {}", labels.first().cloned().unwrap_or_default(), labels.last().cloned().unwrap_or_default()), fg(&t, t.fg)),
             Span::styled("  ·  ←→ mover, Inicio = hoy", fg(&t, t.muted)),
@@ -1255,7 +1316,9 @@ impl App {
             Layout::default().direction(Direction::Horizontal).constraints([Constraint::Min(40)]).split(mid)
         };
         let chart_panel_area = mid_cols[0];
-        let chart_title = if self.compare {
+        let chart_title = if group_mode {
+            format!("Consumo combinado del grupo · {} · {}", self.group_filter_label(), gran.label())
+        } else if compare_view {
             format!("Comparación · {} · {}", meter.kind.label(), gran.label())
         } else {
             format!("Consumo por {} · {}", gran.label().to_lowercase(), reg.name)
@@ -1269,8 +1332,8 @@ impl App {
         } else {
             let max_v = chart_series.iter().flat_map(|s| s.values.iter().filter_map(|v| *v)).fold(0.0f64, f64::max).max(0.001);
             let series: Vec<Vec<Option<f64>>> = chart_series.iter().map(|s| s.values.clone()).collect();
-            let mode = if self.compare { ChartMode::Line } else { self.chart_mode };
-            let bar_color = if self.compare { None } else { kind_bar_color(meter.kind) };
+            let mode = if compare_view { ChartMode::Line } else { self.chart_mode };
+            let bar_color = if compare_view { None } else { kind_bar_color(meter.kind) };
             draw_chart(frame, ci, self, &series, &labels, mode, nice_max(max_v * 1.08), bar_color);
         }
         if show_cal {
@@ -1280,11 +1343,11 @@ impl App {
 
         // Stats / legend.
         let stats_area = rows[2];
-        let stats_title = if self.compare { "Series comparadas" } else { "Estadísticas de la ventana" };
+        let stats_title = if compare_view { "Series comparadas" } else { "Estadísticas de la ventana" };
         frame.render_widget(panel(stats_title, &t, false), stats_area);
         let si = inner(stats_area);
         let mut lines: Vec<Line> = Vec::new();
-        if self.compare {
+        if compare_view {
             for (i, s) in chart_series.iter().enumerate().take(si.height as usize) {
                 let color = series_color(&t, i);
                 lines.push(Line::from(vec![
@@ -1305,14 +1368,15 @@ impl App {
                 Span::styled(format!("  ·  Días estimados por interpolación: {}", s.estimated_days), fg(&t, if s.estimated_days > 0 { t.warn } else { t.muted })),
             ]));
             if let Some((idx, v)) = s.values.iter().enumerate().filter_map(|(i, v)| v.map(|x| (i, x))).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)) {
-                let f = period_forecast(&full_points(self, reg.id, today), month_range(today).0, month_range(today).1, today, 14);
+                let pts_fc = if group_mode { group_pts.clone() } else { full_points(self, reg.id, today) };
+                let f = period_forecast(&pts_fc, month_range(today).0, month_range(today).1, today, 14);
                 lines.push(Line::from(vec![
                     Span::styled("Máximo: ", fg(&t, t.muted)),
                     Span::styled(format!("{} en {}", fmt_qty_unit(v, meter.kind), labels.get(idx).cloned().unwrap_or_default()), fg(&t, t.fg)),
                     Span::styled(format!("  ·  Proyección del mes: {}", f.map(|x| fmt_qty_unit(x.projected, meter.kind)).unwrap_or_else(|| "—".into())), fg(&t, t.muted)),
                 ]));
             }
-            let pts = full_points(self, reg.id, today);
+            let pts = if group_mode { group_pts.clone() } else { full_points(self, reg.id, today) };
             let anomalies: Vec<Anomaly> = detect_anomalies(&pts, AnomalyOptions::default());
             if let Some(a) = anomalies.iter().rev().find(|a| (today - a.date).num_days() <= 30) {
                 lines.push(Line::from(Span::styled(
@@ -2516,12 +2580,12 @@ impl App {
                 "[ ]                     medidor anterior / siguiente",
                 "r                       siguiente registro del medidor",
                 "Esc                     volver a Resumen (no cierra la app)      ·      q / Ctrl+C salir",
-                "Ratón: clic en pestañas y medidores; rueda para mover selección o ventana",
+                "Ratón: clic en pestañas, grupos y medidores; rueda para mover selección o ventana",
             ]),
             ("Resumen", &[
-                "↑↓ o clic               elegir medidor (también [ ])",
+                "↑↓ o clic               elegir medidor (también [ ]) · clic en un grupo muestra sus datos combinados",
                 "a                       añadir lectura manual",
-                "v                       alternar vista de medidor ↔ vista combinada del grupo seleccionado",
+                "v                       alternar vista de medidor ↔ vista combinada del grupo seleccionado\n{ }                     grupo anterior / siguiente (vista combinada)",
                 "Shift+↑ / Shift+↓       mover el medidor seleccionado arriba/abajo en la lista",
                 "f                       ir a Fotos (OCR + confirmación)",
                 "i                       ir a Importar (CSV / Excel)",

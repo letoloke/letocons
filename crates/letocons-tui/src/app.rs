@@ -421,6 +421,8 @@ pub struct App {
     pub should_quit: bool,
     pub tab_hits: Vec<(u16, u16, u16, Screen)>,
     pub meter_hits: Vec<(u16, u16, u16, i64)>,
+    /// Clickable group rows in the meter tree: (row, x0, x1, kind, group name; None = ungrouped).
+    pub group_hits: Vec<(u16, u16, u16, MeterKind, Option<String>)>,
 }
 
 impl App {
@@ -470,6 +472,7 @@ impl App {
             should_quit: false,
             tab_hits: Vec::new(),
             meter_hits: Vec::new(),
+            group_hits: Vec::new(),
         };
         crate::i18n::set_language(&app.config.language);
         let seeded_now = if app.db.list_meters(true)?.is_empty() && !seed::is_seeded(&app.db) {
@@ -727,6 +730,60 @@ impl App {
     }
 
     /// Move the selected meter one position up/down in the visible list (Shift+↑/↓ on Resumen).
+    /// Select a group (kind + location; None = ungrouped) and show its combined data.
+    pub fn select_group(&mut self, kind: MeterKind, group: Option<String>) {
+        self.group_kind = kind;
+        self.group_filter = Some(group.as_deref().map(str::trim).unwrap_or("").to_string());
+        self.dashboard_group_view = true;
+        let first = self.context_meters().into_iter().next();
+        if let Some(m) = first {
+            self.set_meter(m.id);
+            // set_meter syncs the group from the meter; keep the explicitly chosen group.
+            self.group_kind = kind;
+            self.group_filter = Some(group.as_deref().map(str::trim).unwrap_or("").to_string());
+        }
+    }
+
+    /// Cycle through all populated kind/group entries in tree order.
+    pub fn cycle_group(&mut self, delta: isize) {
+        let mut groups: Vec<(MeterKind, Option<String>)> = Vec::new();
+        let all = self.meters();
+        for kind in [MeterKind::Electricity, MeterKind::Water] {
+            let of_kind: Vec<Meter> = all.iter().filter(|m| m.kind == kind).cloned().collect();
+            if of_kind.is_empty() {
+                continue;
+            }
+            let mut group_names: Vec<String> = self.db.list_groups(kind).unwrap_or_default();
+            for m in &of_kind {
+                if let Some(loc) = m.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !group_names.iter().any(|g| g.eq_ignore_ascii_case(loc)) {
+                        group_names.push(loc.to_string());
+                    }
+                }
+            }
+            for g in group_names {
+                if of_kind.iter().any(|m| m.location.as_deref().map(|l| l.trim().eq_ignore_ascii_case(&g)).unwrap_or(false)) {
+                    groups.push((kind, Some(g)));
+                }
+            }
+            if of_kind.iter().any(|m| m.location.as_deref().map(|l| l.trim().is_empty()).unwrap_or(true)) {
+                groups.push((kind, None));
+            }
+        }
+        if groups.is_empty() {
+            return;
+        }
+        let cur_filter = self.group_filter.clone().unwrap_or_default();
+        let cur = groups.iter().position(|(k, n)| *k == self.group_kind && n.as_deref().unwrap_or("").eq_ignore_ascii_case(&cur_filter));
+        let next = match cur {
+            Some(i) => ((i as isize + delta).rem_euclid(groups.len() as isize)) as usize,
+            None => if delta >= 0 { 0 } else { groups.len() - 1 },
+        };
+        let (kind, name) = groups[next].clone();
+        self.select_group(kind, name);
+        self.toast(format!("Vista de grupo: {}", self.group_filter_label()), ToastKind::Info);
+    }
+
     pub fn move_meter_order(&mut self, delta: isize) {
         let visible = self.visible_meters();
         if visible.len() < 2 {
@@ -1182,6 +1239,8 @@ impl App {
                     let msg = if self.dashboard_group_view { "Vista de grupo activada" } else { "Vista de medidor activada" };
                     self.toast(msg, ToastKind::Info);
                 }
+                KeyCode::Char('}') => self.cycle_group(1),
+                KeyCode::Char('{') => self.cycle_group(-1),
                 KeyCode::Enter => self.set_screen(Screen::Charts),
                 KeyCode::Char('a') => self.open_add_reading_form(),
                 KeyCode::Char('f') => self.set_screen(Screen::Photos),
@@ -1343,7 +1402,13 @@ impl App {
                     }
                 }
                 if matches!(self.screen, Screen::Dashboard | Screen::Charts | Screen::History | Screen::Meters | Screen::Costs) {
+                    if let Some((_, _, _, kind, group)) = self.group_hits.iter().find(|(y, x0, x1, _, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1).cloned() {
+                        self.select_group(kind, group);
+                        self.set_screen(Screen::Dashboard);
+                        return;
+                    }
                     if let Some((_, _, _, id)) = self.meter_hits.iter().find(|(y, x0, x1, _)| *y == ev.row && ev.column >= *x0 && ev.column <= *x1) {
+                        self.dashboard_group_view = false;
                         self.set_meter(*id);
                         if self.screen == Screen::Meters {
                             self.meters_focus_meters = true;
