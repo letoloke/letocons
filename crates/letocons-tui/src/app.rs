@@ -196,6 +196,7 @@ pub enum FormAction {
     ExportCsv,
     ExportBundle,
     ImportBundle,
+    BackupWipe,
 }
 
 #[derive(Debug, Clone)]
@@ -1426,6 +1427,7 @@ impl App {
                 KeyCode::Char('e') => self.open_export_csv_form(),
                 KeyCode::Char('z') => self.open_export_bundle_form(),
                 KeyCode::Char('i') => self.open_import_bundle_form(),
+                KeyCode::Char('r') => self.open_backup_wipe_form(),
                 KeyCode::Char('c') => match self.backup_db() {
                     Ok(Some(p)) => {
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("respaldo").to_string();
@@ -2968,6 +2970,22 @@ impl App {
         self.overlay = Some(Overlay::Form(form));
     }
 
+    fn open_backup_wipe_form(&mut self) {
+        let path = self.home_dir().join(format!("letocons-backup-{}.zip", Utc::now().format("%Y%m%d-%H%M%S")));
+        let form = Form {
+            title: "Backup completo y borrar todo".into(),
+            fields: vec![Field::text(
+                "Archivo ZIP",
+                &path.to_string_lossy(),
+                "ZIP con SQLite completo, paquete portable, fotos y manifest; se verifica antes de borrar",
+            )],
+            focus: 0,
+            action: FormAction::BackupWipe,
+            error: None,
+        };
+        self.overlay = Some(Overlay::Form(form));
+    }
+
     // ------------------------------------------------------------ form submission
 
     fn form_error(&mut self, mut form: Form, msg: impl Into<String>) {
@@ -3473,6 +3491,46 @@ impl App {
                     rep.meters,
                     rep.readings,
                     path.display()
+                ))
+            }
+            FormAction::BackupWipe => {
+                let raw = trimmed(0);
+                if raw.is_empty() {
+                    return Err(anyhow::anyhow!("escribe la ruta del backup .zip"));
+                }
+                let path = self.resolve_user_path(&raw);
+                let rep = letocons_core::backup::write_full_backup(
+                    &self.db,
+                    &self.paths.data_dir,
+                    &path,
+                    env!("CARGO_PKG_VERSION"),
+                )?;
+                let ver = letocons_core::backup::verify_full_backup(&path)?;
+                if ver.meters != rep.meters
+                    || ver.registers != rep.registers
+                    || ver.readings != rep.readings
+                    || ver.photos != rep.photos
+                    || ver.groups != rep.groups
+                {
+                    return Err(anyhow::anyhow!("la verificación del backup no coincide con los datos originales"));
+                }
+                let _ = letocons_core::backup::cleanup_partial_backups(&self.paths.data_dir);
+                let backup_dir = self.backup_dir();
+                let _ = letocons_core::backup::wipe_local_data(&self.db, &self.paths.data_dir, &backup_dir, &path)?;
+                self.config.sync_token = letocons_core::sync::generate_token();
+                save_config(&self.paths.config_path, &self.config)?;
+                self.selected_meter_id = None;
+                self.register_idx = 0;
+                self.history_sel = 0;
+                self.group_filter = None;
+                self.dashboard_group_view = false;
+                self.reset_sheet_state();
+                self.sync_server = None;
+                self.sync_generation = 0;
+                self.start_sync_server(false);
+                Ok(format!(
+                    "Backup verificado: {} medidores, {} lecturas, {} fotos → {}. Todos los datos locales fueron borrados; emparejamiento LAN reiniciado.",
+                    rep.meters, rep.readings, rep.photos, path.display()
                 ))
             }
             FormAction::ImportBundle => {

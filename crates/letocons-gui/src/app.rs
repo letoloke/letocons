@@ -21,6 +21,7 @@ use letocons_core::exchange::{
 };
 use letocons_core::model::*;
 use letocons_core::seed;
+use letocons_core::backup::{verify_full_backup, wipe_local_data, write_full_backup};
 use letocons_core::serial::{match_serial_text, suggest_serial_from_text, SerialMatchResult};
 use letocons_core::sync::SyncServer;
 use std::collections::BTreeMap;
@@ -127,6 +128,7 @@ pub enum PendingConfirm {
     DeleteGroup(MeterKind, String),
     ImportBundle(String),
     PurgePhotos,
+    BackupAndWipe,
 }
 
 #[derive(Debug, Clone)]
@@ -1298,6 +1300,61 @@ impl GuiApp {
                 let _ = self.reload();
                 self.toast_ok(format!("{n} foto(s) expirada(s) purgada(s)"));
             }
+            PendingConfirm::BackupAndWipe => self.full_backup_and_wipe_action(),
+        }
+    }
+
+    /// Ask where to save a complete backup, verify it by reading it back, and only then wipe
+    /// every local record, group, photo and local backup snapshot.
+    pub fn full_backup_and_wipe_action(&mut self) {
+        let default_name = format!("letocons-backup-{}.zip", Utc::now().format("%Y%m%d-%H%M%S"));
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Letocons full backup", &["zip"])
+            .save_file()
+        else {
+            self.toast("Backup y borrado cancelados", ToastKind::Info);
+            return;
+        };
+        let backup_dir = self.backup_dir();
+        let res: Result<()> = (|| {
+            let rep = write_full_backup(&self.db, &self.paths.data_dir, &path, APP_VERSION)?;
+            let ver = verify_full_backup(&path)?;
+            if ver.meters != rep.meters
+                || ver.registers != rep.registers
+                || ver.readings != rep.readings
+                || ver.photos != rep.photos
+                || ver.groups != rep.groups
+            {
+                return Err(anyhow!("la verificación del backup no coincide con los datos originales"));
+            }
+            wipe_local_data(&self.db, &self.paths.data_dir, &backup_dir, &path)?;
+            // Rotate the LAN sync token so an already-paired phone cannot push old data back.
+            self.config.sync_token = letocons_core::sync::generate_token();
+            save_config(&self.paths.config_path, &self.config)?;
+            self.selected_meter_id = None;
+            self.selected_register_id = None;
+            self.selected_group = None;
+            self.history_row = None;
+            self.registers.clear();
+            self.readings.clear();
+            self.reload()?;
+            self.start_sync_server(false);
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                let msg = format!(
+                    "Backup verificado: {} medidores, {} lecturas, {} fotos → {}. Todos los datos locales fueron borrados; vuelve a emparejar el teléfono por QR para sincronizar.",
+                    rep_counts(&path).0,
+                    rep_counts(&path).1,
+                    rep_counts(&path).2,
+                    path.display()
+                );
+                self.settings_import_msg = Some(msg.clone());
+                self.toast_ok(msg);
+            }
+            Err(e) => self.toast_err(format!("Backup/borrado cancelado; NO se borró nada: {e}")),
         }
     }
 
@@ -1885,5 +1942,13 @@ fn group_matches(m: &Meter, group: Option<&str>) -> bool {
             .map(|l| l.trim().eq_ignore_ascii_case(g.trim()))
             .unwrap_or(false)
             && !g.trim().is_empty(),
+    }
+}
+
+
+fn rep_counts(path: &Path) -> (usize, usize, usize) {
+    match verify_full_backup(path) {
+        Ok(r) => (r.meters, r.readings, r.photos),
+        Err(_) => (0, 0, 0),
     }
 }

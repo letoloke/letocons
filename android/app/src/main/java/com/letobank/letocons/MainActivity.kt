@@ -2049,6 +2049,9 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
     var syncBusy by remember { mutableStateOf(false) }
     var syncPanelMessage by remember { mutableStateOf(storedSyncLastStatus(ctx)) }
     var syncPanelTime by remember { mutableStateOf(storedSyncLastTime(ctx)) }
+    var showBackupWipeConfirm by remember { mutableStateOf(false) }
+    var backupWipeBusy by remember { mutableStateOf(false) }
+    var backupWipeMessage by remember { mutableStateOf<String?>(null) }
     val syncScope = rememberCoroutineScope()
     val qrSyncScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         val text = result.contents
@@ -2065,6 +2068,34 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
         }
     }
 
+    val fullBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            backupWipeBusy = true
+            backupWipeMessage = "Creando y verificando backup…"
+            syncScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val rep = FullBackup.writeAndVerify(ctx, data, uri)
+                        FullBackup.wipeAll(ctx, data)
+                        rep
+                    }
+                }
+                backupWipeBusy = false
+                if (res.isSuccess) {
+                    val r = res.getOrThrow()
+                    onReload()
+                    val msg = "Backup verificado (${r.meters} medidores, ${r.readings} lecturas, ${r.photos} fotos). Todos los datos de este teléfono fueron borrados; vuelve a emparejar LAN si la usas."
+                    backupWipeMessage = msg
+                    message = msg
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "error"
+                    val msg = "Backup NO verificado; no se borró nada: $err"
+                    backupWipeMessage = msg
+                    message = msg
+                }
+            }
+        }
+    }
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
             try {
@@ -2409,6 +2440,19 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
             Mono("Almacenamiento privado de la app (sin servidor). Las fotos de auditoría se purgan a los 90 días; las lecturas se conservan.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
             Mono("Respaldo = exportar el paquete .letocons.zip y guardarlo fuera del teléfono.", color = Muted, size = 11, modifier = Modifier.padding(top = 4.dp))
         }
+        Panel("Backup completo y borrar todo") {
+            Mono("Guarda un ZIP con letocons.json completo, el paquete portable bundle.json, las fotos de auditoría y un manifest con hashes. Se verifica releyéndolo; solo si es válido se borran TODOS los datos de este teléfono: medidores, grupos, registros, lecturas, tarifas, metas, periodos, fotos y el emparejamiento LAN. No afecta al escritorio. Conserva tus claves de IA.", color = Muted, size = 11)
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { showBackupWipeConfirm = true },
+                enabled = !backupWipeBusy,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Red, contentColor = Bg),
+            ) { Mono(if (backupWipeBusy) "Creando y verificando backup…" else "Crear backup completo y borrar todo…", color = Bg, size = 12, bold = true) }
+            if (backupWipeMessage != null) {
+                Mono(backupWipeMessage ?: "", color = if (backupWipeMessage?.startsWith("Backup verificado") == true) Green else Red, size = 11, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
         Panel("Intercambio con el escritorio") {
             Mono("El paquete .letocons.zip lleva medidores, registros, lecturas, tarifas, metas y periodos (sin fotos: las fotos de auditoría se quedan en este dispositivo). Se combina sin duplicar: solo sobrescribe lecturas más nuevas.", color = Muted, size = 11)
             Spacer(Modifier.height(8.dp))
@@ -2536,6 +2580,30 @@ fun SettingsScreen(data: AppData, onReload: () -> Unit) {
                 }) { Mono("Borrar", color = Red, size = 13, bold = true) }
             },
             dismissButton = { TextButton(onClick = { deletingGroup = null }) { Mono("Cancelar", color = Muted, size = 13) } },
+        )
+    }
+    if (showBackupWipeConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!backupWipeBusy) showBackupWipeConfirm = false },
+            containerColor = SurfaceCol,
+            title = { Mono("Backup completo y borrar todo", color = Red, size = 16, bold = true) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Mono("Se abrirá el selector para guardar un archivo ZIP con TODA la base de datos local (letocons.json), el paquete portable, las fotos de auditoría y un manifest con hashes.", color = Fg, size = 12)
+                    Spacer(Modifier.height(6.dp))
+                    Mono("Después de escribir el archivo se verifica releyéndolo. Solo si la verificación es correcta se borran TODOS los datos de esta app en el teléfono: medidores, grupos, registros, lecturas, tarifas, metas, periodos, fotos y el emparejamiento LAN. Esta acción no se puede deshacer y no afecta al escritorio.", color = Yellow, size = 12)
+                    Spacer(Modifier.height(6.dp))
+                    Mono("Se conservan tus claves de IA. Si el backup falla o no se verifica, no se borra nada.", color = Muted, size = 11)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showBackupWipeConfirm = false
+                    val stamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                    fullBackupLauncher.launch("letocons-backup-$stamp.zip")
+                }) { Mono("Guardar backup y borrar todo", color = Red, size = 13, bold = true) }
+            },
+            dismissButton = { TextButton(onClick = { showBackupWipeConfirm = false }) { Mono("Cancelar", color = Muted, size = 13) } },
         )
     }
 }

@@ -2094,6 +2094,34 @@ impl GuiApp {
                             });
                         }
                     });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Backup completo y borrar todo",
+                            "Full backup and wipe everything",
+                        ))
+                        .strong()
+                        .color(palette.warn),
+                    );
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Guarda un ZIP con la base SQLite completa, el paquete portable, las fotos de auditoría y un manifest. Se verifica leyéndolo de nuevo; solo si es válido se borran todos los datos de este equipo (medidores, grupos, registros, lecturas, tarifas, metas, periodos, fotos y respaldos locales). No afecta al teléfono. El emparejamiento LAN se reinicia.",
+                            "Saves a ZIP with the full SQLite database, portable bundle, audit photos and a manifest. It is verified by reading it back; only if valid are all local data wiped on this computer (meters, groups, registers, readings, tariffs, targets, periods, photos and local backups). It does not affect the phone. LAN pairing is reset.",
+                        ))
+                        .size(11.0)
+                        .color(palette.muted),
+                    );
+                    if ui.button(lang.t("Backup completo y borrar todo…", "Full backup and wipe everything…")).clicked() {
+                        self.pending_confirm = Some(ConfirmState {
+                            title: lang.t("Backup completo y borrar todo", "Full backup and wipe everything").into(),
+                            message: lang.t(
+                                "Se te pedirá dónde guardar el backup .zip. Después de verificarlo se borrarán TODOS los datos locales de este equipo. Esta acción no se puede deshacer. ¿Continuar?",
+                                "You will choose where to save the .zip backup. After verifying it, ALL local data on this computer will be deleted. This cannot be undone. Continue?",
+                            )
+                            .into(),
+                            action: PendingConfirm::BackupAndWipe,
+                        });
+                    }
                 });
             ui.add_space(8.0);
             // LAN sync with the Android app.

@@ -157,6 +157,31 @@ impl Db {
         Ok(())
     }
 
+    /// Delete every meter, register, reading, tariff, target, billing period, photo row and group,
+    /// leaving an empty database marked seeded so sample data is not imported next launch.
+    pub fn wipe_all(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             BEGIN IMMEDIATE;
+             DELETE FROM targets;
+             DELETE FROM readings;
+             DELETE FROM photos;
+             DELETE FROM tariff_blocks;
+             DELETE FROM tariffs;
+             DELETE FROM billing_periods;
+             DELETE FROM registers;
+             DELETE FROM meters;
+             DELETE FROM sqlite_sequence;
+             DELETE FROM meta;
+             INSERT INTO meta(key, value) VALUES ('schema_version', '1');
+             INSERT INTO meta(key, value) VALUES ('seeded', '1');
+             INSERT INTO meta(key, value) VALUES ('groups', '{\"electricity\":[],\"water\":[]}');
+             COMMIT;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        Ok(())
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn

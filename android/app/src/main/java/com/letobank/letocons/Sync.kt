@@ -45,6 +45,10 @@ fun saveSyncSettings(ctx: Context, url: String, token: String, auto: Boolean = t
         .apply()
 }
 
+fun clearSyncSettings(ctx: Context) {
+    ctx.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+}
+
 fun saveSyncAuto(ctx: Context, auto: Boolean) {
     ctx.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE).edit()
         .putBoolean(KEY_SYNC_AUTO, auto)

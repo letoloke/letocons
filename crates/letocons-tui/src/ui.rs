@@ -619,7 +619,7 @@ impl App {
                     " Pulsa Enter para enfocar el campo de archivo · 1-9/Tab cambiar sección · Esc Resumen · ? ayuda · q salir".into()
                 }
             }
-            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · d respaldo diario · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete · y sync LAN".into(),
+            Screen::Settings => " b carpeta respaldo · k conservar · t notificaciones · d respaldo diario · l idioma · g grupos · c respaldar · p purgar fotos · e CSV · z paquete · i importar paquete · y sync LAN · r backup + borrar todo".into(),
         }
     }
 
@@ -2161,7 +2161,7 @@ impl App {
         let m_count = self.meters().len();
         let r_count = self.db.list_all_readings().unwrap_or_default().len();
         let p_count = self.db.list_photos().unwrap_or_default().len();
-        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(17), Constraint::Min(8)]).split(i);
+        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(17), Constraint::Min(9)]).split(i);
         let kv = |k: &str, v: String| -> Line<'static> {
             Line::from(vec![Span::styled(format!("  {:<26}", k), fg(&t, t.muted)), Span::styled(v, fg(&t, t.fg))])
         };
@@ -2196,6 +2196,7 @@ impl App {
             Line::from(Span::styled("  e  Exportar todas las lecturas a CSV", fg(&t, t.fg))),
             Line::from(Span::styled("  z  Exportar paquete .letocons.zip para Android (medidores, lecturas, tarifas, metas, fotos)", fg(&t, t.fg))),
             Line::from(Span::styled("  i  Importar paquete .letocons.zip desde Android (previsualiza antes de aplicar)", fg(&t, t.fg))),
+            Line::from(Span::styled("  r  Backup completo (SQLite + paquete + fotos) y, tras verificarlo, borrar TODOS los datos locales", fg(&t, t.fg))),
             Line::from(Span::styled("  y  Activar/desactivar Sync LAN (la app Android se sincroniza por la red local sin LocalSend)", fg(&t, t.fg))),
             Line::from(Span::styled("  p  Purgar fotos con más de 90 días (las lecturas se conservan)", fg(&t, t.fg))),
             Line::from(Span::styled("", fg(&t, t.muted))),

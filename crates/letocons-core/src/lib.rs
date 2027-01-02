@@ -3,6 +3,7 @@
 //! bundle format and future UniFFI bindings) the Android app.
 
 pub mod analysis;
+pub mod backup;
 pub mod charts;
 pub mod db;
 pub mod exchange;
@@ -13,6 +14,7 @@ pub mod sync;
 pub mod tariff;
 
 pub use analysis::*;
+pub use backup::*;
 pub use charts::*;
 pub use db::Db;
 pub use exchange::*;
