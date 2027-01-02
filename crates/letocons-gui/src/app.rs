@@ -157,6 +157,8 @@ pub struct PhotoWork {
     pub serial_field: String,
     pub serial_result: SerialMatchResult,
     pub selected_meter_id: Option<i64>,
+    /// True when the user explicitly picked/created the meter for this photo.
+    pub meter_manual: bool,
     // Reading (from AI; editable)
     pub registers: Vec<Register>,
     pub bidir_code: Option<String>,
@@ -908,6 +910,7 @@ impl GuiApp {
                         if batch.index == pidx {
                             if let Some(work) = batch.work.as_mut() {
                                 work.selected_meter_id = Some(id);
+                                work.meter_manual = true;
                                 if !new_serial.is_empty() {
                                     work.serial_field = new_serial;
                                     work.serial_result = match_serial_text(&work.serial_field, &meters);
@@ -1635,6 +1638,7 @@ impl GuiApp {
             serial_field: String::new(),
             serial_result: SerialMatchResult::default(),
             selected_meter_id: fallback_meter,
+            meter_manual: false,
             registers,
             bidir_code: None,
             register_id,
@@ -1718,6 +1722,7 @@ impl GuiApp {
                     work.serial_result = match_serial_text(&work.serial_field, &meters);
                     if let Some(id) = work.serial_result.confident_meter_id {
                         work.selected_meter_id = Some(id);
+                        work.meter_manual = false;
                     }
                 } else {
                     work.serial_result = match_serial_text(&work.serial_field, &meters);

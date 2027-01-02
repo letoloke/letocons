@@ -1688,6 +1688,11 @@ private fun BatchReviewStep(
     var registerId by remember(index) { mutableStateOf(registerFor(active.firstOrNull { it.id == meterId })) }
     val formMeter = active.firstOrNull { it.id == meterId } ?: active.firstOrNull { it.id == fallbackId }
     val formReg = formMeter?.registers?.firstOrNull { it.id == registerId } ?: formMeter?.let { Store.defaultRegister(it) }
+    val meterConfirmedForPhoto = chosenManually || run {
+        if (aiLoading || aiResult == null) return@run false
+        val selectedId = formMeter?.id ?: return@run false
+        serialRes.confidentMeterId == selectedId || serialRes.guesses.any { it.meterId == selectedId && it.score >= 96 }
+    }
     val exifDate = photoTakenAt?.substringBefore('T')?.let { parseDateLoose(it) }
     var date by remember(index) { mutableStateOf((exifDate ?: dateFromName(initialName) ?: today).toString()) }
     var dateEdited by remember(index) { mutableStateOf(false) }
@@ -1762,14 +1767,14 @@ private fun BatchReviewStep(
             color = Muted, size = 11,
         )
         Spacer(Modifier.height(6.dp))
-        if (existingReading != null && !photoDuplicate) {
+        if (existingReading != null && !photoDuplicate && meterConfirmedForPhoto) {
             Column(
                 Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(8.dp))
                     .background(Yellow.copy(alpha = 0.12f)).border(1.dp, Yellow, RoundedCornerShape(8.dp)).padding(10.dp)
             ) {
                 Mono("⚠ Esta lectura ya fue importada/registrada", color = Yellow, size = 13, bold = true)
                 val srcLabel = when (existingReading.source) { "photo" -> "foto"; "import" -> "importado"; else -> "manual" }
-                val detail = "Registro: ${formReg?.name ?: "—"} · Fecha: ${existingReading.date} · Valor actual: ${fmtQty(existingReading.value, max(formMeter?.readingDecimals ?: 0, 0))} · Fuente: $srcLabel"
+                val detail = "Medidor: ${formMeter?.name ?: "—"} · Registro: ${formReg?.name ?: "—"} · Fecha: ${existingReading.date} · Valor actual: ${fmtQty(existingReading.value, max(formMeter?.readingDecimals ?: 0, 0))} · Fuente: $srcLabel"
                 Mono(detail, color = Fg, size = 11, modifier = Modifier.padding(top = 2.dp))
                 Mono("Si guardas esta foto se actualizará esa lectura. Puedes omitir la foto para conservarla.", color = Muted, size = 10, modifier = Modifier.padding(top = 2.dp))
                 Spacer(Modifier.height(6.dp))

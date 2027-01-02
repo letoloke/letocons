@@ -320,7 +320,21 @@ impl GuiApp {
                         }
 
                         // Warn when a reading already exists for this register/date (imported/registered before).
-                        if work.duplicate.is_none() {
+                        // Only do so once the meter is confirmed for this photo (AI exact match or manual),
+                        // so the fallback meter doesn't show a misleading warning before AI assigns it.
+                        let meter_confirmed = work.meter_manual || {
+                            if work.ai_loading || work.ai_result.is_none() {
+                                false
+                            } else {
+                                work.selected_meter_id
+                                    .map(|mid| {
+                                        work.serial_result.confident_meter_id == Some(mid)
+                                            || work.serial_result.guesses.iter().any(|g| g.meter_id == mid && g.score >= 96)
+                                    })
+                                    .unwrap_or(false)
+                            }
+                        };
+                        if work.duplicate.is_none() && meter_confirmed {
                             let existing_reading = parse_date(&work.date).and_then(|d| {
                                 work.register_id.and_then(|rid| db.get_reading(rid, d).ok().flatten())
                             });
@@ -343,9 +357,16 @@ impl GuiApp {
                                     .inner_margin(8.0)
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(lang.t("! Esta lectura ya fue importada/registrada", "! This reading was already imported/registered")).strong().color(palette.warn));
+                                        let meter_name = work
+                                            .selected_meter_id
+                                            .and_then(|mid| meters.iter().find(|m| m.id == mid))
+                                            .map(|m| m.name.clone())
+                                            .unwrap_or_else(|| "—".to_string());
                                         ui.label(
                                             RichText::new(format!(
-                                                "{}: {} · {}: {} · {}: {} · {}: {}",
+                                                "{}: {} · {}: {} · {}: {} · {}: {} · {}: {}",
+                                                lang.t("Medidor", "Meter"),
+                                                meter_name,
                                                 lang.t("Registro", "Register"),
                                                 reg_name,
                                                 lang.t("Fecha", "Date"),
@@ -433,6 +454,7 @@ impl GuiApp {
                                     }
                                 });
                             if let Some(id) = new_meter_id {
+                                work.meter_manual = true;
                                 if work.selected_meter_id != Some(id) {
                                     work.selected_meter_id = Some(id);
                                     work.register_id = None;
