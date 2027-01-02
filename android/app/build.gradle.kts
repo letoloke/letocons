@@ -28,8 +28,8 @@ android {
         applicationId = "com.letobank.letocons"
         minSdk = 26
         targetSdk = 36
-        versionCode = 61
-        versionName = "0.8.0"
+        versionCode = 62
+        versionName = "0.8.1"
     }
 
     signingConfigs {
